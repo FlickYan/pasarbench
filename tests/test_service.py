@@ -1223,16 +1223,23 @@ def test_silent_database():
     try:
         sock = _socket.socket(fileno=__import__("os").dup(fairy.driver_connection.pgconn.socket))
         try:
-            user_timeout = sock.getsockopt(_socket.IPPROTO_TCP, 18)     # TCP_USER_TIMEOUT
-            keepalive = sock.getsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE)
+            # Linux's TCP_USER_TIMEOUT; macOS has no such option, and libpq
+            # sets it only where the kernel has one.
+            has_user_timeout = hasattr(_socket, "TCP_USER_TIMEOUT")
+            user_timeout = (sock.getsockopt(_socket.IPPROTO_TCP, _socket.TCP_USER_TIMEOUT)
+                            if has_user_timeout else None)
+            # On: nonzero (Linux answers 1, macOS the option's own bit, 8).
+            keepalive = int(sock.getsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE) != 0)
         finally:
             sock.close()
     finally:
         fairy.close()
     check("[postgres] a connection says how long it may be waited on: statements ended by "
           "the server at 80% of PASAR_DB_TIMEOUT, a session idle in a transaction at three "
-          "times it; over TCP, keepalives on and a user timeout of PASAR_DB_TIMEOUT",
-          shown == ["800ms", "3s"] and user_timeout == 1000 and keepalive == 1,
+          "times it; over TCP, keepalives on and a user timeout of PASAR_DB_TIMEOUT "
+          "(where the kernel has one: Linux)",
+          shown == ["800ms", "3s"] and keepalive == 1
+          and (user_timeout == 1000 if has_user_timeout else user_timeout is None),
           (shown, user_timeout, keepalive))
 
     t0 = time.monotonic()
