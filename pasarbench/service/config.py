@@ -57,6 +57,11 @@ registry (models.py), each from its own provider's variables only.
     PASAR_SLICE_CACHE             2000 customers' slices kept, per process, by the write
                                   each was read at (store.Slices); 0 where another
                                   system writes the world tables
+    PASAR_HISTORY_CACHE_MB        64: conversations' messages and actions kept, per
+                                  process, as their last turn there left them -- on
+                                  PostgreSQL, used while the conversation's counters
+                                  say nothing has been written since (v85,
+                                  runtime.Histories); 0 keeps none
     PASAR_MOCK_LATENCY_MS         0: the mock model's simulated latency
     PASAR_MOCK_JITTER             0: how far each call's latency strays from it, a
                                   fraction (0.3: anywhere from 70% to 130%), as a
@@ -113,6 +118,7 @@ class Settings:
     max_overflow: int = 20
     db_timeout: float = 10.0
     slice_cache: int = 2000
+    history_cache_mb: int = 64
     limits: str = "auto"
     heartbeat_seconds: float = 5.0
     mock_latency_ms: int = 0
@@ -153,6 +159,7 @@ class Settings:
             max_overflow=int(_env("PASAR_MAX_OVERFLOW", "20")),
             db_timeout=float(_env("PASAR_DB_TIMEOUT", "10")),
             slice_cache=int(_env("PASAR_SLICE_CACHE", "2000")),
+            history_cache_mb=int(_env("PASAR_HISTORY_CACHE_MB", "64")),
             limits=_env("PASAR_LIMITS", "auto").lower(),
             heartbeat_seconds=float(_env("PASAR_HEARTBEAT_SECONDS", "5")),
             mock_latency_ms=int(_env("PASAR_MOCK_LATENCY_MS", "0")),

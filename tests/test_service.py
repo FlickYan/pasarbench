@@ -1610,8 +1610,13 @@ def test_one_statement_steps():
         engine.dispose()
         return first, second, out, seen
 
-    one = run(False)
-    batched = run(True)
+    from pasarbench.service import store as _st
+    checking, _st.CHECK_KEPT = _st.CHECK_KEPT, False     # its reads would be counted
+    try:
+        one = run(False)
+        batched = run(True)
+    finally:
+        _st.CHECK_KEPT = checking
     same = {t: batched[2][t] == one[2][t] for t in one[2]}
     check("[postgres] the same two turns -- three tool calls, an escalation among them -- "
           "write the same rows one statement a step as one statement at a time: messages, "
@@ -1626,14 +1631,16 @@ def test_one_statement_steps():
           failed[0][0].json().get("fallback") and failed[1][0].json().get("fallback")
           and all(same_failed.values()),
           {t: ok for t, ok in same_failed.items() if not ok} or failed[1][0].text[:200])
-    steps, tools = 4, 3                 # the turn's model calls and tool calls
+    steps, reads, writes = 4, 2, 1      # the turn's model calls, and its tool calls
     fewer = one[3]["statements"] - batched[3]["statements"]
     fewer_tx = one[3]["transactions"] - batched[3]["transactions"]
     check("[postgres] …in fewer statements and transactions: a model call's step one "
-          "statement (four before), a tool call's record one (five), the turn's start one "
-          "(three) and its end one (two); every step and the end without a transaction of "
-          "their own",
-          fewer == 3 * steps + 4 * tools + 2 + 1 and fewer_tx == steps + 1,
+          "statement (four before); a tool call's record one (five), and a call that only "
+          "reads no transaction, its write_seq checked by its record (v85); the turn's start "
+          "two, the lease and her message, with no reads (six: the conversation kept from "
+          "its opening); its end one (two). Only the write has a transaction of its own",
+          fewer == 4 + 3 * steps + 5 * reads + 4 * writes + 1
+          and fewer_tx == 2 + steps + reads + 1 and batched[3]["transactions"] == writes,
           (dict(one[3]), dict(batched[3]), fewer, fewer_tx))
 
     # A lease taken away: what each statement writes when it is not the turn's.
@@ -1678,6 +1685,20 @@ def test_one_statement_steps():
                                     "error": None, "denied": False}],
         "m_seq": 1, "m_content": "{}", "v_verified": [owner], "d_tool_calls": 1,
         "d_n_actions": 1, "d_n_messages": 1, "e_payload": {}})
+    alone_read = {**mine, "t_seq": 0, "t_tenant": "acme", "t_user": owner, "t_turn": 1,
+                  "t_step": 1, "t_call": "c1", "t_tool": "get_order", "t_args": {}, "t_ok": True,
+                  "t_error": None, "t_sha": "0" * 16, "t_write": False, "t_world": 0,
+                  "t_verified": [], "t_customer": None, "t_changes": None, "t_allocated": None,
+                  "t_attempts": 1, "t_latency": 1,
+                  "a_rows": [{"seq": 0, "tool": "get_order", "args": {}, "ok": True,
+                              "error": None, "denied": False}],
+                  "m_seq": 1, "m_content": "{}", "d_tool_calls": 1, "d_n_actions": 1,
+                  "d_n_messages": 1, "e_payload": {}, "w_tenant": "acme", "w_user": owner}
+    with engine.connect() as conn:
+        seq_now = conn.execute(select(S.customers.c.write_seq).where(
+            S.customers.c.tenant_id == "acme", S.customers.c.user_id == owner)).scalar()
+    read_ok = rt.alone(B.READ[False], {**alone_read, "w_seq": seq_now})
+    read_moved = rt.alone(B.READ[False], {**alone_read, "w_seq": seq_now + 1})
     now = utcnow()
     with transaction(engine, write=True) as conn:
         opened = conn.execute(B.OPEN, {**mine, "now": now, "expires": now + timedelta(seconds=60),
@@ -1697,6 +1718,12 @@ def test_one_statement_steps():
           and added == {"usage_ledger": 1, "messages": 0, "events": 0, "tool_calls": 0,
                         "actions": 0, "event ids": 0}
           and held == "another-process", (step, finish, recorded, opened, added, held))
+    check("[postgres] …a call that only read, recorded standing alone (v85), writes nothing "
+          "either, and says which it was: the lease another's (her write_seq as read), or "
+          "her world moved on (her write_seq as it is now)",
+          read_ok.event_id is None and read_ok.world_now == seq_now
+          and read_moved.event_id is None and read_moved.world_now == seq_now,
+          (tuple(read_ok), tuple(read_moved), seq_now))
 
     # A statement that stands alone takes its time once it has a connection,
     # as a transaction does: a step that waited for one renews the lease
@@ -1722,6 +1749,272 @@ def test_one_statement_steps():
     check("[postgres] a statement that stands alone takes its time once it has its "
           "connection: a step that waited 0.3 s for one is charged from when it wrote",
           charged is not None and charged >= freed["at"], (freed.get("at"), charged))
+
+
+def test_kept():
+    """What a turn keeps for the next, on PostgreSQL (v85): the conversation as
+    its last turn here left it, used while its counters say nothing has been
+    written since -- not after another process's turn -- and a call that only
+    reads, run on the customer's slice as kept and recorded only while her
+    world is still that one; the lease taken by one statement, and given
+    back when the turn is refused. (Every slice and conversation the suite's
+    turns use from what was kept is checked against the database as it goes:
+    store.CHECK_KEPT.)"""
+    print("kept [postgres]")
+    import json as _json
+    from sqlalchemy import event, select, text, update
+    from pasarbench.db import Action
+    from pasarbench.harness.types import Message
+    from pasarbench.service import schema as S
+    from pasarbench.service import store as ST
+    from pasarbench.service.runtime import Histories
+    from pasarbench.service.store import load_slice_at, make_engine, _load_slice_each, transaction
+
+    _, _, proc, users = demo_orders()
+    owner, order = proc["user_id"], proc["order_id"]
+    digits = users[owner]["verified_phone_last4"]
+    engine, url = database("postgres", "kept")
+    other = make_engine(url)                        # another process: caches of its own
+    a, b = make_app(engine, url, limits="process"), make_app(other, url, limits="process")
+    ra, rb = a.state.runtime, b.state.runtime
+    reads = [("verify_identity", {"user_id": owner, "phone_last4": digits}),
+             ("get_order", {"order_id": order})]
+    for rt in (ra, rb):
+        rt.registry.backend = lambda spec: Plan(reads)
+    seen: list[str] = []
+    counting = {"on": False}
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _stmt(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if counting["on"]:
+            seen.append(" ".join(statement.split())[:40])
+
+    def turn(c, h, cid, text="where is my order?", count=False):
+        checking = ST.CHECK_KEPT
+        if count:                   # the checks' own reads would be counted
+            ST.CHECK_KEPT, counting["on"] = False, True
+            seen.clear()
+        try:
+            return c.post(f"/v1/conversations/{cid}/messages", headers=h, json={"content": text})
+        finally:
+            ST.CHECK_KEPT, counting["on"] = checking, False
+
+    with client(a) as ca, client(b) as cb:
+        h = tenant(ca, "acme")
+        cid = ca.post("/v1/conversations", headers=h, json={"user_id": owner}).json()[
+            "conversation_id"]
+        first = turn(ca, h, cid, count=True)
+        start = list(seen)
+        second = turn(ca, h, cid, count=True)
+        kept_turn = list(seen)
+        check("[postgres] a conversation's turns on one process read nothing back: the first "
+              "from what its opening wrote, the next from what the turn before left -- the "
+              "lease, her message, each step and each read's record a statement, no "
+              "transaction (8, where v84 read the history in a transaction of its own)",
+              first.status_code == second.status_code == 200
+              and not any(x.startswith(("SELECT messages", "SELECT actions"))
+                          for x in start + kept_turn)
+              and len(kept_turn) == 8 and ra.histories.hits >= 2,
+              (first.status_code, second.status_code, kept_turn, ra.histories.hits))
+
+        hits, misses = ra.histories.hits, ra.histories.misses
+        third = turn(cb, h, cid)                    # the other process's turn
+        fourth = turn(ca, h, cid, count=True)
+        reread = list(seen)
+        with engine.connect() as conn:
+            stored = len(conn.execute(select(S.messages).where(
+                S.messages.c.conversation_id == cid)).all())
+        check("[postgres] …but after another process's turn on it, the conversation's "
+              "counters have moved and the next turn here reads it again, whole: what that "
+              "turn wrote included",
+              third.status_code == fourth.status_code == 200
+              and ra.histories.misses == misses + 1 and ra.histories.hits == hits
+              and sum(x.startswith("SELECT messages") for x in reread) == 1
+              and rb.histories.misses >= 1 and stored == 1 + 4 * 6,
+              (third.status_code, fourth.status_code, ra.histories.hits - hits,
+               ra.histories.misses - misses, reread[:4], stored))
+
+        # Her world moved under the slice a kept: the other process cancels
+        # her order, from another conversation of hers.
+        with engine.connect() as conn:
+            before = conn.execute(select(S.customers.c.write_seq).where(
+                S.customers.c.tenant_id == "acme", S.customers.c.user_id == owner)).scalar()
+        rb.registry.backend = lambda spec: Plan(
+            [reads[0], ("cancel_order", {"order_id": order, "reason": "changed my mind"})])
+        cid2 = cb.post("/v1/conversations", headers=h, json={"user_id": owner}).json()[
+            "conversation_id"]
+        cancelled = turn(cb, h, cid2, "cancel it please")
+        fifth = turn(ca, h, cid)
+        with engine.connect() as conn:
+            calls = conn.execute(select(S.tool_calls).where(
+                S.tool_calls.c.conversation_id == cid).order_by(S.tool_calls.c.seq)).all()
+            said = conn.execute(select(S.messages.c.content).where(
+                S.messages.c.conversation_id == cid, S.messages.c.role == "tool").order_by(
+                S.messages.c.seq.desc())).first()
+        now = [(x.tool, x.attempts, x.world_seq) for x in calls if x.turn == 5]
+        status = _json.loads(said.content).get("order", {}).get("status")
+        check("[postgres] a read on a slice kept from before her world moved -- another "
+              "process cancelled her order -- is not recorded on it: it runs again on her "
+              "world as it is (two tries, recorded at the write after), and the next read "
+              "uses that, once, and says the order is cancelled",
+              cancelled.status_code == fifth.status_code == 200
+              and cancelled.json()["tool_calls"][1]["ok"]
+              and now == [("verify_identity", 2, before + 1), ("get_order", 1, before + 1)]
+              and status == "cancelled",
+              (cancelled.status_code, fifth.status_code, now, before, status))
+
+        # A turn that may not run never takes the lease (the review of v85):
+        # requests at once on a conversation out of turns or out of budget,
+        # from both processes, are each told why -- none that a turn is
+        # running -- and the conversation is left free.
+        s = ra.settings
+        refused = {}
+        for why, values in (("out of turns", {"turns": s.max_turns}),
+                            ("out of budget", {"cost_picousd": s.conversation_budget_picousd})):
+            cid3 = ca.post("/v1/conversations", headers=h, json={"user_id": owner}).json()[
+                "conversation_id"]
+            with transaction(engine, write=True) as conn:
+                conn.execute(update(S.conversations).where(
+                    S.conversations.c.conversation_id == cid3).values(**values))
+            told: list = []
+
+            def ask(c):
+                r = c.post(f"/v1/conversations/{cid3}/messages", headers=h,
+                           json={"content": "hello?"})
+                told.append((r.status_code, r.json().get("type")))
+
+            asking = [threading.Thread(target=ask, args=(c,)) for c in (ca, cb) * 4]
+            for t in asking:
+                t.start()
+            for t in asking:
+                t.join()
+            with engine.connect() as conn:
+                held = conn.execute(select(S.conversations.c.lease_owner).where(
+                    S.conversations.c.conversation_id == cid3)).scalar()
+            refused[why] = (sorted(set(told)), len(told), held)
+        check("[postgres] a turn that may not run never takes the lease: eight requests at "
+              "once, from two processes, on a conversation out of turns are each told 409 "
+              "conflict, out of budget 429 -- none that a turn is running -- and the "
+              "conversation is left free",
+              refused == {"out of turns": ([(409, "/problems/conflict")], 8, None),
+                          "out of budget": ([(429, "/problems/budget-exhausted")], 8, None)},
+              refused)
+
+        # A check that finds what was kept is not the database's fails the
+        # turn, and is noted (the review of v85: it was a tool call's failure).
+        if ST.CHECK_KEPT:
+            kept_now = ra.histories._rows.get(cid)
+            if kept_now is not None:
+                ra.histories._rows[cid] = (kept_now[0], (*kept_now[1][:-1], Message(
+                    role="assistant", content="not what it said")), *kept_now[2:])
+            failed = turn(ca, h, cid)
+            noted = list(ST.KEPT_DIFFERED)
+            ST.KEPT_DIFFERED.clear()
+            check("[postgres] …and with the suite's check on, a conversation kept that is not "
+                  "the database's fails the turn that uses it, and is noted for the suite",
+                  kept_now is not None and failed.status_code == 500 and len(noted) == 1,
+                  (kept_now is not None, failed.status_code, noted))
+
+    # Her slice in one statement is her slice one table at a time: every
+    # customer of two worlds, key order and value types too.
+    from pasarbench.service.store import seed_tenant
+    differ = n = 0
+    for world in ("demo", "synthetic:3"):
+        tid = "k" + world.replace(":", "")
+        seed_tenant(engine, tid, tid, world)
+        with engine.connect() as conn:
+            people = [r[0] for r in conn.execute(select(S.customers.c.user_id).where(
+                S.customers.c.tenant_id == tid))]
+        for u in people:
+            with transaction(engine, write=False, snapshot=True) as conn:
+                seq, one, versions = load_slice_at(conn, tid, u)
+                each, each_versions = _load_slice_each(conn, tid, u)
+            n += 1
+            differ += repr(one) != repr(each) or versions != each_versions
+    check(f"[postgres] a customer's slice read in one statement is the slice read one table "
+          f"at a time, row for row, in the same order, of the same types ({n} customers)",
+          n > 20 and differ == 0, differ)
+
+    # A tenant just seeded (WHAT_FAILED #74): the planner's statistics count
+    # it from the start -- seeding ends with ANALYZE -- and her slice reads her
+    # rows, an index lookup an order, not every row of her tenant's.
+    from sqlalchemy import func
+    seed_tenant(engine, "kbig", "kbig", "synthetic:120")
+    with engine.connect() as conn:
+        counted = conn.execute(text(
+            "SELECT count(*) FROM pg_stat_user_tables WHERE relname IN ('orders', "
+            "'order_items', 'payments', 'shipments') AND last_analyze IS NOT NULL")).scalar()
+        theirs = conn.execute(select(S.orders.c.user_id, func.count()).where(
+            S.orders.c.tenant_id == "kbig").group_by(S.orders.c.user_id).order_by(
+            func.count().desc(), S.orders.c.user_id)).all()
+        items = conn.execute(select(func.count()).where(
+            S.order_items.c.tenant_id == "kbig")).scalar()
+        read = {}
+        for u, n in (theirs[0], theirs[-1]):            # the most orders, and the fewest
+            sql = str(ST._Q_SLICE.params(tenant="kbig", id=u).compile(
+                dialect=conn.dialect, compile_kwargs={"literal_binds": True}))
+            top = conn.exec_driver_sql("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql
+                                       ).scalar()[0]["Plan"]
+            read[n] = top.get("Shared Hit Blocks", 0) + top.get("Shared Read Blocks", 0)
+    check(f"[postgres] …and reads her rows, not her tenant's: a tenant seeded a moment ago "
+          f"({items} order items) is in the planner's statistics from the start, and a slice "
+          f"of {' and of '.join(f'{n} order{chr(115) * (n != 1)} in {b} buffers' for n, b in read.items())} "
+          f"-- where the first statement read 1.1 million",
+          items > 1000 and counted == 4 and all(b < 40 + 15 * n for n, b in read.items()),
+          (items, counted, read))
+
+    import sys
+    from pasarbench.harness.types import ToolCall
+    from pasarbench.service.runtime import _held, _held_action
+    msgs = [Message(role="user", content="x" * 400)]
+    acts = [Action(tool="t", args={}, ok=True)]
+    one = sum(map(_held, msgs)) + sum(map(_held_action, acts))
+    kept = Histories(budget=12 * one)
+    for i in range(30):
+        kept.put(f"cv{i}", (i,), msgs, acts, 1)
+    small = (kept.size <= 12 * one and kept.get("cv0", (0,)) is None
+             and kept.get("cv29", (29,)) is not None and kept.get("cv29", (28,)) is None)
+    none = Histories(budget=0)
+    none.put("cv", (1,), msgs, [], 1)
+    check("[postgres] the conversations kept stay within their budget, least recently "
+          "used out, each only under the counters it was kept with; 0 keeps none",
+          small and none.get("cv", (1,)) is None and none.size == 0, (kept.size, one, small))
+
+    # What they hold is what is counted against the budget (the review of
+    # v85): the tool calls' arguments and the actions' as well as the text,
+    # in bytes as Python holds them -- Thai two a character.
+    def held(x, seen):
+        if id(x) in seen:
+            return 0
+        seen.add(id(x))
+        n = sys.getsizeof(x)
+        if isinstance(x, dict):
+            n += sum(held(k, seen) + held(v, seen) for k, v in x.items())
+        elif isinstance(x, (list, tuple)):
+            n += sum(held(v, seen) for v in x)
+        elif hasattr(x, "__dict__"):
+            n += held(vars(x), seen)
+        return n
+
+    thai = "สวัสดี " * 1000
+    big = Histories(budget=64 << 20)
+    for i in range(20):
+        ms = [Message(role="user", content=f"{i}: where is my order?"),
+              Message(role="assistant", tool_calls=[ToolCall(
+                  name="send_message_to_seller", id=f"c{i}",
+                  arguments={"order_id": "O1001", "message": thai + str(i)})]),
+              Message(role="tool", name="send_message_to_seller", tool_call_id=f"c{i}",
+                      content='{"ok": true}')]
+        big.put(f"cv{i}", (i,), ms, [Action(tool="send_message_to_seller", ok=True,
+                                            args={"order_id": "O1001",
+                                                  "message": thai + str(-i)})], 4)
+    holds = held(list(big._rows.values()), set())
+    check(f"[postgres] …and what they hold is what is counted against it: tool calls' "
+          f"arguments and actions' too, in bytes as Python holds them "
+          f"({big.size:,} counted, {holds:,} held)",
+          0.8 * holds <= big.size <= 2 * holds, (big.size, holds))
+    other.dispose()
+    engine.dispose()
 
 
 def test_profiler():
@@ -3421,6 +3714,11 @@ def main() -> int:
         print(f"\n0 passed, 0 failed, {len(SKIP)} skipped")
         return 0
     logging.getLogger("pasar").setLevel(logging.WARNING)
+    # Everything a turn uses from what was kept (a slice, a conversation) and
+    # every slice read in one statement is checked against the database as
+    # the tests run (store.CHECK_KEPT, v85): a difference fails the turn.
+    from pasarbench.service import store
+    store.CHECK_KEPT = True
     try:
         test_costs()
         test_resilience()
@@ -3456,6 +3754,7 @@ def main() -> int:
             test_liveness()
             test_silent_database()
             test_one_statement_steps()
+            test_kept()
             test_failures_keep_their_key("postgres")
             test_shared_limits("postgres")
             test_bad_arguments("postgres")
@@ -3464,7 +3763,12 @@ def main() -> int:
             test_postgres_api()
             test_parity("postgres")
             test_episodes("postgres")
-        else:
+        check(f"every slice and conversation the suite's turns used from what was kept, and "
+              f"every slice read in one statement, was the database's "
+              f"({store.KEPT_CHECKS[0]} checked)",
+              store.KEPT_CHECKS[0] > (500 if PG else 50) and not store.KEPT_DIFFERED,
+              (store.KEPT_CHECKS[0], store.KEPT_DIFFERED[:3]))
+        if not PG:
             skip("PostgreSQL: migrations, concurrency, parity",
                  "set PASAR_TEST_POSTGRES_URL to a database these tests may wipe")
     finally:

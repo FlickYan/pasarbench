@@ -2943,6 +2943,98 @@ did not hear makes it twice.
 
 ---
 
+## 74. A statement that was fast until the statistics were stale
+
+**What happened.** v85 reads a customer's slice in one statement: each of
+her tables a JSON array, and the tables of her orders by
+`order_id IN (SELECT order_id FROM orders WHERE tenant_id = … AND user_id = …)`.
+Tried by hand on the load test's database it took 1–5 ms. In the load test
+it took 100 ms on average, and a turn's p99 went from 51 ms to 281 ms at one
+client, and from 527 ms to 2.3 s at sixteen, where the database ran out of
+CPU: 30.6 turns a second where v84 answered 43.9. The statement was not
+waiting. pg_stat_statements counted 134,000 buffers a call, and auto_explain
+showed where they went.
+
+The load test seeds its tenant as each run starts, and until autovacuum's
+next ANALYZE the planner's statistics hold no row of it: it estimated one row
+for the tenant, and planned each table of her orders as a nested loop —
+every one of the tenant's 500 order items against every one of its 500
+orders — 214,000 buffers and 125 ms for one slice. v84 read the same tables
+by the list of her order ids; the statement by hand ran on tenants analyzed
+by then.
+
+**The first fixes were not.** `order_id = ANY` of her order ids, as an array
+the statement built, took the quadratic out: 544 buffers where the first
+shape read 1,108,069, on a tenant of 1,200 order items seeded a moment
+before. The review found what was left. The planner cannot see into an array
+built in the statement, and made the ids a filter on a scan of the tenant's
+rows in each table: 6,165 buffers for a customer with one order on a tenant
+of 15,000, where v84's read by her one id took 15. A join from her orders was
+planned the same way. Reading each table one order at a time — a LATERAL
+subquery, kept from being flattened — was planned as lookups, until one run
+of the test in three: with no statistics of the tenant at all, the planner
+may as well take a table's primary key, scan its prefix for each of her
+orders and filter, as use the (tenant, order) index — 1,229 buffers for
+three orders. Whatever the statement's shape, the plan was the statistics'
+to choose.
+
+**Fix.** Seeding a tenant ends with ANALYZE of the tables it filled, as any
+bulk load should, so that the planner counts the tenant from its first turn;
+and each table of her orders is read one order at a time on its (tenant,
+order) index. A slice reads 33 buffers for a customer with one order and 66
+with three, right after her tenant is seeded; on the review's tenant of
+15,000 orders, 21 and 30, where v84's read took 15 and 21. A test seeds a
+tenant, checks that its statistics were gathered, and bounds the slice's
+buffers by her orders.
+
+**What else the tests caught.** The comparison of one statement a step with
+one at a time, kept from v84, found the second tool call of a turn recorded
+as run twice: after a write, the next read tried the slice from before it,
+which its record refused, and read again. Correct, and a statement wasted, on
+every read after a write of the process's own: a write now forgets the slice
+it ran on once it commits, and the record says one try.
+
+**The review.** An independent review of v85 before release, on a cluster of
+its own, found three more:
+
+- **A turn refused took the lease first.** The lease was one statement, and
+  a turn found out of turns, out of budget or out of its tenant's day gave it
+  back with a second; between the two, every other request on the
+  conversation was told 409, a turn is running — 190, 185 and 214 times in
+  240 requests at once from two processes, where v84, whose refusal rolled
+  the lease back in its transaction, told every one why.
+- **The conversations kept counted a tenth of what they held.** The budget
+  counted their text's characters: not the tool calls' arguments nor the
+  actions', Thai as one byte a character where Python holds two, an object
+  as nothing — with 6,000-character arguments, they held 10.9 times what was
+  counted, 10.7 times the budget.
+- **The test switch could not fail a test.** A difference it found was
+  raised inside a tool call, which the turn answered as a call the platform
+  could not carry out, and replied 200; the suite asked only that many
+  checks were made, and counted each before it compared. And with the switch
+  on, its own check took a second connection from a pool of one: 503.
+
+Fixed: the lease is taken only if a turn may run — the conversation's turns,
+budget and tokens, and the tenant's day, in the statement that takes it —
+and a request refused reads why: 240 of 240 told so. What a conversation
+kept holds is counted as Python counts it, as each turn adds to it: 562 KB
+counted for 464 KB held. A difference fails the turn, is noted, and the
+suite fails if any was; the check reads on the call's own connection. Each
+has a test.
+
+**Lesson.** A statement measured is a statement measured on the statistics
+of that moment. The one that read her world was fast on every database it
+was tried on by hand — each analyzed by then — and slow only on the data a
+run had just written, which is also what a new tenant's first hour looks
+like; and three shapes of it later, the plan was still the statistics' to
+choose. The counts said it before the timings did: 30.8 statements to 14.5
+looked like the whole of it until the database's CPU, counted apart, came
+out higher where it should have been lower — 25.5 ms a turn where v84's was
+13.7. And a check is only as strong as the path that reports it: one that
+raises where errors are caught and answered checks nothing.
+
+---
+
 ## What this list is for
 
 Two things.

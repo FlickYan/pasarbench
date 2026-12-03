@@ -39,19 +39,21 @@ import json
 import logging
 import os
 import socket
+import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 import anyio
 import anyio.to_thread
-from sqlalchemy import Connection, Engine, bindparam, or_, select, update
+from sqlalchemy import Connection, Engine, bindparam, func, or_, select, update
 from sqlalchemy import insert as sql_insert
 from sqlalchemy.exc import IntegrityError
 
-from ..db import NOW
+from ..db import NOW, Action
 from ..harness.prompts import policy_text, system_prompt
 from ..harness.types import Message, ToolCall, Usage, approx_tokens
 from ..tools import CHECKS, DEFAULT_TOOLS, schemas
@@ -59,6 +61,7 @@ from . import batched as B
 from . import costs
 from . import errors as E
 from . import schema as S
+from . import store as _store
 from .config import Settings
 from .costs import Price
 from .models import ModelError, ModelSpec, Registry, achat
@@ -115,6 +118,26 @@ _Q_LEASE = (update(_cv).where(
     or_(_cv.c.lease_owner.is_(None), _cv.c.lease_expires_at < bindparam("now")))
     .values(lease_owner=bindparam("owner"), lease_expires_at=bindparam("expires"))
     .returning(*_cv.c, _Q_DAILY.scalar_subquery().label("pasar_daily")))
+_u = S.usage_ledger
+_Q_SPENT = select(func.coalesce(func.sum(_u.c.cost_picousd), 0)).where(
+    _u.c.tenant_id == bindparam("tenant"), _u.c.created_at >= bindparam("day_start"))
+# The lease standing alone (v85), taken only if a turn may run: the
+# conversation has turns and budget left, and the tenant its day's -- so a
+# turn refused never holds it, not even for the statement that would give it
+# back, and another request on the conversation is told why, not "a turn is
+# running" (the review of v85). The day's spend is read only for a tenant
+# with a daily budget. Its model is checked after (Registry.resolve).
+_Q_LEASE_ADMIT = (update(_cv).where(
+    _cv.c.conversation_id == bindparam("cid"), _cv.c.tenant_id == bindparam("tenant"),
+    _cv.c.status == "open",
+    or_(_cv.c.lease_owner.is_(None), _cv.c.lease_expires_at < bindparam("now")),
+    _cv.c.turns < bindparam("max_turns"),
+    _cv.c.cost_picousd < bindparam("max_cost"),
+    _cv.c.prompt_tokens + _cv.c.completion_tokens < bindparam("max_tokens"),
+    or_(_Q_DAILY.scalar_subquery().is_(None),
+        _Q_SPENT.scalar_subquery() < _Q_DAILY.scalar_subquery()))
+    .values(lease_owner=bindparam("owner"), lease_expires_at=bindparam("expires"))
+    .returning(*_cv.c, _Q_DAILY.scalar_subquery().label("pasar_daily")))
 _Q_MESSAGES = select(_m).where(_m.c.conversation_id == bindparam("cid")).order_by(_m.c.seq)
 _HELD = (_cv.c.conversation_id == bindparam("cid")) & (_cv.c.lease_owner == bindparam("owner"))
 _Q_RENEW = update(_cv).where(_HELD).values(lease_expires_at=bindparam("expires"))
@@ -159,6 +182,100 @@ def _message(r: Any) -> Message:
                    tool_calls=[ToolCall(name=t["name"], arguments=t["arguments"], id=t["id"])
                                for t in (r.tool_calls or [])],
                    tool_call_id=r.tool_call_id, name=r.name)
+
+
+def _actions(rows: Any) -> list[Action]:
+    """Actions as a statement returned them (batched.RECORD): as
+    conversation_actions() reads them back."""
+    return [Action(tool=a["tool"], args=dict(a["args"] or {}), ok=bool(a["ok"]),
+                   error=a["error"], denied=bool(a["denied"])) for a in (rows or ())]
+
+
+def _deep(x: Any) -> int:
+    """About the memory `x` takes, in bytes, with what it holds: Python's own
+    count of each object (sys.getsizeof) -- a Thai character two bytes, an
+    object its header -- through dicts, lists and dataclasses."""
+    n = sys.getsizeof(x)
+    if isinstance(x, dict):
+        n += sum(_deep(k) + _deep(v) for k, v in x.items())
+    elif isinstance(x, (list, tuple)):
+        n += sum(_deep(v) for v in x)
+    elif hasattr(x, "__dict__"):
+        n += _deep(vars(x))
+    return n
+
+
+def _held(m: Message) -> int:
+    """What a message kept takes (Histories): itself, its text, its tool
+    calls and their arguments."""
+    return _deep(m)
+
+
+def _held_action(a: Action) -> int:
+    return _deep(a)
+
+
+class Histories:
+    """Conversations as their last turn on this process left them (v85): the
+    messages the next turn's model is shown and the actions its tools read,
+    as the database holds them -- an assistant's tool calls and the actions'
+    arguments as STEP and RECORD return them, JSONB's -- with the counters
+    the turn's end returned (batched.COUNTERS). A turn whose lease returns
+    the same counters uses them and reads neither: every write to a
+    conversation's messages or actions counts itself on its row, in the
+    statement that makes it, and the counters only go up -- whichever process
+    wrote. Least recently used out past `budget` bytes of what they hold; 0
+    keeps none. PostgreSQL's turns (Runtime.batched): SQLite reads them in
+    process, with no round trip to save."""
+
+    def __init__(self, budget: int = 64 << 20):
+        self.budget = budget
+        self._rows: OrderedDict[str, tuple[tuple[int, ...], tuple[Message, ...],
+                                           tuple[Action, ...], int, int]] = OrderedDict()
+        self._size = 0
+        self._lock = threading.Lock()
+        self.hits = self.misses = 0
+
+    def get(self, cid: str, counters: tuple[int, ...]
+            ) -> tuple[tuple[Message, ...], tuple[Action, ...], int, int] | None:
+        """The conversation kept, if its counters are these: its messages, its
+        actions, the next message's seq, and what they hold (put's `size`)."""
+        with self._lock:
+            got = self._rows.get(cid)
+            if got is None or got[0] != counters:
+                self.misses += 1
+                return None
+            self._rows.move_to_end(cid)
+            self.hits += 1
+            return got[1], got[2], got[3], got[4]
+
+    def put(self, cid: str, counters: tuple[int, ...], messages: list[Message],
+            actions: list[Action], next_seq: int, size: int | None = None) -> None:
+        """`size`: what they hold (_held), as the turn counted it while it
+        added to them; counted here if not given."""
+        if size is None:
+            size = sum(map(_held, messages)) + sum(map(_held_action, actions))
+        with self._lock:
+            old = self._rows.pop(cid, None)
+            if old is not None:
+                self._size -= old[4]
+            if self.budget <= 0 or size > self.budget // 8:     # none: or one is too big a share
+                return
+            self._rows[cid] = (counters, tuple(messages), tuple(actions), next_seq, size)
+            self._size += size
+            while self._size > self.budget:
+                _cid, gone = self._rows.popitem(last=False)
+                self._size -= gone[4]
+
+    def forget(self, cid: str) -> None:
+        with self._lock:
+            old = self._rows.pop(cid, None)
+            if old is not None:
+                self._size -= old[4]
+
+    @property
+    def size(self) -> int:
+        return self._size
 
 
 def _event(conn: Connection, cid: str, turn: int, kind: str, data: dict[str, Any]) -> dict:
@@ -218,6 +335,8 @@ class Runtime:
         # A step's writes as one statement (batched.py, v84): PostgreSQL's,
         # where each statement is a round trip; SQLite keeps them one by one.
         self.batched = engine.dialect.name == "postgresql"
+        # Conversations as their last turn here left them (v85).
+        self.histories = Histories(settings.history_cache_mb << 20)
 
     def alone(self, stmt: Any, params: dict[str, Any]) -> Any:
         """One statement that stands alone, in autocommit -- no BEGIN and no
@@ -228,7 +347,8 @@ class Runtime:
             now = utcnow()
             params = {**params, "now": now,
                       "expires": now + timedelta(seconds=self.settings.lease_seconds)}
-            return conn.execute(stmt, params).first()
+            result = conn.execute(stmt, params)
+            return result.first() if result.returns_rows else None
 
     @property
     def in_flight(self) -> int:
@@ -385,6 +505,11 @@ class Runtime:
                 conversation_id=cid, seq=0, turn=0, role="system", content=prompt,
                 platform=True, created_at=now))
             _event(conn, cid, 0, "conversation.opened", {"model": spec.name})
+        if self.batched:
+            # Its first turn reads nothing back (v85): the conversation as it
+            # was just written, and the counters it was written with.
+            self.histories.put(cid, (0, 1, 0, 0), [Message(role="system", content=prompt)],
+                               [], 1)
         return self.get_conversation(tenant_id, cid)
 
     def get_conversation(self, tenant_id: str, cid: str) -> dict[str, Any]:
@@ -513,50 +638,37 @@ class Runtime:
         """The lease, on an admitted slot -- given back if the lease is refused.
         A lease of the conversation's that this process owes (release_later)
         is given back first, in the same transaction: the turn that asks for
-        it once the database answers again is not refused for it (409)."""
+        it once the database answers again is not refused for it (409). On
+        PostgreSQL, owing none, the lease is one statement standing alone
+        (v85), given back by a second if the turn is refused."""
         owner = f"{self.node}:{uuid.uuid4().hex[:8]}"
         try:
-            s = self.settings
             owed = self._owed(cid)
-            with transaction(self.engine, write=True) as conn:
-                for old in owed:
-                    conn.execute(_Q_RELEASE, {"cid": cid, "owner": old})
-                # The lease first, and the conversation as the lease finds it:
-                # the UPDATE waits out a turn that is finishing, and RETURNING
-                # gives the row that turn left -- a row read before the lease
-                # could be one it has since changed (its tool calls, who it
-                # verified). A closed conversation takes no lease.
-                now = utcnow()
-                row = conn.execute(_Q_LEASE, {
-                    "cid": cid, "tenant": tenant_id, "now": now, "owner": owner,
-                    "expires": now + timedelta(seconds=s.lease_seconds)}).first()
-                if row is None:
-                    if self._conversation(conn, tenant_id, cid).status != "open":
-                        raise E.ConversationClosed()
-                    if self.metrics:
-                        self.metrics.rejections.labels("turn_in_progress").inc()
-                    raise E.TurnInProgress(retry_after=2)
-                # Any refusal below rolls the lease back with the transaction.
-                if row.turns >= s.max_turns:
-                    raise E.Conflict(f"the conversation has had its {s.max_turns} turns; "
-                                     f"open a new one")
-                if (row.cost_picousd >= s.conversation_budget_picousd or
-                        row.prompt_tokens + row.completion_tokens >= s.conversation_max_tokens):
-                    raise E.BudgetExhausted("this conversation has spent its budget; open a "
-                                            "new one", scope="conversation")
-                daily = row.pasar_daily
-                if daily is not None and costs.spent_today(conn, tenant_id) >= daily:
-                    raise E.BudgetExhausted("the daily spending limit is reached",
-                                            retry_after=seconds_to_utc_midnight(),
-                                            scope="tenant")
-                try:
-                    spec = self.registry.resolve(row.model)
-                except ModelError as e:
-                    raise E.BadRequest(f"this conversation's model is no longer offered: {e}")
-            if owed:                            # committed: given back
-                with self._lock:
+            if self.batched and not owed:
+                row, spec, daily = self._lease_alone(tenant_id, cid, owner)
+            else:
+                with transaction(self.engine, write=True) as conn:
                     for old in owed:
-                        self._unreleased.pop(("lease", cid, old), None)
+                        conn.execute(_Q_RELEASE, {"cid": cid, "owner": old})
+                    # The lease first, and the conversation as the lease finds
+                    # it: the UPDATE waits out a turn that is finishing, and
+                    # RETURNING gives the row that turn left -- a row read
+                    # before the lease could be one it has since changed (its
+                    # tool calls, who it verified). A closed conversation takes
+                    # no lease.
+                    now = utcnow()
+                    row = conn.execute(_Q_LEASE, {
+                        "cid": cid, "tenant": tenant_id, "now": now, "owner": owner,
+                        "expires": now + timedelta(seconds=self.settings.lease_seconds)}).first()
+                    if row is None:
+                        self._refused(conn, tenant_id, cid)
+                    # Any refusal below rolls the lease back with the transaction.
+                    daily = row.pasar_daily
+                    spec = self._admissible(row, tenant_id, conn, daily)
+                if owed:                        # committed: given back
+                    with self._lock:
+                        for old in owed:
+                            self._unreleased.pop(("lease", cid, old), None)
             turn = Turn(self, tenant_id, row, owner, spec, daily)
         except BaseException as e:
             self.admission.release()
@@ -568,6 +680,73 @@ class Runtime:
             raise
         self._admitted(+1)
         return turn
+
+    def _lease_alone(self, tenant_id: str, cid: str, owner: str) -> tuple[Any, ModelSpec,
+                                                                        int | None]:
+        """_lease()'s statement standing alone, in autocommit (v85): one round
+        trip where a transaction was three, taken only if a turn may run
+        (_Q_LEASE_ADMIT). No row: why, read after. A model withdrawn since
+        is found once the lease is had, and the lease given back."""
+        s = self.settings
+        row = self.alone(_Q_LEASE_ADMIT, {
+            "cid": cid, "tenant": tenant_id, "owner": owner, "max_turns": s.max_turns,
+            "max_cost": s.conversation_budget_picousd, "max_tokens": s.conversation_max_tokens,
+            "day_start": utcnow().replace(hour=0, minute=0, second=0, microsecond=0)})
+        if row is None:
+            with self.engine.connect() as conn:
+                self._refused(conn, tenant_id, cid, why=True)
+        try:
+            spec = self._model(row)
+        except BaseException as refused:
+            try:
+                self.alone(_Q_RELEASE, {"cid": cid, "owner": owner})
+            except Exception as e:  # noqa: BLE001 -- the refusal is what the client hears
+                if not unavailable(e):
+                    raise
+                self.release_later(cid, owner)
+            raise refused
+        return row, spec, row.pasar_daily
+
+    def _refused(self, conn: Connection, tenant_id: str, cid: str, why: bool = False) -> None:
+        """Why the lease was not had: the conversation closed, or a turn
+        running -- or, `why` (the lease taken only if a turn may run), the
+        refusal its row and its tenant's day give, which a turn running
+        comes before; none of them, and it was a turn that has just ended."""
+        row = self._conversation(conn, tenant_id, cid)
+        if row.status != "open":
+            raise E.ConversationClosed()
+        held = (row.lease_owner is not None and row.lease_expires_at is not None
+                and _aware(row.lease_expires_at) > utcnow())
+        if why and not held:
+            self._admissible(row, tenant_id, conn,
+                             conn.execute(_Q_DAILY, {"tenant": tenant_id}).scalar(), model=False)
+        if self.metrics:
+            self.metrics.rejections.labels("turn_in_progress").inc()
+        raise E.TurnInProgress(retry_after=2)
+
+    def _admissible(self, row: Any, tenant_id: str, conn: Connection | None,
+                    daily: int | None, model: bool = True) -> ModelSpec | None:
+        """A turn on the conversation `row`, if one may run -- its model, if
+        `model` -- or what the client is told."""
+        s = self.settings
+        if row.turns >= s.max_turns:
+            raise E.Conflict(f"the conversation has had its {s.max_turns} turns; "
+                             f"open a new one")
+        if (row.cost_picousd >= s.conversation_budget_picousd or
+                row.prompt_tokens + row.completion_tokens >= s.conversation_max_tokens):
+            raise E.BudgetExhausted("this conversation has spent its budget; open a "
+                                    "new one", scope="conversation")
+        if daily is not None and costs.spent_today(conn, tenant_id) >= daily:
+            raise E.BudgetExhausted("the daily spending limit is reached",
+                                    retry_after=seconds_to_utc_midnight(),
+                                    scope="tenant")
+        return self._model(row) if model else None
+
+    def _model(self, row: Any) -> ModelSpec:
+        try:
+            return self.registry.resolve(row.model)
+        except ModelError as e:
+            raise E.BadRequest(f"this conversation's model is no longer offered: {e}")
 
 
 def _aware(t: datetime) -> datetime:
@@ -587,6 +766,11 @@ class Turn:
         self._released = False
         self._lease_cleared = False     # the turn's last transaction gave the lease back
         self._unanswered = False        # the database did not answer this turn (v83)
+        # The conversation as stored, kept for its next turn once this one is
+        # done (Histories, v85): PostgreSQL's turns; None, not kept.
+        self._stored: list[Message] | None = None
+        self._stored_actions: list[Action] | None = None
+        self._stored_size = 0           # what they hold (_held), counted as they grow
 
     # --- the lease --------------------------------------------------------
     def release(self) -> None:
@@ -648,8 +832,10 @@ class Turn:
         beat = asyncio.ensure_future(self._beat(keepalive))
         try:
             return await self._arun(text, emit or (lambda _e: None))
-        except Exception as e:
-            if unavailable(e):
+        except BaseException as e:
+            # Whatever it wrote, nothing of it is kept: the next turn reads.
+            self.rt.histories.forget(self.cid)
+            if isinstance(e, Exception) and unavailable(e):
                 self._unanswered = True
             raise
         finally:
@@ -801,18 +987,27 @@ class Turn:
     # --- the turn's transactions, each run in a worker thread --------------
     def _open(self, text: str) -> tuple[list[dict], Price | None]:
         """The customer's message, after answering what a crash left
-        unanswered; and the model's price (cached)."""
+        unanswered; and the model's price (cached). On PostgreSQL, the
+        conversation as this process's last turn of it left it, if its
+        counters say nothing has been written since (Histories, v85): no
+        reads, and the message one statement standing alone."""
+        rt = self.rt
+        self.call_seq = int(self.row.tool_calls)
+        self.verified = list(self.row.verified or [])
+        if rt.batched:
+            kept = rt.histories.get(self.cid, tuple(int(getattr(self.row, k))
+                                                    for k in B.COUNTERS))
+            if kept is not None:
+                return self._open_kept(text, *kept)
         out_events: list[dict] = []
-        with transaction(self.rt.engine, write=True) as conn:
+        with transaction(rt.engine, write=True) as conn:
             rows = conn.execute(_Q_MESSAGES, {"cid": self.cid}).all()
             self.messages = [_message(r) for r in rows]
             self.next_seq = rows[-1].seq + 1 if rows else 0
             # Every tool_calls row counts itself on the conversation (record(),
             # _answer()), numbered from 0: the next is the count.
-            self.call_seq = int(self.row.tool_calls)
             self.actions = conversation_actions(conn, self.cid)
             self.action_seq = len(self.actions)
-            self.verified = list(self.row.verified or [])
             answered = {x.tool_call_id for x in self.messages if x.role == "tool"}
             dangling = [tc for x in self.messages if x.role == "assistant"
                         for tc in x.tool_calls if tc.id not in answered]
@@ -821,12 +1016,12 @@ class Turn:
                                                turn=self.row.turns, platform=True))
             now = utcnow()
             started = {"repaired": len(dangling)}
-            if self.rt.batched:
+            if rt.batched:
                 row = conn.execute(B.OPEN, {
                     "cid": self.cid, "owner": self.owner, "m_seq": self.next_seq,
                     "m_turn": self.number, "m_content": text, "v_turns": self.number,
                     "d_n_messages": 1, "e_payload": started, "now": now,
-                    "expires": now + timedelta(seconds=self.rt.settings.lease_seconds)}).first()
+                    "expires": now + timedelta(seconds=rt.settings.lease_seconds)}).first()
                 if row is None:
                     raise LeaseLost(f"conversation {self.cid}: the turn outlived its lease")
                 started_ev = {"id": int(row.event_id), "type": "turn.started",
@@ -840,7 +1035,49 @@ class Turn:
             self.messages.append(Message(role="user", content=text))
             self.next_seq += 1
             out_events.append(started_ev)
-        return out_events, self.rt.price(None, self.spec)
+        if rt.batched:
+            # Read from the database, the repairs' answers and her message as
+            # it reads them back: the conversation as stored.
+            self._stored, self._stored_actions = list(self.messages), list(self.actions)
+            self._stored_size = (sum(map(_held, self._stored))
+                                 + sum(map(_held_action, self._stored_actions)))
+        return out_events, rt.price(None, self.spec)
+
+    def _open_kept(self, text: str, messages: tuple[Message, ...], actions: tuple[Action, ...],
+                   next_seq: int, size: int) -> tuple[list[dict], Price | None]:
+        """_open() on the conversation kept from its last turn here: a turn
+        that finished, so nothing of it is left unanswered."""
+        if _store.CHECK_KEPT:
+            self._check_kept(messages, actions, next_seq)
+        self.messages, self.actions = list(messages), list(actions)
+        self.next_seq, self.action_seq = next_seq, len(actions)
+        started = {"repaired": 0}
+        row = self.rt.alone(B.OPEN, {
+            "cid": self.cid, "owner": self.owner, "m_seq": self.next_seq,
+            "m_turn": self.number, "m_content": text, "v_turns": self.number,
+            "d_n_messages": 1, "e_payload": started})
+        if row is None:
+            raise LeaseLost(f"conversation {self.cid}: the turn outlived its lease")
+        self.messages.append(Message(role="user", content=text))
+        self.next_seq += 1
+        self._stored, self._stored_actions = list(self.messages), list(self.actions)
+        self._stored_size = size + _held(self.messages[-1])
+        return ([{"id": int(row.event_id), "type": "turn.started", "turn": self.number,
+                  "data": started}], self.rt.price(None, self.spec))
+
+    def _check_kept(self, messages: tuple[Message, ...], actions: tuple[Action, ...],
+                    next_seq: int) -> None:
+        """CHECK_KEPT: the conversation kept against the database's (no one
+        else writes it while this turn holds its lease)."""
+        with self.rt.engine.connect() as conn:
+            rows = conn.execute(_Q_MESSAGES, {"cid": self.cid}).all()
+            fresh = [_message(r) for r in rows]
+            fresh_actions = conversation_actions(conn, self.cid)
+        if (repr(fresh) != repr(list(messages)) or repr(fresh_actions) != repr(list(actions))
+                or (rows[-1].seq + 1 if rows else 0) != next_seq):
+            raise _store.kept_differs(f"conversation {self.cid}: what its last turn left kept "
+                                      f"is not the database's")
+        _store.KEPT_CHECKS[0] += 1
 
     def _spent_today(self) -> int:
         with self.rt.engine.connect() as conn:
@@ -915,6 +1152,12 @@ class Turn:
             "e_payload": data})
         if row is None:                     # no row: the lease is no longer this turn's
             return True, None
+        if self._stored is not None:
+            # As _message() reads it back: its tool calls as JSONB holds them.
+            self._keep(Message(role="assistant", content=msg.content or "",
+                               tool_calls=[ToolCall(name=t["name"], arguments=t["arguments"],
+                                                    id=t["id"])
+                                           for t in (row.tool_calls or [])]))
         return False, {"id": int(row.event_id), "type": "model.call", "turn": self.number,
                        "data": data}
 
@@ -931,6 +1174,14 @@ class Turn:
             if fallback:
                 self.next_seq += 1
             self._lease_cleared = True
+            if self._stored is not None:
+                if fallback:
+                    self._keep(Message(role="assistant", content=FALLBACK))
+                # Kept for the next turn, with the counters its lease will see
+                # if nothing is written to the conversation before it.
+                self.rt.histories.put(self.cid, tuple(int(row._mapping[k]) for k in B.COUNTERS),
+                                      self._stored, self._stored_actions or [], self.next_seq,
+                                      self._stored_size)
             return {"id": int(row.event_id), "type": "turn.completed", "turn": self.number,
                     "data": result}
         with transaction(self.rt.engine, write=True) as conn:
@@ -964,6 +1215,8 @@ class Turn:
         if refusal is not None:
             with transaction(rt.engine, write=True) as conn:
                 ev = self._answer(conn, tc, {"ok": False, "error": refusal}, step, self.number)
+            if self._stored is not None:
+                self._keep(self.messages[-1])               # its answer, as written
             if rt.metrics:
                 rt.metrics.tool_call(tc.name if tc.name in TOOL_NAMES else "unknown", "refused",
                                      False, 0.0, 1)
@@ -1009,15 +1262,15 @@ class Turn:
                 "error": out.result.get("error"), "is_write": out.is_write,
                 "customer_seq": out.customer_seq, "latency_ms": int(out.seconds * 1000)})
 
-        def record_one(conn: Connection, out: ToolOutcome, payload: str) -> None:
-            """record(), as one statement (PostgreSQL), in the call's transaction:
-            a turn that lost its lease raises, and everything rolls back."""
-            now = utcnow()
+        def params(out: ToolOutcome, payload: str) -> tuple[dict[str, Any], dict[str, Any],
+                                                            bool]:
+            """A one-statement record's parameters (batched.RECORD, READ), its
+            tool.result's data, and whether who is verified changes."""
             verified = out.verified if out.verified != sorted(verified_before) else None
             data = {"step": step, "tool": tc.name, "args": args, "ok": out.result.get("ok"),
                     "error": out.result.get("error"), "is_write": out.is_write,
                     "customer_seq": out.customer_seq, "latency_ms": int(out.seconds * 1000)}
-            row = conn.execute(B.RECORD[verified is not None], {
+            return ({
                 "cid": self.cid, "owner": self.owner, "t_seq": call_seq,
                 "t_tenant": self.tenant_id, "t_user": self.user_id, "t_turn": self.number,
                 "t_step": step, "t_call": tc.id, "t_tool": tc.name, "t_args": args,
@@ -1032,21 +1285,48 @@ class Turn:
                 "m_seq": msg_seq, "m_content": payload,
                 **({"v_verified": verified} if verified is not None else {}),
                 "d_tool_calls": 1, "d_n_actions": len(out.actions), "d_n_messages": 1,
-                "e_payload": data, "now": now,
-                "expires": now + timedelta(seconds=rt.settings.lease_seconds)}).first()
-            if row is None:
-                raise LeaseLost(f"conversation {self.cid}: the turn outlived its lease")
+                "e_payload": data}, data, verified is not None)
+
+        def recorded(row: Any, payload: str, data: dict[str, Any]) -> None:
             box["payload"] = payload
             box["event"] = {"id": int(row.event_id), "type": "tool.result",
                             "turn": self.number, "data": data}
+            box["actions"] = _actions(row.actions)      # as stored, for the next turn
+
+        def record_one(conn: Connection, out: ToolOutcome, payload: str) -> None:
+            """record(), as one statement (PostgreSQL), in the call's transaction:
+            a turn that lost its lease raises, and everything rolls back."""
+            p, data, verifies = params(out, payload)
+            now = utcnow()
+            row = conn.execute(B.RECORD[verifies], {
+                **p, "now": now,
+                "expires": now + timedelta(seconds=rt.settings.lease_seconds)}).first()
+            if row is None:
+                raise LeaseLost(f"conversation {self.cid}: the turn outlived its lease")
+            recorded(row, payload, data)
+
+        def record_alone(out: ToolOutcome) -> bool:
+            """A call that only read, recorded by one statement standing alone
+            (PostgreSQL, v85) -- if the customer's world is still the one it
+            read: else False, nothing written, and it runs again."""
+            payload = json.dumps(out.result, ensure_ascii=False, default=str)
+            p, data, verifies = params(out, payload)
+            row = rt.alone(B.READ[verifies], {**p, "w_tenant": self.tenant_id,
+                                              "w_user": self.user_id, "w_seq": out.world_seq})
+            if row.event_id is None:
+                if row.world_now is not None and int(row.world_now) == out.world_seq:
+                    raise LeaseLost(f"conversation {self.cid}: the turn outlived its lease")
+                return False
+            recorded(row, payload, data)
+            return True
 
         try:
             out = run_tool(rt.engine, tenant_id=self.tenant_id, user_id=self.user_id,
                            name=tc.name, args=args, verified=verified_before,
                            prior_actions=self.actions, strict_money=bool(self.row.strict_money),
-                           record=record)
-        except LeaseLost:
-            raise
+                           record=record, record_alone=record_alone if rt.batched else None)
+        except (LeaseLost, _store.KeptDiffers):
+            raise           # a test's check that failed fails the turn, not the call
         except Exception as e:  # noqa: BLE001 -- one call fails, not the turn
             if unavailable(e):
                 raise       # the database did not answer: the turn ends (503), not the call
@@ -1062,10 +1342,14 @@ class Turn:
                                              f"({type(e).__name__}); nothing was changed"}
             with transaction(rt.engine, write=True) as conn:
                 ev = self._answer(conn, tc, failure, step, self.number)
+            if self._stored is not None:
+                self._keep(self.messages[-1])               # its answer, as written
             return ({"tool": tc.name, "args": args, "ok": False, "error": failure["error"],
                      "dispatched": False}, [ev])
         self.messages.append(Message(role="tool", name=tc.name, tool_call_id=tc.id,
                                      content=box["payload"]))
+        if self._stored is not None:
+            self._keep(self.messages[-1], box["actions"])
         self.actions.extend(out.actions)
         self.verified = out.verified
         self.call_seq += 1
@@ -1077,6 +1361,15 @@ class Turn:
             rt.metrics.tool_call(tc.name, outcome, out.is_write, out.seconds, out.attempts)
         return ({"tool": tc.name, "args": args, "ok": out.result.get("ok"),
                  "error": out.result.get("error"), "dispatched": True}, [box["event"]])
+
+    def _keep(self, m: Message, actions: Any = ()) -> None:
+        """A message, and the actions of its call, added to the conversation
+        as stored (Histories), and counted."""
+        self._stored.append(m)
+        self._stored_size += _held(m)
+        if actions:
+            self._stored_actions = [*(self._stored_actions or []), *actions]
+            self._stored_size += sum(map(_held_action, actions))
 
     def _holds(self) -> bool:
         """Whether this turn still holds its conversation's lease."""

@@ -72,6 +72,15 @@ What holds it together, and how each claim is checked:
   server 19 ms of CPU where it cost 24–26, and is answered in 37 ms at the
   median where it took 46; with the database 1.4 ms further off, in 86 ms
   where it took 144 ([below](#one-statement-a-step-v84)).
+- **Fewer reads a turn.** On PostgreSQL a turn no longer reads back what its
+  process already has: a customer's slice is one statement where it was
+  eleven, a call that only reads is its record alone — written only while her
+  world is still the one it read — and a conversation is kept from its last
+  turn on the process while its counters say no one has written to it since:
+  14.6 round trips a turn where v84 made 30.8, in 0.6 transactions where it
+  had 4.2, the server's CPU 13–19% less; with the database 1.4 ms further off,
+  a turn is answered in 57 ms where it took 88
+  ([below](#fewer-reads-a-turn-v85)).
 
 An independent review of the service before release reported thirteen defects
 — a model's bad arguments could crash a turn, a key could be freed after its
@@ -91,11 +100,16 @@ release (#72). The review of v84's one-statement writes found seven — a turn
 whose end was written and whose answer was lost run again under its key, a
 tool call whose lease was taken mid-call answered 500, inserts made without
 the lease and rolled back, and four in how it was measured — each fixed
-before release (#73).
+before release (#73). The review of v85's kept data found three — requests on
+a conversation refused told that a turn was running, conversations kept that
+held ten times their budget, a test switch that could not fail a test — and
+where the load test had found a slice planned as a scan of its tenant before
+the statistics counted it, a shape of the fix that still was: each fixed and
+tested before release (#74).
 
 ```
 pip install -r requirements-service.txt      # the benchmark itself still needs nothing
-python -m tests.test_service                 # 159 checks on SQLite; PASAR_TEST_POSTGRES_URL, 77 more
+python -m tests.test_service                 # 160 checks on SQLite; PASAR_TEST_POSTGRES_URL, 87 more
 python scripts/service_sweep.py --self-test  # the real-model kit on a stand-in provider: no key
 ```
 
@@ -193,10 +207,13 @@ POST /v1/conversations/{id}/messages
 Runtime.abegin_turn
   │  admission: at most PASAR_MAX_CONCURRENT_TURNS here                   503 Retry-After
   │  the lease: UPDATE ... WHERE (free or expired) AND open RETURNING *   409
+  │     (on PostgreSQL one statement alone, given back if refused: v85)
   │  budgets, on the row the lease returned: the conversation's, the day  429
   ▼
 Turn.arun ── txn: answer what a crash left unanswered; her message ───────▶ event turn.started
   │            (each txn in a worker thread; between them the turn holds none)
+  │            (on PostgreSQL, the conversation as its last turn here left it,
+  │             if the lease's counters say so: no reads, her message alone: v85)
   ├─▶ model call ··· awaited, outside any transaction, through the provider's gate:
   │     a slot (16 in flight) · retries with full jitter · circuit breaker
   │   txn: the ledger row (always) · counters + the lease renewed (one UPDATE)
@@ -204,6 +221,9 @@ Turn.arun ── txn: answer what a crash left unanswered; her message ───
   │        (on PostgreSQL one statement, no transaction of its own: v84)
   │
   ├─▶ each tool call: store.run_tool, ONE transaction
+  │     (a call that only reads, on PostgreSQL: none — her slice kept, or read
+  │      in one statement, and its record one statement, written only while
+  │      her write_seq is the one it read, else run again: v85)
   │     lock the customer (FOR UPDATE) · her slice, in order: the one kept
   │     from the last read if her write_seq has not moved · run the
   │     benchmark's tool on a copy · guards (money, isolation, values) · diff
@@ -311,7 +331,11 @@ table below); a tampered row found.
   from the tenant's sequence, taken without a lock, where the counter row it
   replaced was one lock all of a tenant's creating writes shared (Measured;
   `test_ids` holds one customer's write open and times another's).
-- **Reads take no lock** and see one snapshot (REPEATABLE READ).
+- **Reads take no lock** and see one snapshot (REPEATABLE READ) — on
+  PostgreSQL, since v85, one statement and no transaction: the customer's
+  slice as kept, or read in one statement, and the call recorded by a
+  statement that writes only while her write_seq is still the one the slice
+  was read at; else the call runs again on her world as it is now.
 - **Backpressure, not queues.** Per process: at most `PASAR_MAX_CONCURRENT_TURNS`
   turns (else 503 at once, Retry-After). Per provider, at most
   `PASAR_PROVIDER_CONCURRENCY` calls in flight — the deployment's, each process
@@ -345,7 +369,12 @@ table below); a tampered row found.
   ledger row, the conversation's counters and lease, the message and its
   event; a tool call's record; a turn's start and its end — and those that
   stand alone run without a transaction of their own: a turn is 30.8 round
-  trips where it was 60.7, counted by PostgreSQL (Measured).
+  trips where it was 60.7, counted by PostgreSQL (Measured). And since v85 a
+  turn reads nothing it already has: a customer's slice is one statement
+  where it was eleven, a call that only reads is its record alone, and the
+  turn's start is the lease and her message, the conversation kept from its
+  last turn on the process while its counters say no one has written to it
+  since — 14.6 round trips a turn, in 0.6 transactions (Measured).
 
 *Measured* — below.
 
@@ -369,6 +398,10 @@ table below); a tampered row found.
   and a write the database refuses anyway is undone to a savepoint and recorded
   as refused, by the rule it broke. A refused call is logged as the tools log
   their own refusals.
+- **Statistics for a new tenant.** Seeding a tenant ends with ANALYZE of the
+  tables it filled (PostgreSQL, v85): until autovacuum's next one, the
+  planner's statistics would not count it, and a customer's slice was planned
+  as a scan of her tenant (WHAT_FAILED #74).
 - **Migrations** (Alembic, `pasarbench/service/migrations`): the tests migrate
   an empty database to head and compare it with `schema.py` — no difference on
   either database — then down to nothing and up again.
@@ -455,7 +488,8 @@ runs it:
 | a customer's slice, kept | a second read with her write_seq unchanged uses the first's slice (one read of her tables, the same answer); a write makes the next read read again, and it sees the write; rows keyed by plain str; `copy_world` equal to `deepcopy`, a nested value included, and nothing the copy changes reaching the original; off at 0; on both databases |
 | the pool | a connection back within seconds is lent with no round trip, one idle longer is pinged, and one whose session the server ended (`pg_terminate_backend`) is replaced either way before it is lent: the next transaction runs, on a new session (PostgreSQL) |
 | a database that goes silent | a connection's bounds as the server holds them (`statement_timeout` at 80% of `PASAR_DB_TIMEOUT`, idle in a transaction at three times it) and as the kernel does (keepalives, `TCP_USER_TIMEOUT`); a statement past it ended by the server, the connection kept; one held on a lock past its deadline shut down by the watchdog, the next checkout refused at once, one a second later answered and the silence over; a shorter deadline's shutdown refusing nothing, and a longer one held to the timeout; after a restart, the first trial replacing a dead connection within its own checkout and ending the silence at once; an operator's long work not bounded; a listener that never answers: a connection given up in 2 s, then `/readyz` and a request answered 503 at once; `/readyz` within 2 s where connecting takes 5, and 200 at once with every connection of the pool lent; a turn's write held past the timeout answered 503, its lease given back by the releaser within 2 s or by the conversation's next turn at once, and its Idempotency-Key forgotten so that the same request runs again under it (PostgreSQL); the rules for a trial — one at a time, the next after one fails, even as it makes its connection again, or is never heard from — and a silence said once a minute at most; what is not the database failing to answer — a serialization failure, a deadlock, a statement's own limits, a constraint broken, a table SQLite does not have, a FATAL refusing a connection; a write that waits out SQLite's lock answered 503 and its key forgotten; a lease whose transaction went unanswered owed back; a database without the schema 500 |
-| one statement a step | each one-statement write compiled again with its own parameters as SQLAlchemy's column keys, nothing added to it; the same two turns — three tool calls, an escalation among them — and a turn its provider fails write the same rows one statement a step as one at a time, in 27 statements and 5 transactions fewer; a turn whose lease is another's writes its model call's ledger row and nothing else — its end, a tool call's record and its start not so much as an event id drawn; a statement that stands alone timed from when it has its connection, not from before a wait for one; a turn that loses its lease mid-way answers as on SQLite, its key kept (PostgreSQL) |
+| one statement a step | each one-statement write compiled again with its own parameters as SQLAlchemy's column keys, nothing added to it; the same two turns — three tool calls, an escalation among them — and a turn its provider fails write the same rows one statement a step as one at a time, in 31 statements and 9 transactions fewer (v85: the reads and the turn's start too); a turn whose lease is another's writes its model call's ledger row and nothing else — its end, a tool call's record and its start not so much as an event id drawn — and a read recorded alone writes nothing either, saying whether the lease or her world moved; a statement that stands alone timed from when it has its connection, not from before a wait for one; a turn that loses its lease mid-way answers as on SQLite, its key kept (PostgreSQL) |
+| what a turn keeps (v85) | a conversation's turns on one process read nothing back — the first from what its opening wrote, the next from what the turn before left: 8 statements and no transaction for two reads; after another process's turn, the next turn here reads the conversation whole again; a read on a slice kept from before another process cancelled her order runs again on her world, recorded at the write after, and answers that the order is cancelled; a turn that may not run never takes the lease — eight requests at once from two processes on a conversation out of turns are each told 409, out of budget 429, none that a turn is running; a slice in one statement equal to the slice one table at a time — row order and value types too — for every customer of two worlds; a tenant seeded a moment ago in the planner's statistics, and a slice of it reading a bounded number of buffers an order (33 for one order, where the first statement read 1.1 million); the conversations kept within their budget, counted as Python holds them, their tool calls' arguments too. Throughout the suite, every slice and conversation used from what was kept is compared with the database as it is (`store.CHECK_KEPT`) — the 313 reference solutions and 40 multi-turn episodes on both databases among them — a difference fails its turn, and the suite fails if any was found (PostgreSQL) |
 | turns that wait | 24 turns at once on 4 worker threads, three model calls of 0.5 s each, done together in 1.7 s, not the 9 they would take a thread each; a running turn finishes in 0.6 s while every other handler's thread is held for three; a turn cancelled while it waits for a thread gives its slot back; the gate's slots shared by threads and coroutines, its retries the same from either |
 | limits a deployment shares | 16 calls at once shared out 6, 5 and 5, and given back by a process that leaves at once and by one that dies within three heartbeats; a limit resized under waiting threads and coroutines, and shrunk below the slots in use; a tenant's bucket for two processes refusing the 4th request where each process's own admitted 6, remembering a refusal until the time it gave, draining a bucket spent under a slower rate at the new one, two processes with different rates on one bucket admitting no more than the looser allows, 24 clients on 4 processes at 3,000 a second admitting no more than the limit, a full bucket whose time is ahead saying how far, and on a database not migrated counting alone, as v81 did; a stop held on a heartbeat that never ends going within its timeout, and no row written after it; a breaker opening in one process held open in the other and adopted once; a call not sent, nor sent again, once its provider's breaker is open, and not counted the provider's failure; two servers on one database refusing a tenant's 3rd request whichever it reaches; `auto` sharing on PostgreSQL, and on SQLite for `serve --workers 2`; a malformed `PASAR_WORKERS` stopping `serve` alone; on PostgreSQL, with heartbeats 30 s apart, a join, a leave and an opening heard at once, a listener whose session is ended listening again with nothing logged outside the service's lines, and the tables UNLOGGED — on both databases |
 | a model call's transport | the same request through urllib and httpx side by side — the body byte for byte, the key, the content type, the user agent — the same answer, three calls over one connection kept alive; the same failures (a 503 and a 400 word for word, retried and not; a timeout, a refused connection); a redirect followed nowhere, the key never reaching the host it names |
@@ -1266,6 +1300,115 @@ What it does not do:
   — and two read the conversation's history and actions as the turn starts;
   a tool call that reads still has a transaction of its own (roadmap).
 
+### Fewer reads a turn (v85)
+
+What was left of a v84 turn's 30.8 statements, once its writes were one
+statement each, was mostly reading what the process already had and
+transactions around single statements:
+
+- **11 statements to read a customer's slice again** after one of her writes —
+  one a table, half these turns: 5.5 a turn.
+- **A transaction around each call that only reads** — BEGIN, her
+  write_seq, its record, COMMIT, 1.6 times a turn — so that the slice and the
+  record were of one state of her world.
+- **The conversation read back as each turn began** — its messages and its
+  actions, in a transaction of their own — when the turn before, on the same
+  process, had just written them.
+- **The lease in a transaction of its own**, so that a refused turn's lease
+  rolled back with it.
+
+On PostgreSQL, v85 keeps what it has and asks only what it must:
+
+1. **A slice is one statement** (`store._slice_statement`): each of her tables
+   one JSON array, in its order, and her write_seq — one snapshot, so no
+   transaction is needed around it — the tables of her orders read one order
+   at a time on their (tenant, order) index. It equals the slice read one
+   table at a time, row for row, in the same order and of the same types. Its
+   plan is the statistics' to choose, so seeding a tenant ends with ANALYZE:
+   a tenant they do not count was planned as a scan of it (WHAT_FAILED #74).
+2. **A call that only reads is one statement.** It runs on the slice kept for
+   her, with no transaction, and its record (`batched.READ`) writes only while
+   her write_seq is still the one that slice was read at. If her world has
+   moved — another conversation of hers, on another process, wrote — nothing
+   is written, and the call runs again on her world as it is now. A write
+   forgets the slice it ran on once it commits, so the read after it reads
+   her world first rather than try the old one.
+3. **A conversation is kept** (`runtime.Histories`, `PASAR_HISTORY_CACHE_MB`):
+   its messages and actions as its last turn on the process left them — as
+   stored: the tool calls' arguments and the actions' as JSONB returns them,
+   which orders an object's keys its own way and writes `1e2` as `100` — with
+   the counters that turn's end returned. The next turn's lease returns the
+   conversation's counters; if they are the same, nothing was written to it
+   since, by any process (every write counts itself, in the statement that
+   makes it), and the turn reads nothing. A turn that fails keeps nothing;
+   what is kept is counted as Python holds it, least recently used out.
+4. **The lease and her message stand alone**: the lease one statement, taken
+   only if a turn may run — the conversation's turns, budget and tokens, and
+   its tenant's day, checked in it — so a turn refused never holds it, and a
+   request on it at the same time is told why; her message one, when the
+   conversation was kept.
+
+What is written is what was: the same turns write the same rows in v85 as
+one statement at a time, and every run below replayed identically. And what
+was kept is what the database holds. Through the whole test suite — the 313
+reference solutions and 40 multi-turn episodes, on both databases, among
+them — every slice and every conversation a turn used from what it kept is
+compared with the database as it is, key order and value types too, and a
+difference fails the turn (`store.CHECK_KEPT`).
+
+Measured as v84 was, on the same two vCPUs, 2026-11-02, v84 and v85
+alternating — three runs of each, two with the database further off (median,
+and the range):
+
+| PostgreSQL, one process | v84 | v85 |
+|---|---|---|
+| a turn's statements, as PostgreSQL counted them | 30.8: 21.2, and 9.6 BEGIN, COMMIT, savepoints | 14.6: 12.6, and 2.0 |
+| … its transactions | 4.2 | 0.6 |
+| 1 client: turns a second | 26.0 (25.2–27.9) | 29.4 (28.7–33.5) |
+| … the server's CPU a turn (ms) | 19.1 (17.6–19.5) | 16.6 (14.9–16.8) |
+| … a turn, p50 / p95 / p99 (ms) | 36 / 47 / 54 | 32 / 42 / 53 |
+| 16 clients: turns a second | 42.7 (40.8–45.2) | 47.3 (45.3–49.4) |
+| … the server's CPU a turn (ms) | 17.9 (17.2–18.4) | 14.5 (14.3–15.2) |
+| … a turn, p50 / p95 / p99 (ms) | 345 / 492 / 575 | 300 / 450 / 541 |
+| ***The database further off*** | | |
+| 1 client: turns a second | 10.8 (10.7–10.9) | 16.1 (15.8–16.4) |
+| … a turn, p50 / p95 / p99 (ms) | 88 / 107 / 121 | 57 / 76 / 90 |
+| … what the relay added to a round trip, each run (ms) | 1.39, 1.46 | 1.49, 1.47 |
+| 16 clients: turns a second | 38.6 (36.0–41.3) | 43.7 (43.0–44.4) |
+| … a turn, p50 / p95 / p99 (ms) | 374 / 521 / 601 | 321 / 476 / 545 |
+| … what the relay added to a round trip, each run (ms) | 3.04, 2.30 | 4.39, 3.26 |
+
+What it says:
+
+1. **Half the statements again**: 14.6 a turn where v84 sent 30.8 and v83
+   60.7, and 0.6 transactions where there were 4.2 — those of the writes,
+   now the only transactions a turn has.
+2. **Less of the server's CPU**: 16.6 ms a turn at one client where it was
+   19.1, 14.5 at sixteen where it was 17.9 — 13% more turns a second at one
+   client, 11% at sixteen, where the two cores are the limit.
+3. **Further off, a third less of a turn's time.** With 1.4 ms on each round
+   trip, a turn at one client took 88 ms — 44 of them the relay's — and takes
+   57; one client gets 49% more turns a second. At sixteen clients, where a
+   turn waits for the cores more than for the database, 13% more — through a
+   relay that added more to v85's round trips than to v84's.
+4. **Nothing else moved**: every request answered 200, and every run replayed
+   identically. Measured after the review's fixes: before them, the same
+   comparison gave 20% and 6% more turns a second at one client and sixteen,
+   and 50% further off — the same story, run to run.
+
+What it does not do:
+
+- **Another process's turn is read again.** The conversation's counters have
+  moved, and the next turn on this process reads it whole, as v84 did every
+  turn; a read on a slice from before another process's write costs one
+  statement to find that out.
+- **The writes are as they were**: BEGIN, her lock, an id, a savepoint, the
+  rows, the record, COMMIT — ten statements a write, now a third of a turn's
+  (roadmap).
+- **SQLite is as it was**, in process, with no round trips to save.
+- **What it keeps is memory**: up to `PASAR_HISTORY_CACHE_MB` (64) of
+  conversations a process, the least recently used out first.
+
 ### With a real model
 
 The load test runs the service's own mock agent, so that what it measures is
@@ -1365,6 +1508,7 @@ found [WHAT_FAILED #67](WHAT_FAILED.md).
 | `PASAR_STRICT_MONEY` | 1 | the platform's money guard |
 | `PASAR_KEEP_ALIVE_SECONDS` | 75 | how long `serve` keeps an idle connection: longer than a load balancer's usual 60, so the balancer closes first (v81) |
 | `PASAR_SLICE_CACHE` | 2000 | customers' slices kept per process, by the write each was read at; 0 where another system writes the world tables (Measured, v80) |
+| `PASAR_HISTORY_CACHE_MB` | 64 | conversations' messages and actions kept per process as their last turn there left them, used while the conversation's counters say nothing was written since — on PostgreSQL; 0 keeps none (v85) |
 
 Day to day: `migrate` before a new version starts (migrations are additive
 first, then a release that stops using a column, then one that drops it);
@@ -1446,14 +1590,17 @@ no such variable.
 Built since this list was first written: ids without a tenant-wide lock
 (v79), a turn's CPU cut by three fifths (v80), turns that wait on their model
 without a thread (v81), one limit for the deployment (v82), a database that
-goes silent answered for (v83), and one statement a step (v84; all above).
+goes silent answered for (v83), one statement a step (v84), and fewer reads
+a turn (v85; all above).
 
-1. **Fewer reads a turn.** Of a turn's 30.8 round trips on PostgreSQL (v84),
-   5.5 read a customer's slice again after one of her writes — the write knows
-   the slice it leaves, and could keep it — and two read the conversation's
-   history and actions as the turn starts, which its counters could say are
-   still the ones kept from its last turn; and a tool call that reads has a
-   transaction of its own, a BEGIN and a COMMIT around its two statements.
+1. **Fewer statements a write.** A tool call that writes is ten statements in
+   a transaction — BEGIN, the customer's lock, an id from the sequence, a
+   savepoint, her write_seq, the rows, the outbox, the record, COMMIT — and
+   half of this workload's turns make one: a third of a turn's 14.6 round
+   trips (v85). Her lock and her write_seq could be one statement, checked
+   against the slice the call ran on as a read's record is; and the savepoint,
+   there so that a change the database refuses is undone alone, could be the
+   rare path of a transaction run again.
 2. **Tokens streamed from the provider.** Events are per step today; the
    backends do not stream.
 3. **The customer's own identity.** The storefront asserts which customer a
