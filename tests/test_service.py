@@ -1354,9 +1354,11 @@ def test_silent_database():
     for w in warm:
         w.close()
     with holder.connect() as conn:
+        # This database's sessions only: another run's on the cluster are not
+        # this test's to end (the review of v86 ran suites side by side).
         ended = conn.execute(text("SELECT count(pg_terminate_backend(pid)) FROM "
                                   "pg_stat_activity WHERE application_name = "
-                                  "'pasar_restart'")).scalar()
+                                  "'pasar_restart' AND datname = current_database()")).scalar()
     time.sleep(0.2)
     restart.pasar_silence.silent("a test")
     time.sleep(SILENT_RETRY + 0.1)
@@ -1564,7 +1566,8 @@ def test_one_statement_steps():
             for t, order in ((S.messages, "seq"), (S.events, "event_id"),
                              (S.usage_ledger, "step"), (S.tool_calls, "seq"),
                              (S.actions, "seq"), (S.conversations, "conversation_id"),
-                             (S.escalations, "escalation_id")):
+                             (S.escalations, "escalation_id"), (S.outbox, "event_id"),
+                             (S.customers, "user_id")):
                 got = []
                 for r in conn.execute(select(t).order_by(t.c[order])).mappings():
                     r = {k: v for k, v in r.items() if k not in drop}
@@ -1627,7 +1630,8 @@ def test_one_statement_steps():
     same = {t: batched[2][t] == one[2][t] for t in one[2]}
     check("[postgres] the same two turns -- three tool calls, an escalation among them -- "
           "write the same rows one statement a step as one statement at a time: messages, "
-          "events, the ledger, the tool calls and actions, the conversation, the escalation",
+          "events, the ledger, the tool calls and actions, the conversation, the escalation, "
+          "its outbox ticket, the customer's row",
           one[0].status_code == batched[0].status_code == 200
           and one[1].status_code == batched[1].status_code == 200 and all(same.values()),
           {t: ok for t, ok in same.items() if not ok} or None)
@@ -1643,11 +1647,12 @@ def test_one_statement_steps():
     fewer_tx = one[3]["transactions"] - batched[3]["transactions"]
     check("[postgres] …in fewer statements and transactions: a model call's step one "
           "statement (four before); a tool call's record one (five), and a call that only "
-          "reads no transaction, its write_seq checked by its record (v85); the turn's start "
-          "two, the lease and her message, with no reads (six: the conversation kept from "
-          "its opening); its end one (two). Only the write has a transaction of its own",
-          fewer == 4 + 3 * steps + 5 * reads + 4 * writes + 1
-          and fewer_tx == 2 + steps + reads + 1 and batched[3]["transactions"] == writes,
+          "reads no transaction, its write_seq checked by its record (v85); a write two, its "
+          "id and its change with its record, no transaction (twelve in one, v86); the "
+          "turn's start two, the lease and her message, with no reads (six: the "
+          "conversation kept from its opening); its end one (two). No transaction at all",
+          fewer == 4 + 3 * steps + 5 * reads + 10 * writes + 1
+          and fewer_tx == 2 + steps + reads + 1 + writes and batched[3]["transactions"] == 0,
           (dict(one[3]), dict(batched[3]), fewer, fewer_tx))
 
     # A lease taken away: what each statement writes when it is not the turn's.
@@ -2021,6 +2026,771 @@ def test_kept():
           f"({big.size:,} counted, {holds:,} held)",
           0.8 * holds <= big.size <= 2 * holds, (big.size, holds))
     other.dispose()
+    engine.dispose()
+
+
+def test_one_statement_writes():
+    """A tool call that writes, on PostgreSQL (v86): its change to the
+    customer's world and its record in one statement, with no transaction --
+    her row locked as it begins, and written only if her write_seq is still
+    the one the call ran on, the lease still the turn's, and every row it
+    changes still the version read; else none of it. Its ids drawn only while
+    her world is that one, and those of a try not kept given to the next; the
+    slice it leaves kept for her next call; a change the store refuses
+    recorded as refused, in a transaction; and a customer whose writes keep
+    losing sent to the transaction for a while (the review of v86)."""
+    print("one statement a write [postgres]")
+    from datetime import timedelta
+    from sqlalchemy import event, func, insert, select, text, update
+    from sqlalchemy.exc import DataError
+    from pasarbench.service import batched as B
+    from pasarbench.service import schema as S
+    from pasarbench.service import store as ST
+    from pasarbench.service.runtime import utcnow
+    from pasarbench.service.store import make_engine, transaction, write_params
+
+    paid, pay, proc, users = demo_orders()
+    owner, order = proc["user_id"], proc["order_id"]
+    digits = users[owner]["verified_phone_last4"]
+    payer, payer_digits = paid["user_id"], users[paid["user_id"]]["verified_phone_last4"]
+    currency = users[owner]["store_credit_currency"]
+    engine, url = database("postgres", "writes")
+    other = make_engine(url)                        # another process: caches of its own
+    a, b = make_app(engine, url, limits="process"), make_app(other, url, limits="process")
+    ra, rb = a.state.runtime, b.state.runtime
+    cu, cv = S.customers, S.conversations
+    verify_o = ("verify_identity", {"user_id": owner, "phone_last4": digits})
+    verify_p = ("verify_identity", {"user_id": payer, "phone_last4": payer_digits})
+    escalate = ("escalate_to_human", {"order_id": order, "category": "other",
+                                      "reason": "a test"})
+
+    def seq_of(tid, user):
+        with engine.connect() as conn:
+            return conn.execute(select(cu.c.write_seq).where(
+                cu.c.tenant_id == tid, cu.c.user_id == user)).scalar()
+
+    def calls_of(cid):
+        with engine.connect() as conn:
+            return conn.execute(select(S.tool_calls).where(
+                S.tool_calls.c.conversation_id == cid).order_by(S.tool_calls.c.seq)).all()
+
+    def drawn(tid):
+        """The ids the tenant's sequence has given out."""
+        with engine.connect() as conn:
+            r = conn.execute(text(f"SELECT last_value, is_called FROM {ST.id_sequence(tid)}")).one()
+            return r.last_value if r.is_called else 0
+
+    def turn(c, h, cid, plan, rt, text_="please"):
+        rt.registry.backend = lambda spec: Plan(plan)
+        return c.post(f"/v1/conversations/{cid}/messages", headers=h, json={"content": text_})
+
+    def opened(c, h, user):
+        return c.post("/v1/conversations", headers=h, json={"user_id": user}).json()[
+            "conversation_id"]
+
+    def outcome(fn):
+        """What a statement returned, or the error it raised -- a check's to
+        judge, not the suite's to die of (the review of v86)."""
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            return e
+
+    seen: list[str] = []
+    counting = {"on": False}
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _stmt(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if counting["on"]:
+            seen.append(" ".join(statement.split())[:40])
+
+    def counted(fn):
+        """`fn` run with this process's statements counted (`seen`). The
+        suite's own check of what was kept reads one table a statement:
+        nothing counted here starts as those do."""
+        seen.clear()
+        counting["on"] = True
+        try:
+            return fn()
+        finally:
+            counting["on"] = False
+
+    def n_writes():
+        return sum(s_.startswith("WITH locked") for s_ in seen)
+
+    def n_savepoints():
+        return sum(s_.startswith("SAVEPOINT") for s_ in seen)
+
+    with client(a) as ca, client(b) as cb:
+        h = tenant(ca, "acme")
+        cid = opened(ca, h, owner)
+
+        # The statement itself: what it writes when the lease is another's,
+        # when her world has moved, and when a row is not the version read.
+        def lease(cid_, who):
+            with transaction(engine, write=True) as conn:
+                conn.execute(update(cv).where(cv.c.conversation_id == cid_).values(
+                    lease_owner=who, lease_expires_at=utcnow() + timedelta(seconds=60)))
+
+        def written():
+            with engine.connect() as conn:
+                got = {t.name: conn.execute(select(func.count()).select_from(t).where(
+                    t.c.tenant_id == "acme")).scalar()
+                    for t in (S.escalations, S.outbox, S.store_credit_grants)}
+                got["tool_calls"] = len(calls_of(cid))
+                got["customer"] = tuple(conn.execute(select(
+                    cu.c.write_seq, cu.c.version, cu.c.store_credit_minor).where(
+                    cu.c.tenant_id == "acme", cu.c.user_id == owner)).one())
+                for name, col_ in (("events", "event_id"), ("outbox", "event_id")):
+                    got[f"{name} ids"] = conn.execute(text(
+                        f"SELECT pg_sequence_last_value(pg_get_serial_sequence('{name}', "
+                        f"'{col_}'))")).scalar()
+                o = S.orders
+                got["order"] = tuple(conn.execute(select(o.c.status, o.c.version, o.c.source)
+                                                  .where(o.c.tenant_id == "acme",
+                                                         o.c.order_id == order)).one())
+                it = S.order_items
+                got["items"] = sorted(tuple(r) for r in conn.execute(select(
+                    it.c.order_item_id, it.c.item_status, it.c.version).where(
+                    it.c.tenant_id == "acme", it.c.order_id == order)))
+                return got
+
+        with engine.connect() as conn:
+            at = conn.execute(select(cv.c.tool_calls, cv.c.n_actions, cv.c.n_messages).where(
+                cv.c.conversation_id == cid)).one()
+
+        def record(seq_now, n, cid_=cid, tid="acme", user=owner, base=at):
+            return {"cid": cid_, "owner": "this-turn", "t_seq": base.tool_calls + n,
+                    "t_tenant": tid, "t_user": user, "t_turn": 1, "t_step": 1,
+                    "t_call": f"c{n}", "t_tool": "escalate_to_human", "t_args": {},
+                    "t_ok": True, "t_error": None, "t_sha": "0" * 16, "t_write": True,
+                    "t_world": seq_now, "t_verified": [], "t_customer": seq_now + 1,
+                    "t_changes": None, "t_allocated": None, "t_attempts": 1, "t_latency": 1,
+                    "a_rows": [{"seq": base.n_actions + n, "tool": "escalate_to_human",
+                                "args": {}, "ok": True, "error": None, "denied": False}],
+                    "m_seq": base.n_messages + n, "m_content": "{}", "d_tool_calls": 1,
+                    "d_n_actions": 1, "d_n_messages": 1, "e_payload": {}}
+
+        esc = {"escalation_id": "ESC9001", "order_id": order, "category": "other",
+               "reason": "a test", "status": "open", "created": "2026-11-30 10:00"}
+        before = written()
+        seq, (status, version, source) = before["customer"][0], before["order"]
+        items = before["items"]
+        # Gated: an escalation and a cancellation -- an INSERT and UPDATEs.
+        gated = write_params("acme", owner, seq, {
+            "insert": {"escalations": {"ESC9001": esc}},
+            "update": {"orders": {order: {"status": [status, "cancelled"]}},
+                       "order_items": {i: {"item_status": [st, "cancelled"]}
+                                       for i, st, _v in items}}},
+            {("orders", order): version, **{("order_items", i): v for i, _st, v in items}})
+        lease(cid, "another-process")
+        lost = outcome(lambda: ra.alone(B.WRITE[False], {**record(seq, 0), **gated}))
+        lease(cid, "this-turn")
+        moved = outcome(lambda: ra.alone(B.WRITE[False], {**record(seq, 0), **gated,
+                                                          "w_seq": seq + 1}))
+        untouched = written()
+        check("[postgres] a write's statement whose lease is another's, or whose customer's "
+              "world has moved on, writes nothing -- not her row, not the rows it changes or "
+              "makes, not the ticket, not the record -- nor draws an event or ticket id, and "
+              "says which: her write_seq as it is",
+              not isinstance(lost, Exception) and not isinstance(moved, Exception)
+              and lost.event_id is None and lost.world_now == seq and moved.event_id is None
+              and moved.world_now == seq and untouched == before,
+              (lost, moved, before, untouched))
+        world = write_params("acme", owner, seq, {"insert": {"escalations": {"ESC9001": esc}},
+                                                  "update": {}}, {})
+        done = outcome(lambda: ra.alone(B.WRITE[False], {**record(seq, 0), **world}))
+        after = written()
+        with engine.connect() as conn:
+            ticket = conn.execute(select(S.outbox.c.topic, S.outbox.c.payload).where(
+                S.outbox.c.tenant_id == "acme")).all()
+        check("[postgres] …and once both are as the call found them, writes all of it at once: "
+              "her next write, the escalation, its outbox ticket, the record",
+              not isinstance(done, Exception) and done.event_id is not None
+              and done.customer_seq == seq + 1 and after["customer"][0] == seq + 1
+              and after["escalations"] == before["escalations"] + 1
+              and after["outbox"] == before["outbox"] + 1 and after["tool_calls"] == 1
+              and ticket == [("escalation.created", {"user_id": owner, **esc})],
+              (done, after, ticket))
+
+        def refused_by(stmt_params):
+            got = outcome(lambda: ra.alone(B.WRITE[False], stmt_params))
+            return getattr(getattr(got, "orig", None), "sqlstate", None) \
+                if isinstance(got, DataError) else got
+
+        def unchanged_but_ids(now_, then):
+            return ({k: v for k, v in now_.items() if not k.endswith("ids")}
+                    == {k: v for k, v in then.items() if not k.endswith("ids")})
+
+        seq1 = seq + 1
+        stale = write_params("acme", owner, seq1, {"insert": {}, "update": {"orders": {
+            order: {"status": [status, "cancelled"]}}}}, {("orders", order): version - 1})
+        stale_order = refused_by({**record(seq1, 1), **stale})
+        now_ = written()
+        check("[postgres] a row of hers changed behind her write_seq -- by a writer that does "
+              "not move it -- is not the version the call read: the statement ends in its "
+              "guard's error, and none of it is written, her next write and the record with "
+              "the rest (its event's id drawn, and not used, as by any statement rolled back)",
+              stale_order == ST._GUARDED and unchanged_but_ids(now_, after),
+              (stale_order, now_, after))
+        balance, her_version = after["customer"][2], after["customer"][1]
+        credit = {"grant_id": "SC9001", "user_id": owner, "amount_minor": 500,
+                  "currency": currency, "reason": "a test", "order_id": None,
+                  "created": "2026-11-30 10:00"}
+        behind = write_params("acme", owner, seq1, {
+            "insert": {"store_credit_grants": {"SC9001": credit}},
+            "update": {"users": {owner: {"store_credit_minor": [balance, balance + 500]}}}},
+            {("users", owner): her_version - 1})
+        stale_her = refused_by({**record(seq1, 1), **behind})
+        now_ = written()
+        check("[postgres] …and so is her own row: credit on a customer row changed behind her "
+              "write_seq ends in the guard's error -- no grant, no record, her balance, "
+              "version and write_seq as they were",
+              stale_her == ST._GUARDED and unchanged_but_ids(now_, after),
+              (stale_her, now_["customer"], after["customer"], now_["store_credit_grants"]))
+        long_ = write_params("acme", owner, seq1, {"insert": {}, "update": {"orders": {
+            order: {"source": [source, "s" * 20]}}}}, {("orders", order): version})
+        too_long = refused_by({**record(seq1, 1), **long_})
+        now_ = written()
+        check("[postgres] a value longer than its column (orders.source, 16) is refused, not "
+              "cut to fit, and nothing is written",
+              too_long == "22001" and unchanged_but_ids(now_, after), (too_long, now_["order"]))
+
+        # Her lock is FOR NO KEY UPDATE: a write of hers in progress -- the
+        # one statement in a transaction left open, or the transaction's --
+        # does not hold up opening a conversation of hers, whose foreign key
+        # checks her row (with FOR UPDATE the two deadlocked: the review).
+        seq2 = seq_of("acme", owner)
+        took = {}
+        for how in ("the one statement", "the transaction"):
+            with transaction(engine, write=True) as conn:
+                if how == "the one statement":
+                    lease(cid, "this-turn")
+                    conn.execute(B.WRITE[False], {
+                        **record(seq2, 2), **write_params(
+                            "acme", owner, seq2, {"insert": {"escalations": {"ESC9002": {
+                                **esc, "escalation_id": "ESC9002"}}}, "update": {}}, {}),
+                        "now": utcnow(), "expires": utcnow() + timedelta(seconds=60)})
+                else:
+                    conn.execute(ST._Q_SEQ_LOCKED, {"tenant": "acme", "user": owner})
+                t0 = time.monotonic()
+                r = cb.post("/v1/conversations", headers=h, json={"user_id": owner})
+                took[how] = (r.status_code, round(time.monotonic() - t0, 2))
+                conn.rollback()
+        check("[postgres] a write of hers in progress -- the one statement, or the "
+              "transaction -- does not hold up opening a conversation of hers: her row is "
+              "locked FOR NO KEY UPDATE, which her foreign keys' checks do not wait for",
+              all(code == 201 and t < 1.0 for code, t in took.values()), took)
+
+        # A write that waits for her lock, and finds her world moved once it
+        # has it: a transaction holds her row and writes a 60% refund; the
+        # statement for another 60% waits, then writes nothing.
+        hl = tenant(ca, "lockwait")
+        cid_l = opened(ca, hl, payer)
+        lease(cid_l, "this-turn")
+        with engine.connect() as conn:
+            base_l = conn.execute(select(cv.c.tool_calls, cv.c.n_actions, cv.c.n_messages)
+                                  .where(cv.c.conversation_id == cid_l)).one()
+        big = int(paid["total_minor"] * 0.6)
+
+        def refund_row(rid):
+            return {"refund_id": rid, "order_id": paid["order_id"], "amount_minor": big,
+                    "currency": paid["currency"], "method": pay["method"], "reason": "a test",
+                    "status": "processed", "created": "2026-11-30 10:00"}
+
+        waited, got_l = {}, {}
+        with transaction(engine, write=True) as conn:
+            conn.execute(ST._Q_SEQ_LOCKED, {"tenant": "lockwait", "user": payer})
+            conn.execute(insert(S.refunds).values(tenant_id="lockwait", pos=ST.new_pos(1, 0),
+                                                  **refund_row("REF9001")))
+            conn.execute(ST._Q_BUMP, {"tenant": "lockwait", "user": payer})
+            params_l = {**record(0, 0, cid_l, "lockwait", payer, base_l), **write_params(
+                "lockwait", payer, 0, {"insert": {"refunds": {"REF9002": refund_row("REF9002")}},
+                                       "update": {}}, {})}
+            t = threading.Thread(target=lambda: got_l.setdefault("row", outcome(
+                lambda: ra.alone(B.WRITE[False], params_l))))
+            t.start()
+
+            def waiting():
+                with engine.connect() as c2:
+                    return c2.execute(text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                        "AND query LIKE 'WITH locked%'")).scalar() > 0
+            waited["lock"] = until(waiting, 5)
+        t.join(10)
+        row_l = got_l.get("row")
+        with engine.connect() as conn:
+            back_l = conn.execute(select(func.sum(S.refunds.c.amount_minor)).where(
+                S.refunds.c.tenant_id == "lockwait")).scalar()
+        check("[postgres] a write's statement waits for her lock, held by a write of hers in "
+              "a transaction; once that commits, her world has moved: it writes nothing -- "
+              f"paid back {back_l} of {paid['total_minor']}, not twice that",
+              waited["lock"] and not isinstance(row_l, Exception) and row_l is not None
+              and row_l.event_id is None and row_l.world_now == 1 and back_l == big
+              and seq_of("lockwait", payer) == 1, (waited, row_l, back_l))
+
+        # Two of her conversations on two processes, each a 60% refund: the
+        # first's change is written after the second's, so it runs again on
+        # her world as the second left it, and is refused.
+        hp = tenant(ca, "pay")
+
+        def refund(share):
+            return ("issue_refund", {"order_id": paid["order_id"], "method": pay["method"],
+                                     "amount_minor": int(paid["total_minor"] * share),
+                                     "reason": "a test"})
+        cid_a, cid_b = opened(ca, hp, payer), opened(cb, hp, payer)
+        at_write, go, res = threading.Event(), threading.Event(), {}
+        real_alone = ra.alone
+
+        def paused(stmt, params):
+            if any(stmt is w for w in B.WRITE.values()) and not at_write.is_set():
+                at_write.set()
+                go.wait(10)
+            return real_alone(stmt, params)
+
+        ra.alone = paused
+        ra.registry.backend = lambda spec: Plan([verify_p, refund(0.6)])
+        first = threading.Thread(target=lambda: res.setdefault("a", ca.post(
+            f"/v1/conversations/{cid_a}/messages", headers=hp, json={"content": "refund"})))
+        first.start()
+        at_write.wait(10)
+        res["b"] = turn(cb, hp, cid_b, [verify_p, refund(0.6)], rb)
+        go.set()
+        first.join()
+        ra.alone = real_alone
+        with engine.connect() as conn:
+            back = sum(r.amount_minor for r in conn.execute(select(S.refunds).where(
+                S.refunds.c.tenant_id == "pay", S.refunds.c.order_id == paid["order_id"])))
+        ra_call, rb_call = calls_of(cid_a)[-1], calls_of(cid_b)[-1]
+        check("[postgres] two of her 60% refunds on two processes, the first written after "
+              "the second: its statement finds her world moved and writes nothing; it runs "
+              "again on her world as the second left it, and is refused -- paid back "
+              f"{back} of {paid['total_minor']}",
+              res["a"].status_code == res["b"].status_code == 200
+              and rb_call.ok and rb_call.customer_seq == 1 and not ra_call.ok
+              and "refused by the platform" in (ra_call.error or "")
+              and ra_call.attempts == 2 and ra_call.world_seq == 1
+              and back == int(paid["total_minor"] * 0.6),
+              (res["a"].status_code, res["b"].status_code, tuple(ra_call)[:20],
+               tuple(rb_call)[:20], back))
+
+        # Eight at once, from eight of her conversations on two processes.
+        h8 = tenant(ca, "pay8")
+        for rt in (ra, rb):
+            rt.registry.backend = lambda spec: Plan([verify_p, refund(0.3)])
+        pairs = [(c, opened(c, h8, payer)) for c in (ca, cb) * 4]
+        gate, told = threading.Barrier(8), []
+
+        def ask(c, cid_):
+            gate.wait()
+            told.append(c.post(f"/v1/conversations/{cid_}/messages", headers=h8,
+                               json={"content": "refund"}).status_code)
+
+        asking = [threading.Thread(target=ask, args=p_) for p_ in pairs]
+        for t in asking:
+            t.start()
+        for t in asking:
+            t.join()
+        refunds = [calls_of(cid_)[-1] for _c, cid_ in pairs]
+        with engine.connect() as conn:
+            back8 = sum(r.amount_minor for r in conn.execute(select(S.refunds).where(
+                S.refunds.c.tenant_id == "pay8")))
+        paid_ = sorted(r.customer_seq for r in refunds if r.ok)
+        check("[postgres] eight 30% refunds at once, from eight of her conversations on two "
+              "processes: three paid, five refused, never more than was paid "
+              f"({back8} of {paid['total_minor']}), her writes numbered 1, 2, 3",
+              told == [200] * 8 and paid_ == [1, 2, 3] and seq_of("pay8", payer) == 3
+              and sum("refused by the platform" in (r.error or "") for r in refunds) == 5
+              and back8 <= paid["total_minor"],
+              (told, paid_, [r.error for r in refunds], back8))
+
+        # A write on a slice kept from before another process's write asks for
+        # an id: none is drawn for it -- her world has moved -- and it runs
+        # again, one statement, its id the next after the other's.
+        hi = tenant(ca, "ids")
+        cid_a, cid_b = opened(ca, hi, owner), opened(cb, hi, owner)
+        one = turn(ca, hi, cid_a, [verify_o, ("get_order", {"order_id": order})], ra)
+        two = turn(cb, hi, cid_b, [verify_o, escalate], rb)
+        three = counted(lambda: turn(ca, hi, cid_a, [escalate], ra))
+        with engine.connect() as conn:
+            ids = [r.escalation_id for r in conn.execute(select(S.escalations).where(
+                S.escalations.c.tenant_id == "ids").order_by(S.escalations.c.pos))]
+        mine = calls_of(cid_a)[-1]
+        nums = [int(i[3:]) for i in ids[-2:]]
+        check("[postgres] a write on a slice kept from before another process's write draws "
+              "no id on it: it runs again on her world as it is -- one statement, no "
+              f"transaction -- and takes the next id after the other's ({', '.join(ids[-2:])})",
+              one.status_code == two.status_code == three.status_code == 200
+              and mine.ok and mine.attempts == 2 and mine.world_seq == 1
+              and len(nums) == 2 and nums[1] == nums[0] + 1
+              and n_writes() == 1 and n_savepoints() == 0,
+              (ids, tuple(mine)[:20], n_writes(), n_savepoints()))
+
+        # A statement that loses a deadlock (40P01) is a lost try, not a
+        # failed call: run again, on her world read anew, with the id it drew.
+        hd = tenant(ca, "deadlock")
+        cid_d = opened(ca, hd, owner)
+        injected = []
+
+        def deadlocks(stmt, params):
+            if any(stmt is w for w in B.WRITE.values()) and not injected:
+                injected.append(1)
+                with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as c2:
+                    c2.exec_driver_sql("DO $$ BEGIN RAISE EXCEPTION 'a deadlock, for a test' "
+                                       "USING ERRCODE = '40P01'; END $$")
+            return real_alone(stmt, params)
+
+        ra.alone = deadlocks
+        try:
+            dl = turn(ca, hd, cid_d, [verify_o, escalate], ra)
+        finally:
+            ra.alone = real_alone
+        dl_call = calls_of(cid_d)[-1]
+        check("[postgres] a write's statement that loses a deadlock is run again, as a "
+              "transaction's would be: the call succeeds on its second try, with the id its "
+              "first drew -- one drawn, one escalation",
+              dl.status_code == 200 and injected == [1] and dl_call.ok
+              and dl_call.attempts == 2 and drawn("deadlock") == 1
+              and dl_call.allocated_ids == ["ESC0001"],
+              (dl.status_code, injected, tuple(dl_call)[:20], drawn("deadlock")))
+
+        # The lease taken by another turn while the call runs: its statement
+        # writes nothing, and the turn ends 409 at once -- one statement, one
+        # id drawn, no transaction.
+        hll = tenant(ca, "leaselost")
+        cid_ll = opened(ca, hll, owner)
+
+        def steals(stmt, params):
+            if any(stmt is w for w in B.WRITE.values()):
+                lease(cid_ll, "another-process")
+            return real_alone(stmt, params)
+
+        ra.alone = steals
+        try:
+            ll = counted(lambda: turn(ca, hll, cid_ll, [escalate], ra))
+        finally:
+            ra.alone = real_alone
+        with engine.connect() as conn:
+            esc_ll = conn.execute(select(func.count()).select_from(S.escalations).where(
+                S.escalations.c.tenant_id == "leaselost")).scalar()
+        check("[postgres] a write whose lease another turn has taken while it ran ends the "
+              "turn 409 at once: one statement, written nothing, one id drawn, no transaction",
+              ll.status_code == 409 and n_writes() == 1 and n_savepoints() == 0
+              and drawn("leaselost") == 1 and esc_ll == 0,
+              (ll.status_code, n_writes(), n_savepoints(), drawn("leaselost"), esc_ll))
+
+        # A write that loses on her world read anew: her writes are contended,
+        # and go to the transaction until CONTENDED_SECONDS have passed.
+        hc = tenant(ca, "contend")
+        cid_c, cid_cb = opened(ca, hc, owner), opened(cb, hc, owner)
+        contended, ST.CONTENDED_SECONDS = ST.CONTENDED_SECONDS, 0.5
+        at_write.clear()
+        go.clear()
+        ST.slices(engine).forget("contend", owner)
+        ra.alone = paused
+        ra.registry.backend = lambda spec: Plan([escalate])
+        try:
+            first = threading.Thread(target=lambda: res.__setitem__("c1", ca.post(
+                f"/v1/conversations/{cid_c}/messages", headers=hc, json={"content": "x"})))
+            first.start()
+            at_write.wait(10)
+            res["cb"] = turn(cb, hc, cid_cb, [escalate], rb)
+            go.set()
+            first.join()
+            ra.alone = real_alone
+            c_first = calls_of(cid_c)[-1]
+            c2 = counted(lambda: turn(ca, hc, cid_c, [escalate], ra))
+            in_tx = (n_writes(), n_savepoints())
+            time.sleep(0.6)
+            c3 = counted(lambda: turn(ca, hc, cid_c, [escalate], ra))
+            alone_again = (n_writes(), n_savepoints())
+        finally:
+            ra.alone = real_alone
+            ST.CONTENDED_SECONDS = contended
+        check("[postgres] a write that loses to another of hers on her world read anew marks "
+              "her writes contended: it and her next go to the transaction (no statement of "
+              "their own), and once the while is over hers are one statement again",
+              res["c1"].status_code == res["cb"].status_code == c2.status_code
+              == c3.status_code == 200 and c_first.ok and c_first.attempts == 2
+              and in_tx == (0, 1) and alone_again == (1, 0),
+              (res["c1"].status_code, tuple(c_first)[:20], in_tx, alone_again))
+
+        # The slice a write leaves is kept: the calls after it read nothing of
+        # her world, and see what it wrote (the suite checks each slice kept
+        # against the database: store.CHECK_KEPT).
+        hk = tenant(ca, "left")
+        cid_k = opened(ca, hk, owner)
+        kept_turn = counted(lambda: turn(ca, hk, cid_k, [
+            verify_o, ("cancel_order", {"order_id": order, "reason": "changed my mind"}),
+            ("get_order", {"order_id": order}),
+            ("issue_store_credit", {"user_id": owner, "amount_minor": 500,
+                                    "currency": currency, "reason": "a test"}),
+            ("get_user_profile", {"user_id": owner})], ra))
+        out = kept_turn.json()
+        shown = out.get("tool_calls", [])
+        reads_her = sum(s_.startswith("WITH own AS") for s_ in seen)
+        with engine.connect() as conn:
+            credit_k = conn.execute(select(cu.c.store_credit_minor).where(
+                cu.c.tenant_id == "left", cu.c.user_id == owner)).scalar()
+        said = [m["content"] for m in ca.get(f"/v1/conversations/{cid_k}/messages",
+                                             headers=hk).json() if m["role"] == "tool"]
+        check("[postgres] the slice a write leaves is kept: a cancellation, then a read, store "
+              "credit, then a read -- her world read once, before the first, each write one "
+              "statement and no transaction, and each read after it sees what it wrote",
+              kept_turn.status_code == 200 and len(shown) == 5 and all(x["ok"] for x in shown)
+              and reads_her == 1 and n_writes() == 2 and n_savepoints() == 0
+              and len(said) == 5 and '"cancelled"' in said[2] and str(credit_k) in said[4]
+              and credit_k == users[owner]["store_credit_minor"] + 500,
+              (kept_turn.status_code, [x.get("error") for x in shown], reads_her, n_writes(),
+               credit_k, said[2:3], said[4:5]))
+
+        # A change the store refuses -- a rule of its own that no guard of the
+        # platform's foresaw, here one the test adds -- is refused by the
+        # platform, in a transaction, its savepoint the rare path now: nothing
+        # written, the call recorded once, as refused, with the id it drew.
+        hr = tenant(ca, "refuse")
+        cid_r = opened(ca, hr, owner)
+        with transaction(engine, write=True) as conn:
+            conn.execute(text("ALTER TABLE vouchers ADD CONSTRAINT a_rule_of_its_own "
+                              "CHECK (reason <> 'one the store refuses')"))
+
+        def voucher(amount, reason):
+            return ("issue_goodwill_voucher", {"user_id": owner, "amount_minor": amount,
+                                               "currency": currency, "reason": reason})
+        try:
+            refusal = counted(lambda: turn(ca, hr, cid_r, [verify_o, voucher(
+                500, "one the store refuses")], ra))
+            refused_tx = (n_writes(), n_savepoints())
+        finally:
+            with transaction(engine, write=True) as conn:
+                conn.execute(text("ALTER TABLE vouchers DROP CONSTRAINT a_rule_of_its_own"))
+        drawn_refused = drawn("refuse")
+        fine = turn(ca, hr, cid_r, [voucher(500, "a fine one")], ra)
+        zero = counted(lambda: turn(ca, hr, cid_r, [voucher(0, "nothing")], ra))
+        guarded_tx = n_writes()
+        with engine.connect() as conn:
+            made = [r.voucher_id for r in conn.execute(select(S.vouchers).where(
+                S.vouchers.c.tenant_id == "refuse"))]
+        refused_call = calls_of(cid_r)
+        check("[postgres] a change the store refuses (a rule no guard foresaw) is refused by "
+              "the platform: its statement writes nothing, the call runs again in a "
+              "transaction, which records it once, as refused, with the id the statement drew "
+              "-- one drawn, so the next voucher's id is the next",
+              refusal.status_code == 200 and len(refused_call) >= 2
+              and "the store does not accept this change (a rule of the store)"
+              in (refused_call[1].error or "")
+              and refused_call[1].attempts == 1 and refused_call[1].customer_seq is None
+              and refused_tx == (1, 1) and drawn_refused == 1 and made == ["VCH0002"]
+              and fine.status_code == 200,
+              (refusal.status_code, [tuple(x)[9:13] for x in refused_call], refused_tx,
+               drawn_refused, made))
+        check("[postgres] a call the platform's own guard refuses (a voucher of 0) sends no "
+              "write: it is recorded as a read's record is",
+              zero.status_code == 200 and guarded_tx == 0
+              and "refused by the platform" in (calls_of(cid_r)[-1].error or ""),
+              (zero.status_code, guarded_tx, calls_of(cid_r)[-1].error))
+
+        # The database failing under a tool's own statement -- its id, or a
+        # catalog row it reads -- fails the call as a transaction's would:
+        # answered by the platform, no SQL shown to the model; and a database
+        # that has stopped answering is a 503, nothing recorded.
+        hf = tenant(ca, "failing")
+        cid_f = opened(ca, hf, owner)
+        first_f = turn(ca, hf, cid_f, [verify_o, ("get_order", {"order_id": order})], ra)
+        real_next = ST._Q_NEXTVAL_IF
+        failures = {}
+
+        def last_tool(cid_):
+            said_ = [m["content"] for m in ca.get(f"/v1/conversations/{cid_}/messages",
+                                                  headers=hf).json() if m["role"] == "tool"]
+            return said_[-1] if said_ else ""
+        for why, stmt in (("an id from a sequence gone",
+                           text("SELECT nextval(CAST('no_such_sequence' AS regclass))")),
+                          ("its session ended", text("SELECT pg_terminate_backend("
+                                                     "pg_backend_pid())"))):
+            ST._Q_NEXTVAL_IF = stmt
+            try:
+                r = turn(ca, hf, cid_f, [escalate], ra)
+            finally:
+                ST._Q_NEXTVAL_IF = real_next
+            failures[why] = (r.status_code, len(calls_of(cid_f)), last_tool(cid_f))
+        from pasarbench.db import Database
+        theirs = {i["product_id"] for i in Database.fresh().tables["order_items"].values()
+                  if i["order_id"] in {o for o, x in Database.fresh().tables["orders"].items()
+                                       if x["user_id"] == owner}}
+        stranger = next(p_ for p_ in Database.fresh().tables["products"] if p_ not in theirs)
+        real_keys = ST._Q_KEYS["products"]
+        ST._Q_KEYS["products"] = text("SELECT * FROM no_such_table")
+        try:
+            r = turn(ca, hf, cid_f, [("get_product", {"product_id": stranger})], ra)
+        finally:
+            ST._Q_KEYS["products"] = real_keys
+        failures["a catalog row"] = (r.status_code, len(calls_of(cid_f)), last_tool(cid_f))
+        gone, ended, cat = (failures["an id from a sequence gone"], failures["its session ended"],
+                            failures["a catalog row"])
+        check("[postgres] the database failing under a tool's own statement -- its id, a "
+              "catalog row it reads -- fails the call as a transaction's would: the "
+              "platform's answer, no SQL shown to the model; a database that has stopped "
+              "answering is a 503, the call not recorded",
+              first_f.status_code == 200 and gone[0] == 200
+              and "the platform could not complete this call (ProgrammingError)" in gone[2]
+              and ended[0] == 503 and ended[1] == gone[1]
+              and cat[0] == 200 and "the platform could not complete this call" in cat[2]
+              and not any("SQL" in f_[2] or "no_such" in f_[2] for f_ in failures.values()),
+              failures)
+
+        # Her rows by their keys: WRITE's UPDATEs, for a tenant among others,
+        # are lookups, as the transaction's are -- as the statement is sent,
+        # and as the plan cached for it (generic) is -- never a scan of her
+        # tenant or of the table (the review of v86; WHAT_FAILED #74's class).
+        import re as _re
+        from psycopg import sql as psql
+        captured: list = []
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+            if statement.startswith("WITH locked"):
+                captured.append((statement, dict(params)))
+
+        hs = tenant(ca, "plans", world="synthetic:120")
+        tenant(ca, "plans2", world="synthetic:120")
+        me, my_order = f"{owner}-C0001", f"{order}-C0001"
+        cid_p = opened(ca, hs, me)
+        try:
+            planned = turn(ca, hs, cid_p, [
+                ("verify_identity", {"user_id": me, "phone_last4": digits}),
+                ("modify_shipping_address", {"order_id": my_order,
+                                             "new_address": "9 Jalan Baru, 50450 KL"}),
+                ("cancel_order", {"order_id": my_order, "reason": "changed my mind"}),
+                ("issue_goodwill_voucher", {"user_id": me, "amount_minor": 500,
+                                            "currency": currency, "reason": "a test"})], ra)
+        finally:
+            event.remove(engine, "before_cursor_execute", _capture)
+        placeholder = _re.compile(r"%\((\w+)\)s(::[A-Z][A-Z ]*(?:\(\d+\))?)?")
+
+        def generic_text(statement, params):
+            names: list[str] = []
+
+            def sub(m):
+                name, cast_ = m.group(1), m.group(2)
+                if name not in names:
+                    names.append(name)
+                if not cast_:
+                    cast_ = "::boolean" if isinstance(params[name], bool) else ""
+                return f"${names.index(name) + 1}{cast_}"
+            return placeholder.sub(sub, statement), names
+
+        def nodes(plan):
+            yield plan
+            for p_ in plan.get("Plans", ()):
+                yield from nodes(p_)
+
+        scans, plans_read = [], 0
+        raw = engine.raw_connection()
+        try:
+            dbapi = raw.driver_connection
+            cur = dbapi.cursor()
+            for statement, params in captured:
+                cur.execute("EXPLAIN (FORMAT JSON) " + statement, params)
+                custom = cur.fetchone()[0][0]["Plan"]
+                gtext, names = generic_text(statement, params)
+                cur.execute("SET plan_cache_mode = force_generic_plan")
+                cur.execute("PREPARE w_plan AS " + gtext)
+                literals = [psql.Literal(params[n]).as_string(dbapi) for n in names]
+                cur.execute("EXPLAIN (FORMAT JSON) EXECUTE w_plan(" + ", ".join(literals) + ")")
+                generic = cur.fetchone()[0][0]["Plan"]
+                cur.execute("DEALLOCATE w_plan")
+                cur.execute("RESET plan_cache_mode")
+                for kind, plan in (("custom", custom), ("generic", generic)):
+                    plans_read += 1
+                    scans += [(kind, n_["Node Type"], n_["Relation Name"]) for n_ in nodes(plan)
+                              if n_.get("Relation Name") in ("orders", "order_items", "payments")
+                              and n_["Node Type"] in ("Seq Scan", "Bitmap Heap Scan")]
+        finally:
+            raw.close()
+        check("[postgres] a write's statement on a tenant among others -- an address changed, "
+              "an order cancelled, a voucher -- looks her rows up by their keys, as sent and "
+              f"as its cached plan has it: no scan of her tenant or of a table ({plans_read} "
+              "plans)",
+              planned.status_code == 200 and len(captured) == 3 and plans_read == 6
+              and not scans, (planned.status_code, len(captured), scans))
+        event.remove(engine, "before_cursor_execute", _stmt)
+
+    # Where another system writes her rows (PASAR_SLICE_CACHE=0), a row it
+    # changes between the call's read and its write is caught by the
+    # statement's guard: nothing is written, and the call runs again -- an
+    # order of hers, or her own row.
+    engine.dispose()
+    other.dispose()
+    engine, url = database("postgres", "guard")
+    g = make_app(engine, url, limits="process", slice_cache=0)
+    rg = g.state.runtime
+    real_alone = rg.alone
+    with client(g) as cg:
+        outcomes = {}
+        for tid, changed, plan in (
+                ("acme", (S.orders, S.orders.c.order_id, order,
+                          {"shipping_address": "behind her back"}),
+                 [verify_o, ("cancel_order", {"order_id": order,
+                                              "reason": "changed my mind"})]),
+                ("acme2", (cu, cu.c.user_id, owner,
+                           {"store_credit_minor": cu.c.store_credit_minor + 7000}),
+                 [verify_o, ("issue_store_credit", {"user_id": owner, "amount_minor": 500,
+                                                    "currency": currency,
+                                                    "reason": "a test"})])):
+            hg = tenant(cg, tid)
+            cid_g = opened(cg, hg, owner)
+            hits = []
+
+            def behind(stmt, params, tid=tid, changed=changed, hits=hits):
+                t_, key_col, key, values = changed
+                if any(stmt is w for w in B.WRITE.values()) and not hits:
+                    with transaction(engine, write=True) as conn:
+                        hits.append(conn.execute(update(t_).where(
+                            t_.c.tenant_id == tid, key_col == key).values(
+                            version=t_.c.version + 1, **values)).rowcount)
+                return real_alone(stmt, params)
+
+            rg.alone = behind
+            try:
+                r = turn(cg, hg, cid_g, plan, rg)
+            finally:
+                rg.alone = real_alone
+            with engine.connect() as conn:
+                o = conn.execute(select(S.orders.c.status, S.orders.c.shipping_address).where(
+                    S.orders.c.tenant_id == tid, S.orders.c.order_id == order)).one()
+                balance = conn.execute(select(cu.c.store_credit_minor).where(
+                    cu.c.tenant_id == tid, cu.c.user_id == owner)).scalar()
+            call = calls_of(cid_g)[-1]
+            outcomes[tid] = (r.status_code, hits, call.ok, call.attempts, call.customer_seq,
+                             tuple(o), balance, seq_of(tid, owner))
+    start = users[owner]["store_credit_minor"]
+    check("[postgres] where another system writes her rows (PASAR_SLICE_CACHE=0), one it "
+          "changes between the call's read and its write -- an order of hers, or her own row "
+          "-- is caught by the statement's guard: nothing written, the call run again on the "
+          "row as it is, both changes kept, her write numbered 1",
+          outcomes.get("acme") == (200, [1], True, 2, 1, ("cancelled", "behind her back"),
+                                   start, 1)
+          and outcomes.get("acme2", (0,) * 8)[:5] == (200, [1], True, 2, 1)
+          and outcomes["acme2"][6] == start + 7000 + 500 and outcomes["acme2"][7] == 1,
+          outcomes)
+
+    # A change WRITE does not write runs in a transaction, as before.
+    check("[postgres] a change to a table the statement does not write, to another "
+          "customer's row, to a field that is not a column, or to a row's key, is not given "
+          "to it: such a call runs in a transaction, where the database refuses what it must",
+          write_params("acme", owner, 0, {"insert": {}, "update": {"shipments": {"S1": {
+              "status": ["a", "b"]}}}}, {}) is None
+          and write_params("acme", owner, 0, {"insert": {}, "update": {"users": {"U999": {
+              "tier": ["a", "b"]}}}}, {("users", "U999"): 1}) is None
+          and write_params("acme", owner, 0, {"insert": {"orders": {"O9": {}}}, "update": {}},
+                           {}) is None
+          and write_params("acme", owner, 0, {"insert": {}, "update": {"orders": {order: {
+              "statsu": ["a", "b"]}}}}, {("orders", order): 1}) is None
+          and write_params("acme", owner, 0, {"insert": {}, "update": {"orders": {order: {
+              "order_id": [order, order + "X"]}}}}, {("orders", order): 1}) is None
+          and write_params("acme", owner, 0, {"insert": {}, "update": {"orders": {order: {
+              "status": ["processing", "cancelled"]}}}}, {("orders", order): 1}) is not None)
     engine.dispose()
 
 
@@ -3726,50 +4496,63 @@ def main() -> int:
     # the tests run (store.CHECK_KEPT, v85): a difference fails the turn.
     from pasarbench.service import store
     store.CHECK_KEPT = True
+
+    def run(fn, *args):
+        """One test function. One that raises is a failure of its own, and
+        the tests after it still run (the review of v86: a crash ended the
+        suite with no summary, and skipped every test after it)."""
+        try:
+            fn(*args)
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            FAIL.append(f"{fn.__name__}{args or ''} raised {type(e).__name__}: {e}"[:300])
+
     try:
-        test_costs()
-        test_resilience()
-        test_migrations("sqlite")
-        test_isolation()
-        test_concurrency("sqlite")
-        test_api()
-        test_turn_control()
-        test_limits_and_budgets()
-        test_market()
-        test_provider_failure()
-        test_database_errors()
-        test_bad_arguments("sqlite")
-        test_nul("sqlite")
-        test_order("sqlite")
-        test_failures_keep_their_key()
-        test_long_turns()
-        test_waiting_turns()
-        test_transport()
-        test_zero_usage_is_estimated()
-        test_logs_hold_no_message()
-        test_slices("sqlite")
-        test_profiler()
-        test_shared_limits("sqlite")
-        test_parity("sqlite")
-        test_episodes("sqlite")
-        test_kit_messages()
+        run(test_costs)
+        run(test_resilience)
+        run(test_migrations, "sqlite")
+        run(test_isolation)
+        run(test_concurrency, "sqlite")
+        run(test_api)
+        run(test_turn_control)
+        run(test_limits_and_budgets)
+        run(test_market)
+        run(test_provider_failure)
+        run(test_database_errors)
+        run(test_bad_arguments, "sqlite")
+        run(test_nul, "sqlite")
+        run(test_order, "sqlite")
+        run(test_failures_keep_their_key)
+        run(test_long_turns)
+        run(test_waiting_turns)
+        run(test_transport)
+        run(test_zero_usage_is_estimated)
+        run(test_logs_hold_no_message)
+        run(test_slices, "sqlite")
+        run(test_profiler)
+        run(test_shared_limits, "sqlite")
+        run(test_parity, "sqlite")
+        run(test_episodes, "sqlite")
+        run(test_kit_messages)
         if PG:
-            test_migrations("postgres")
-            test_concurrency("postgres")
-            test_ids("postgres")
-            test_slices("postgres")
-            test_liveness()
-            test_silent_database()
-            test_one_statement_steps()
-            test_kept()
-            test_failures_keep_their_key("postgres")
-            test_shared_limits("postgres")
-            test_bad_arguments("postgres")
-            test_nul("postgres")
-            test_order("postgres")
-            test_postgres_api()
-            test_parity("postgres")
-            test_episodes("postgres")
+            run(test_migrations, "postgres")
+            run(test_concurrency, "postgres")
+            run(test_ids, "postgres")
+            run(test_slices, "postgres")
+            run(test_liveness)
+            run(test_silent_database)
+            run(test_one_statement_steps)
+            run(test_kept)
+            run(test_one_statement_writes)
+            run(test_failures_keep_their_key, "postgres")
+            run(test_shared_limits, "postgres")
+            run(test_bad_arguments, "postgres")
+            run(test_nul, "postgres")
+            run(test_order, "postgres")
+            run(test_postgres_api)
+            run(test_parity, "postgres")
+            run(test_episodes, "postgres")
         check(f"every slice and conversation the suite's turns used from what was kept, and "
               f"every slice read in one statement, was the database's "
               f"({store.KEPT_CHECKS[0]} checked)",

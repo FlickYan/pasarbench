@@ -13,7 +13,9 @@ A conversation turn: the customer's message in, the agent's reply out.
                                 through the provider's gate -- and its usage to
                                 the ledger; its tool calls, each one transaction
                                 (store.run_tool) that also writes the tool's
-                                message and the audit rows; until the agent
+                                message and the audit rows -- on PostgreSQL one
+                                statement, with no transaction (v85, v86) --
+                                until the agent
                                 replies, or a cap, a budget or the provider stops
                                 it, and the customer gets a fallback reply rather
                                 than silence
@@ -480,31 +482,41 @@ class Runtime:
             self.registry.check_ready(spec)
         except ModelError as e:
             raise E.BadRequest(str(e)) from e
-        with transaction(self.engine, write=True) as conn:
-            if self.price(conn, spec) is None:
-                raise E.BadRequest(f"model {name!r} has no row in the price book: a "
-                                   f"conversation is never run on a model it cannot charge for")
-            cu = S.customers
-            cust = conn.execute(select(cu.c.country).where(cu.c.tenant_id == tenant_id,
-                                                           cu.c.user_id == user_id)).first()
-            if cust is None:
-                raise E.NotFound(f"no customer {user_id!r}")
-            market = market or cust.country
-            prompt = system_prompt(user_id, market, self.settings.policy_mode)
-            cid = "cv_" + uuid.uuid4().hex[:24]
-            now = utcnow()
-            conn.execute(sql_insert(S.conversations).values(
-                conversation_id=cid, tenant_id=tenant_id, user_id=user_id,
-                market=market, status="open", model=spec.name,
-                model_settings=spec.settings(), policy_mode=self.settings.policy_mode,
-                prompt_digest=digest(prompt), policy_digest=POLICY_DIGEST,
-                tools_digest=TOOLS_DIGEST, tool_checks=CHECKS,
-                strict_money=self.settings.strict_money, world_clock=NOW.isoformat(),
-                verified=[], n_messages=1, created_at=now, updated_at=now))
-            conn.execute(sql_insert(S.messages).values(
-                conversation_id=cid, seq=0, turn=0, role="system", content=prompt,
-                platform=True, created_at=now))
-            _event(conn, cid, 0, "conversation.opened", {"model": spec.name})
+        # A deadlock or a serialization failure is run again: the row's
+        # foreign key checks her customer row, which her writes lock (the
+        # review of v86 found the two in a deadlock).
+        for attempt in range(1, 4):
+            try:
+                with transaction(self.engine, write=True) as conn:
+                    if self.price(conn, spec) is None:
+                        raise E.BadRequest(f"model {name!r} has no row in the price book: "
+                                           f"a conversation is never run on a model it "
+                                           f"cannot charge for")
+                    cu = S.customers
+                    cust = conn.execute(select(cu.c.country).where(cu.c.tenant_id == tenant_id,
+                                                                   cu.c.user_id == user_id)).first()
+                    if cust is None:
+                        raise E.NotFound(f"no customer {user_id!r}")
+                    market = market or cust.country
+                    prompt = system_prompt(user_id, market, self.settings.policy_mode)
+                    cid = "cv_" + uuid.uuid4().hex[:24]
+                    now = utcnow()
+                    conn.execute(sql_insert(S.conversations).values(
+                        conversation_id=cid, tenant_id=tenant_id, user_id=user_id,
+                        market=market, status="open", model=spec.name,
+                        model_settings=spec.settings(), policy_mode=self.settings.policy_mode,
+                        prompt_digest=digest(prompt), policy_digest=POLICY_DIGEST,
+                        tools_digest=TOOLS_DIGEST, tool_checks=CHECKS,
+                        strict_money=self.settings.strict_money, world_clock=NOW.isoformat(),
+                        verified=[], n_messages=1, created_at=now, updated_at=now))
+                    conn.execute(sql_insert(S.messages).values(
+                        conversation_id=cid, seq=0, turn=0, role="system", content=prompt,
+                        platform=True, created_at=now))
+                    _event(conn, cid, 0, "conversation.opened", {"model": spec.name})
+                break
+            except Exception as e:  # noqa: BLE001 -- re-raised unless it may be run again
+                if attempt == 3 or not _store._retryable(e):
+                    raise
         if self.batched:
             # Its first turn reads nothing back (v85): the conversation as it
             # was just written, and the counters it was written with.
@@ -1305,14 +1317,17 @@ class Turn:
                 raise LeaseLost(f"conversation {self.cid}: the turn outlived its lease")
             recorded(row, payload, data)
 
-        def record_alone(out: ToolOutcome) -> bool:
-            """A call that only read, recorded by one statement standing alone
-            (PostgreSQL, v85) -- if the customer's world is still the one it
-            read: else False, nothing written, and it runs again."""
+        def record_alone(out: ToolOutcome, world: dict[str, Any] | None) -> bool:
+            """A call recorded by one statement standing alone (PostgreSQL) --
+            if the customer's world is still the one it ran on: else False,
+            nothing written, and it runs again. One that only read, or changed
+            nothing, its record (v85: READ); one that changed her world, the
+            change with it (v86: WRITE, `world` its parameters)."""
             payload = json.dumps(out.result, ensure_ascii=False, default=str)
             p, data, verifies = params(out, payload)
-            row = rt.alone(B.READ[verifies], {**p, "w_tenant": self.tenant_id,
-                                              "w_user": self.user_id, "w_seq": out.world_seq})
+            who = {"w_tenant": self.tenant_id, "w_user": self.user_id, "w_seq": out.world_seq}
+            row = (rt.alone(B.READ[verifies], {**p, **who}) if world is None else
+                   rt.alone(B.WRITE[verifies], {**p, **world, **who}))
             if row.event_id is None:
                 if row.world_now is not None and int(row.world_now) == out.world_seq:
                     raise LeaseLost(f"conversation {self.cid}: the turn outlived its lease")

@@ -21,13 +21,22 @@ rows, with the same values, in one round trip.
     READ[v]       RECORD for a call that only reads, standing alone (v85):
                   written only while the customer's world is still the one
                   the call read -- her write_seq -- as well as the lease
+    WRITE[v]      a call that changed her world, standing alone (v86): her
+                  row locked, and if her write_seq is still the one the call
+                  ran on and the lease the turn's, her next write, the rows
+                  the call changed -- each only if still the version read --
+                  the rows it made, the outbox's tickets, and READ's record;
+                  else nothing. A row not the version read ends the
+                  statement in an error (its guard), so that none of it is
+                  written: a statement is all or nothing, where a
+                  transaction's version check could roll the rest back
     OPEN          a turn's start, after its reads: the customer's message,
                   the turn counted, turn.started
 
 SQLite has no data-modifying CTEs and no round trips to save; it keeps the
 statements one at a time (runtime.py). Each statement returns its event's id,
-or no row if the lease was not the turn's (READ: a row whose event id is
-null, and the customer's write_seq as it is): everything but the ledger row
+or no row if the lease was not the turn's (READ and WRITE: a row whose event
+id is null, and the customer's write_seq as it is): everything but the ledger row
 is written only through the gate, so a statement whose lease is another's
 draws nothing -- not even an event id, which an insert that runs and is
 rolled back would use up.
@@ -48,12 +57,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import (Boolean, DateTime, Integer, String, bindparam, exists, func, insert, null,
-                        select)
+from sqlalchemy import (BigInteger, Boolean, DateTime, Integer, String, Text, and_, bindparam,
+                        case, cast, exists, func, insert, null, or_, select)
 from sqlalchemy import column as col
 from sqlalchemy import literal_column as sql
 from sqlalchemy import update
-from sqlalchemy.dialects.postgresql import JSONB, aggregate_order_by
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, aggregate_order_by
 
 from . import schema as S
 
@@ -145,15 +154,126 @@ def _holder(set_: tuple[str, ...], add: tuple[str, ...], also: tuple[Any, ...] =
     return _gate(values, also)
 
 
-def _record(verified: bool, world: bool = False) -> Any:
+def _bare(type_: Any) -> Any:
+    """A column's type without its length: a value cast to it is held to the
+    column's length by the INSERT or UPDATE that writes it, which refuses one
+    too long -- as a statement that writes the value itself does -- where a
+    cast to VARCHAR(n) would cut it short."""
+    return String() if isinstance(type_, String) and not isinstance(type_, Text) else type(type_)()
+
+
+def _shown(t: Any) -> list[str]:
+    """The columns of a world table the tools see, in the table's order."""
+    return [str(c.key) for c in t.c if c.key not in S.SERVICE_COLUMNS]
+
+
+def _changed(t: Any, column: str, fields: Any) -> Any:
+    """`column`'s new value if `fields` (a JSONB object of a row's changed
+    fields) names it, else its value as it is."""
+    name = sql(f"'{column}'")
+    return case((func.jsonb_exists(fields, name),
+                 cast(fields.op("->>")(name), _bare(t.c[column].type))), else_=t.c[column])
+
+
+def _world(held: Any, locked: Any) -> tuple[Any, list[Any], list[Any], Any]:
+    """WRITE's change to the customer's world, through the gate: her row
+    (her write_seq advanced, and what the call changed of it), the rows of
+    hers it changed -- each only if still the version read -- the rows it
+    made, and the outbox's tickets. Returns her row's UPDATE, the other
+    UPDATEs, the INSERTs, and the guard."""
+    cu = S.customers
+    live = exists().where(held.c.conversation_id.is_not(None))     # the gate opened
+    # Her row: the write's number, and her own fields if the call changed
+    # them -- one UPDATE, as a statement updates a row once at most.
+    fields = _p("w_user_f", JSONB(none_as_null=True))       # None: SQL NULL, not JSON null
+    mine = {c: _changed(cu, c, fields) for c in _shown(cu) if c != "user_id"}
+    bumped = (update(cu).where(cu.c.tenant_id == _p("w_tenant", String),
+                               cu.c.user_id == _p("w_user", String), live,
+                               or_(_p("w_user_v", Integer).is_(None),
+                                   cu.c.version == _p("w_user_v", Integer)))
+              .values(write_seq=cu.c.write_seq + sql("1"),
+                      version=case((fields.is_(None), cu.c.version),
+                                   else_=cu.c.version + sql("1")), **mine)
+              .returning(cu.c.write_seq).cte("bumped"))
+    updated, counts = [], []
+    for name in WRITE_UPDATES:
+        t, key = S.WORLD_TABLES[name]
+        u = func.jsonb_to_recordset(_p("u_" + name, JSONB)).table_valued(
+            col("k", String), col("v", Integer), col("f", JSONB)
+        ).render_derived(name="chg_" + name, with_types=True)
+        # Her rows by their keys, and none of the table when the call changed
+        # none of it: the planner takes any function's rows for 100, and would
+        # scan her tenant -- or the table -- rather than look 100 keys up (the
+        # review of v86; the slice's #74 again).
+        upd = (update(t).where(_p("w_n_" + name, Integer) > sql("0"),
+                               t.c.tenant_id == _p("w_tenant", String),
+                               t.c[key] == func.any(_p("k_" + name, ARRAY(String))),
+                               t.c[key] == u.c.k, t.c.version == u.c.v, live)
+               .values(version=t.c.version + sql("1"),
+                       **{c: _changed(t, c, u.c.f) for c in _shown(t) if c != key})
+               .returning(t.c[key]).cte("upd_" + name))
+        updated.append(upd)
+        counts.append(select(func.count()).select_from(upd).scalar_subquery()
+                      == _p("w_n_" + name, Integer))
+    made = []
+    for name in WRITE_INSERTS:
+        t, _key = S.WORLD_TABLES[name]
+        shown = _shown(t)
+        r = func.jsonb_to_recordset(_p("i_" + name, JSONB)).table_valued(
+            col("pos", BigInteger), *(col(c, _bare(t.c[c].type)) for c in shown)
+        ).render_derived(name="new_" + name, with_types=True)
+        made.append(insert(t).from_select(
+            ["tenant_id", "pos", *shown],
+            select(_p("w_tenant", String), r.c.pos, *(r.c[c] for c in shown))
+            .select_from(held).join(r, sql("true"))).cte("ins_" + name))
+    # The transactional outbox: the ticket a human picks up, written with the
+    # escalation or not at all -- in the order the call made them.
+    o = func.jsonb_array_elements(_p("o_rows", JSONB)).table_valued(
+        "value", with_ordinality="n").render_derived(name="tickets")
+    made.append(insert(S.outbox).from_select(
+        ["tenant_id", "topic", "payload"],
+        select(_p("w_tenant", String), sql("'escalation.created'", String), o.c.value)
+        .select_from(held).join(o, sql("true")).order_by(o.c.n)).cte("ins_outbox"))
+    # A row of hers not the version read -- which her write_seq, still the
+    # one the call ran on, says cannot be, but for a writer that does not
+    # advance it -- ends the statement in an error, so that nothing of it is
+    # written (a statement is all or nothing): 1 / 0, SQLSTATE 22012, which
+    # run_tool takes for a conflict, as the version check of a transaction's.
+    whole = select(func.count()).select_from(bumped).scalar_subquery() == sql("1")
+    guard = (sql("1", Integer) / case((or_(~live, and_(whole, *counts)), sql("1")),
+                                      else_=sql("0"))).label("w_ok")
+    return bumped, updated, made, guard
+
+
+# The world's tables WRITE changes: those the tools change -- each
+# VERSIONED, and her own row besides -- and those the tools add rows to. A
+# call that changes any other runs in a transaction (store.run_tool).
+WRITE_UPDATES = ("orders", "order_items", "payments")
+WRITE_INSERTS = ("returns", "refunds", "store_credit_grants", "vouchers", "seller_messages",
+                 "escalations")
+
+
+def _record(verified: bool, mode: str = "record") -> Any:
+    """RECORD (mode "record"), READ ("read") and WRITE ("write")."""
     tc_, ac, cu = S.tool_calls, S.actions, S.customers
     # READ: the customer's world as the call read it -- else no row is
     # written, and the call is run again on her world as it is now.
     unchanged = exists().where(cu.c.tenant_id == _p("w_tenant", String),
                                cu.c.user_id == _p("w_user", String),
                                cu.c.write_seq == _p("w_seq", cu.c.write_seq.type))
+    # WRITE: her row locked first, as every write to her world locks it, and
+    # her write_seq as it is once it is had -- a write that held it before
+    # has committed by then -- still the one the call ran on, or nothing.
+    # FOR NO KEY UPDATE, as store._Q_SEQ_LOCKED: it excludes every other
+    # writer of hers, and not the KEY SHARE a foreign key's check takes on
+    # her row -- opening a conversation of hers -- which FOR UPDATE did, and
+    # deadlocked with (the review of v86).
+    locked = (select(cu.c.write_seq).where(cu.c.tenant_id == _p("w_tenant", String),
+                                          cu.c.user_id == _p("w_user", String))
+              .with_for_update(key_share=True).cte("locked").prefix_with("MATERIALIZED"))
+    still = exists().where(locked.c.write_seq == _p("w_seq", cu.c.write_seq.type))
     held = _holder(("verified",) if verified else (), ("tool_calls", "n_actions", "n_messages"),
-                   (unchanged,) if world else ())
+                   {"record": (), "read": (unchanged,), "write": (still,)}[mode])
     tc = _gated(tc_, [
         "conversation_id", "seq", "tenant_id", "user_id", "turn", "step", "call_id", "tool", "args",
         "ok", "error", "result_sha", "is_write", "dispatched", "world_seq", "verified_before",
@@ -192,12 +312,21 @@ def _record(verified: bool, world: bool = False) -> Any:
                                sql("'ok'"), acts.c.ok, sql("'error'"), acts.c.error,
                                sql("'denied'"), acts.c.denied),
         acts.c.seq))).scalar_subquery().label("actions")
-    if not world:
+    if mode == "record":
         return select(ev.c.event_id, stored).add_cte(tc).add_cte(msg)
-    now = select(cu.c.write_seq).where(cu.c.tenant_id == _p("w_tenant", String),
-                                       cu.c.user_id == _p("w_user", String))
-    return select(select(ev.c.event_id).scalar_subquery().label("event_id"), stored,
-                  now.scalar_subquery().label("world_now")).add_cte(tc).add_cte(msg)
+    event_id = select(ev.c.event_id).scalar_subquery().label("event_id")
+    if mode == "read":
+        now = select(cu.c.write_seq).where(cu.c.tenant_id == _p("w_tenant", String),
+                                           cu.c.user_id == _p("w_user", String))
+        return select(event_id, stored,
+                      now.scalar_subquery().label("world_now")).add_cte(tc).add_cte(msg)
+    bumped, updated, made, guard = _world(held, locked)
+    stmt = select(event_id, stored,
+                  select(locked.c.write_seq).scalar_subquery().label("world_now"),
+                  select(bumped.c.write_seq).scalar_subquery().label("customer_seq"), guard)
+    for cte in (tc, msg, *updated, *made):
+        stmt = stmt.add_cte(cte)
+    return stmt
 
 
 def _open() -> Any:
@@ -216,8 +345,10 @@ def _open() -> Any:
 STEP = _step()
 FINISH = {fb: _finish(fb) for fb in (False, True)}
 RECORD = {v: _record(v) for v in (False, True)}
-READ = {v: _record(v, world=True) for v in (False, True)}
+READ = {v: _record(v, "read") for v in (False, True)}
+WRITE = {v: _record(v, "write") for v in (False, True)}
 OPEN = _open()
 ALL = {"step": STEP, "finish": FINISH[False], "finish, fallback": FINISH[True],
        "record": RECORD[False], "record, verified": RECORD[True],
-       "read": READ[False], "read, verified": READ[True], "open": OPEN}
+       "read": READ[False], "read, verified": READ[True],
+       "write": WRITE[False], "write, verified": WRITE[True], "open": OPEN}

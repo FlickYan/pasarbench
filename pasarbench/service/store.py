@@ -23,7 +23,14 @@ call is either done and recorded, or neither.
                 sequence the lock found, the tool run, each changed row updated
                 only if its version is still the one read (else the call runs
                 again, on what is there now), each new row inserted, the
-                customer's write sequence advanced
+                customer's write sequence advanced; on PostgreSQL, since v86,
+                no transaction: the tool run on the slice as a read's is, its
+                ids drawn while her write_seq is still the slice's, and its
+                change written with its record by one statement
+                (batched.WRITE) that locks her row first and writes only if
+                her write_seq is still that -- else the call runs again, then
+                in the transaction above, which is also where a change the
+                store refuses is recorded as refused; the slice it leaves kept
 
 Two conversations of one customer therefore write one at a time, and two
 customers never wait for each other. A new row's id comes from the tenant's
@@ -72,7 +79,7 @@ from typing import Any, Callable, Iterator
 from sqlalchemy import (Connection, Engine, bindparam, create_engine, event, func, insert,
                         literal_column, select, text, true, update)
 from sqlalchemy.dialects.postgresql import aggregate_order_by
-from sqlalchemy.exc import DataError, IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.pool import QueuePool
 
@@ -80,6 +87,7 @@ from ..db import CURRENCY_EXPONENT, SGD_RATE, Action, Database, fmt_money, seed
 from ..tools import CHECKS, TOOLS, WRITE_TOOLS
 from ..tools import call as tool_call
 from . import schema as S
+from .batched import WRITE_INSERTS, WRITE_UPDATES
 
 # The currencies the tools take, from their own schema.
 CURRENCIES = tuple(TOOLS["issue_store_credit"]["schema"]["function"]["parameters"]
@@ -797,7 +805,10 @@ _Q_CLAIMS = _by(S.livestream_claims, "livestream_id", False)
 _c = S.customers
 _Q_SEQ = select(_c.c.write_seq).where(_c.c.tenant_id == bindparam("tenant"),
                                       _c.c.user_id == bindparam("user"))
-_Q_SEQ_LOCKED = _Q_SEQ.with_for_update()
+# FOR NO KEY UPDATE: every writer of hers waits for it, and a foreign key's
+# check on her row (opening a conversation of hers) does not -- with FOR
+# UPDATE the two deadlocked (the review of v86).
+_Q_SEQ_LOCKED = _Q_SEQ.with_for_update(key_share=True)
 _Q_BUMP = (update(_c).where(_c.c.tenant_id == bindparam("tenant"),
                             _c.c.user_id == bindparam("user"))
            .values(write_seq=_c.c.write_seq + 1).returning(_c.c.write_seq))
@@ -924,7 +935,8 @@ def catalog(engine: Engine) -> Catalog:
 class Slices:
     """Customers' slices as a tool call last read them, each with the write
     it was read at: the customer's write_seq, which every change to her
-    world advances in the transaction that makes it (_run_once). A call that
+    world advances in the transaction or the statement that makes it
+    (_run_once; batched.WRITE, which keeps the slice it leaves). A call that
     finds her write_seq where a slice was read uses that slice instead of
     reading a dozen tables again -- the same rows, and the same versions, by
     construction. One per engine (two databases may hold one tenant id),
@@ -941,6 +953,27 @@ class Slices:
         self._rows: OrderedDict[tuple[str, str], tuple[int, Any, Any]] = OrderedDict()
         self._lock = threading.Lock()
         self.hits = self.misses = 0
+        # Customers whose writes are contended, and until when (v86): a write
+        # that lost to another of hers on a world it had just read -- her
+        # writes go to the transaction, and wait for her lock, till then.
+        self._contended: dict[tuple[str, str], float] = {}
+
+    def contend(self, tenant_id: str, user_id: str, seconds: float) -> None:
+        with self._lock:
+            now = time.monotonic()
+            if len(self._contended) > 4 * max(self.size, 256):
+                self._contended = {k: t for k, t in self._contended.items() if t > now}
+            self._contended[(tenant_id, user_id)] = now + seconds
+
+    def contended(self, tenant_id: str, user_id: str) -> bool:
+        with self._lock:
+            until = self._contended.get((tenant_id, user_id))
+            if until is None:
+                return False
+            if until <= time.monotonic():
+                del self._contended[(tenant_id, user_id)]
+                return False
+            return True
 
     def get(self, tenant_id: str, user_id: str, seq: int) -> tuple[Any, Any] | None:
         with self._lock:
@@ -1212,11 +1245,22 @@ class _Alone:
 
     def __init__(self, engine: Engine):
         self.engine, self.dialect, self._conn = engine, engine.dialect, None
+        # What its statements raised. A tool takes any error of its own for
+        # an answer (tools.call), so one the database raised under it -- a
+        # catalog read, an id -- is noted here, and raised once the tool is
+        # done, as a transaction the error had aborted would fail the call
+        # (the review of v86: else its text was the tool's answer).
+        self.failed: list[BaseException] = []
 
     def execute(self, *a: Any, **kw: Any) -> Any:
-        if self._conn is None:
-            self._conn = self.engine.connect().execution_options(isolation_level="AUTOCOMMIT")
-        return self._conn.execute(*a, **kw)
+        try:
+            if self._conn is None:
+                self._conn = self.engine.connect().execution_options(
+                    isolation_level="AUTOCOMMIT")
+            return self._conn.execute(*a, **kw)
+        except Exception as e:  # noqa: BLE001 -- noted, and raised
+            self.failed.append(e)
+            raise
 
     def close(self) -> None:
         if self._conn is not None:
@@ -1434,10 +1478,16 @@ def _retryable(exc: BaseException) -> bool:
 
 
 Record = Callable[[Connection, "ToolOutcome"], None]
-# A read's record, standing alone (v85): True if written, False if the
-# customer's write_seq is no longer the one the call read (nothing written).
-RecordAlone = Callable[["ToolOutcome"], bool]
+# A call's record, standing alone (v85): True if written, False if the
+# customer's write_seq is no longer the one the call ran on (nothing written).
+# With its change to her world (v86: write_params, None for a call that
+# changed nothing), one statement writes both, or neither.
+RecordAlone = Callable[["ToolOutcome", "dict[str, Any] | None"], bool]
 READ_TRIES = 3          # a read whose world keeps moving, run so many times before a transaction
+WRITE_TRIES = 2         # a write: on the slice kept, then on her world read again (v86)
+# A write that loses on a world it had just read: her writes are contended,
+# and go to the transaction for so long (v86; the review's --hot runs).
+CONTENDED_SECONDS = 1.0
 
 
 def run_tool(engine: Engine, *, tenant_id: str, user_id: str, name: str, args: Any,
@@ -1454,12 +1504,18 @@ def run_tool(engine: Engine, *, tenant_id: str, user_id: str, name: str, args: A
     is either done and recorded or neither. A conflict runs the call again, up
     to `attempts` times, on what is there now.
 
-    `record_alone(outcome)` (PostgreSQL, v85): a call that only reads runs
-    with no transaction -- on the slice kept for the customer, or one read in
-    one statement -- and is recorded by it, a statement of its own that
-    writes only while her write_seq is still the one the slice was read at.
-    Else her world has moved on: the call runs again on it, READ_TRIES times,
-    then in a transaction.
+    `record_alone(outcome, world)` (PostgreSQL): a call runs with no
+    transaction -- on the slice kept for the customer, or one read in one
+    statement -- and is recorded by it, a statement of its own that writes
+    only while her write_seq is still the one the slice was read at: a call
+    that only reads, or changed nothing, its record (v85); a call that
+    changed her world, its change with its record (v86, batched.WRITE),
+    her row locked as it begins. Else her world has moved on: the call runs
+    again on it -- a read READ_TRIES times, a write on her world read anew
+    once -- then in a transaction; so does a change the store refuses,
+    recorded there as refused, one to a table WRITE does not write, and
+    every write of a customer whose writes are contended (Slices.contend).
+    The ids a try drew and did not keep are the next tries' to take.
 
     `replay_ids`: the ids the call was given when it ran (replay.py). `lock`
     and `hooks` are for tests: the customer's lock taken or not, and
@@ -1468,16 +1524,18 @@ def run_tool(engine: Engine, *, tenant_id: str, user_id: str, name: str, args: A
     transaction open while another runs."""
     t0 = time.monotonic()
     tried = 0
-    if (record_alone is not None and name not in WRITE_TOOLS and not hooks
-            and replay_ids is None and engine.dialect.name == "postgresql"):
-        outcome, tried = _read_alone(engine, tenant_id, user_id, name, args, verified,
-                                     prior_actions, strict_money, record_alone, t0)
+    unused: list[str] = []          # ids drawn by a try that was not kept, in order
+    if (record_alone is not None and lock and not hooks and replay_ids is None
+            and engine.dialect.name == "postgresql"):
+        outcome, tried = _run_alone(engine, tenant_id, user_id, name, args, verified,
+                                    prior_actions, strict_money, record_alone, t0, unused)
         if outcome is not None:
             return outcome
     for attempt in range(tried + 1, tried + attempts + 1):
         try:
             return _run_once(engine, tenant_id, user_id, name, args, verified, prior_actions,
-                             strict_money, record, replay_ids, lock, hooks or {}, attempt, t0)
+                             strict_money, record, replay_ids, lock, hooks or {}, attempt, t0,
+                             unused)
         except Exception as e:  # noqa: BLE001 -- re-raised unless it is a conflict
             if attempt == tried + attempts or not _retryable(e):
                 raise
@@ -1518,16 +1576,149 @@ def _no_ids(prefix: str) -> str:
     raise StoreError(f"a read tool asked for a new {prefix} id")
 
 
-def _read_alone(engine: Engine, tenant_id: str, user_id: str, name: str, args: Any,
-                verified: list[str], prior_actions: list[Action], strict_money: bool,
-                record_alone: RecordAlone, t0: float) -> tuple[ToolOutcome | None, int]:
-    """run_tool()'s call that only reads, with no transaction (v85): the
-    outcome, recorded -- or None, after READ_TRIES tries on a world that kept
-    moving -- and the tries."""
+# A new id for a call with no transaction (v86): the tenant's next, drawn
+# only while the customer's write_seq is still the one the call runs on --
+# else none, and the call runs again on her world as it is. A write that
+# then loses to another of hers leaves what it drew to its next try
+# (run_tool's `unused`); ids skip only where none comes: an id drawn by a
+# try whose call then fails, or by a write that writes nothing.
+_Q_NEXTVAL_IF = text("SELECT CASE WHEN write_seq = :seen THEN nextval(CAST(:seq AS regclass)) "
+                     "END FROM customers WHERE tenant_id = :tenant AND user_id = :user")
+# The guard of batched.WRITE: a row of hers not the version read.
+_GUARDED = "22012"
+
+
+def write_params(tenant_id: str, user_id: str, seq: int, changes: dict[str, Any],
+                 versions: dict[tuple[str, str], int]) -> dict[str, Any] | None:
+    """A call's change to the customer's world, as batched.WRITE's
+    parameters (v86): what apply_changes() writes, the same rows with the
+    same values -- each changed row's new fields and the version it was read
+    at, each new row placed as new_pos() places it, her write_seq from `seq`
+    to the next, an outbox ticket for each escalation. None if it changes a
+    table WRITE does not, another customer's row, or a field WRITE does not
+    write -- not a column, or the row's key, which apply_changes() would try
+    and the database refuse: such a call runs in a transaction."""
+    upd, ins = changes["update"], changes["insert"]
+    if (set(upd) - {"users", *WRITE_UPDATES} or set(ins) - set(WRITE_INSERTS)
+            or set(upd.get("users", {})) - {user_id}):
+        return None
+    for table, rows in upd.items():
+        writable = {k for _i, k in _COLS[table]} - {S.WORLD_TABLES[table][1]}
+        if any(set(fields) - writable for fields in rows.values()):
+            return None
+
+    def new(fields: dict[str, list[Any]]) -> dict[str, Any]:
+        return {k: v for k, (_old, v) in fields.items()}
+
+    mine = upd.get("users", {}).get(user_id)
+    p: dict[str, Any] = {"w_tenant": tenant_id, "w_user": user_id, "w_seq": seq,
+                         "w_user_f": None if mine is None else new(mine),
+                         "w_user_v": None if mine is None else versions[("users", user_id)],
+                         "o_rows": [{"user_id": user_id, **row}
+                                    for row in ins.get("escalations", {}).values()]}
+    for name in WRITE_UPDATES:
+        rows = upd.get(name, {})
+        p["u_" + name] = [{"k": rid, "v": versions[(name, rid)], "f": new(fields)}
+                          for rid, fields in rows.items()]
+        p["k_" + name] = list(rows)
+        p["w_n_" + name] = len(rows)
+    for name in WRITE_INSERTS:
+        p["i_" + name] = [{"pos": new_pos(seq + 1, i), **_row_values(name, row)}
+                          for i, row in enumerate(ins.get(name, {}).values())]
+    return p
+
+
+# What a slice's catalog rows are found by (_with_catalog): a write that
+# changes one of these leaves a slice whose catalog is read again.
+_NAMES_CATALOG = {"orders": {"seller_id", "livestream_id"}, "order_items": {"product_id"},
+                  "products": {"seller_id"}}
+
+
+def _left(before: World, versions: dict[tuple[str, str], int], changes: dict[str, Any],
+          user_id: str) -> tuple[World, dict[tuple[str, str], int]] | None:
+    """The customer's slice as a write leaves it (v86): `before` with what
+    the write changed, as the database will read it back -- a changed row's
+    fields where they were, a new row's in its table's order with what it
+    did not set None, after every row before it -- and each changed row one
+    version on, each new versioned row at 1. None where the write changed
+    what its catalog rows are found by, or made a row a slice of hers would
+    not read -- of a table it is not read from, or not hers: her world is
+    read again. Rows it did not change are shared with `before`, as no slice
+    is changed in place."""
+    for table, rows in changes["update"].items():
+        if any(set(fields) & _NAMES_CATALOG.get(table, set()) for fields in rows.values()):
+            return None
+    for table, rows in changes["insert"].items():
+        if table in _BY_USER[2:]:
+            if any(row.get("user_id") != user_id for row in rows.values()):
+                return None
+        elif table in _BY_ORDER and table != "order_items":
+            if any(row.get("order_id") not in before["orders"] for row in rows.values()):
+                return None
+        else:
+            return None
+    tables, left = dict(before), dict(versions)
+    for table, rows in changes["update"].items():
+        into = tables[table] = dict(tables[table])
+        for rid, fields in rows.items():
+            row = dict(into[rid])
+            row.update({k: v for k, (_old, v) in fields.items()})
+            into[rid] = row
+            if table in VERSIONED:
+                left[(table, rid)] += 1
+    for table, rows in changes["insert"].items():
+        into = tables[table] = dict(tables[table])
+        for rid, row in rows.items():
+            into[rid] = {k: row.get(k) for _i, k in _COLS[table]}
+            if table in VERSIONED:
+                left[(table, rid)] = 1
+    return tables, left
+
+
+def _is_id(new: str, prefix: str) -> bool:
+    """`new` is one of `prefix`'s ids: the prefix, then its number."""
+    return new.startswith(prefix) and new[len(prefix):].isdigit()
+
+
+def _run_alone(engine: Engine, tenant_id: str, user_id: str, name: str, args: Any,
+               verified: list[str], prior_actions: list[Action], strict_money: bool,
+               record_alone: RecordAlone, t0: float, unused: list[str]
+               ) -> tuple[ToolOutcome | None, int]:
+    """run_tool()'s call with no transaction: the outcome, recorded -- or
+    None, and the tries that count, for the transaction to run it: after
+    READ_TRIES tries of a read on a world that kept moving; after a write
+    lost on her world read anew, which also marks her writes contended, and
+    sends them to the transaction while they are; or at once for a change
+    the store refuses (the transaction records it as refused, its savepoint
+    the rare path now) or that WRITE does not write.
+
+    A call that only reads, or that changed nothing, is recorded while her
+    write_seq is still the slice's (v85). One that changed her world (v86)
+    draws its ids while it is, and is written with its record by one
+    statement that locks her row and writes only if it still is; the slice
+    it leaves is kept for her next call. The ids a try drew and did not keep
+    go back to `unused`, for the next try to take first."""
     kept, cache = slices(engine), catalog(engine)
-    for attempt in range(1, READ_TRIES + 1):
+    is_write = name in WRITE_TOOLS
+    for attempt in range(1, (WRITE_TRIES if is_write else READ_TRIES) + 1):
+        if is_write and kept.contended(tenant_id, user_id):
+            return None, attempt - 1
         hit = kept.latest(tenant_id, user_id)
         conn = _Alone(engine)
+        moved: list[bool] = []
+
+        def allocate(prefix: str) -> str:
+            if moved:                           # this try is over: draw nothing more
+                return f"{prefix}~moved"
+            if unused and _is_id(unused[0], prefix):
+                return unused.pop(0)
+            n = conn.execute(_Q_NEXTVAL_IF, {"seen": seq, "seq": id_sequence(tenant_id),
+                                             "tenant": tenant_id, "user": user_id}).scalar()
+            if n is None:
+                moved.append(True)
+                return f"{prefix}~moved"
+            return f"{prefix}{int(n):04d}"
+
         try:
             if hit is None:
                 got = load_slice_at(conn, tenant_id, user_id, cache)
@@ -1539,29 +1730,92 @@ def _read_alone(engine: Engine, tenant_id: str, user_id: str, name: str, args: A
             else:
                 seq, before, versions = hit
                 what = "a slice kept"
-            result, db, changes, n_before = _tool_on(conn, tenant_id, before, _no_ids, cache,
+            result, db, changes, n_before = _tool_on(conn, tenant_id, before,
+                                                     allocate if is_write else _no_ids, cache,
                                                      name, args, verified, prior_actions,
                                                      strict_money)
         finally:
             conn.close()
-        if changes["insert"] or changes["update"]:
+        if conn.failed:
+            raise conn.failed[0]
+
+        def not_kept() -> None:
+            # What this try drew, and what it took of `unused`, is the next's.
+            unused[:0] = [i for i in db.allocated if "~" not in i]
+
+        def lost() -> tuple[None, int] | None:
+            """Her world moved under this try: read it again -- or, if it had
+            just been read, her writes are contended: the transaction's."""
+            kept.forget(tenant_id, user_id)
+            not_kept()
+            if is_write and hit is None:
+                kept.contend(tenant_id, user_id, CONTENDED_SECONDS)
+                return None, attempt
+            return None
+
+        if moved:
+            if (gone := lost()) is not None:
+                return gone
+            continue
+        writes = bool(changes["insert"] or changes["update"])
+        if writes and not is_write:
             raise StoreError(f"read tool {name} changed the world")
+        refusal = value_guard(changes) if writes else None
+        if refusal is not None:
+            db.action_log[n_before:] = [Action(tool=name, args=_logged(name, args),
+                                               ok=False, error=refusal)]
+            result, writes = {"ok": False, "error": refusal}, False
         if CHECK_KEPT:
             check_slice(engine, tenant_id, user_id, seq, before, versions, what)
-        outcome = ToolOutcome(result=result, is_write=False,
+        world = write_params(tenant_id, user_id, seq, changes, versions) if writes else None
+        if writes and world is None:
+            not_kept()
+            return None, attempt - 1
+        outcome = ToolOutcome(result=result, is_write=is_write,
                               actions=db.action_log[n_before:], world_seq=seq,
+                              changes=changes if writes else None,
+                              customer_seq=seq + 1 if writes else None,
+                              allocated=list(db.allocated) if writes else [],
                               verified=sorted(db.verified), attempts=attempt,
                               seconds=time.monotonic() - t0)
-        if record_alone(outcome):
+        try:
+            done = record_alone(outcome, world)
+        except (IntegrityError, DataError, OperationalError) as e:
+            if world is None:
+                raise
+            guarded = getattr(getattr(e, "orig", None), "sqlstate", None) == _GUARDED
+            # A row of hers changed behind her write_seq (the guard), or the
+            # statement lost a deadlock or a serialization: nothing of it was
+            # written -- a statement is all or nothing -- and it is a lost try.
+            if guarded or (isinstance(e, OperationalError) and _retryable(e)):
+                if (gone := lost()) is not None:
+                    return gone
+                continue
+            if isinstance(e, OperationalError):
+                raise
+            not_kept()
+            return None, attempt - 1        # the store refused it: the transaction records so
+        if done:
+            if writes:
+                try:
+                    left = _left(before, versions, changes, user_id)
+                except Exception:  # noqa: BLE001 -- the write stands; her slice is read again
+                    left = None
+                if left is None:
+                    kept.forget(tenant_id, user_id)
+                else:
+                    kept.put(tenant_id, user_id, seq + 1, *left)
             return outcome, attempt
-        kept.forget(tenant_id, user_id)         # her world has moved on: read it again
-    return None, READ_TRIES
+        if (gone := lost()) is not None:
+            return gone
+    return None, (WRITE_TRIES if is_write else READ_TRIES)
 
 
 def _run_once(engine: Engine, tenant_id: str, user_id: str, name: str, args: Any,
               verified: list[str], prior_actions: list[Action], strict_money: bool,
               record: Record | None, replay_ids: list[str] | None, lock: bool,
-              hooks: dict[str, Callable[[], None]], attempt: int, t0: float) -> ToolOutcome:
+              hooks: dict[str, Callable[[], None]], attempt: int, t0: float,
+              unused: list[str] | None = None) -> ToolOutcome:
     is_write = name in WRITE_TOOLS
     # SQLite: a transaction that writes anything -- the world, or only the
     # audit rows -- takes the write lock at BEGIN. PostgreSQL: a read reads one
@@ -1605,6 +1859,10 @@ def _run_once(engine: Engine, tenant_id: str, user_id: str, name: str, args: Any
                     raise StoreError(f"replay: the call asked for a {prefix} id where its "
                                      f"log holds {given[0]}")
                 return given.pop(0)
+            if unused and _is_id(unused[0], prefix):
+                # Drawn by this call's try with no transaction, and not kept
+                # (v86): it names what this try makes, as it would have.
+                return unused.pop(0)
             if is_sqlite(engine):
                 # One writer at a time: the counter's row costs nothing to hold.
                 n = conn.execute(_Q_COUNTER, {"tenant": tenant_id}).scalar_one()

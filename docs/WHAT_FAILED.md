@@ -3035,6 +3035,91 @@ raises where errors are caught and answered checks nothing.
 
 ---
 
+## 75. A lock the foreign keys waited for
+
+**What happened.** v86 writes a tool call's change and its record as one
+statement on PostgreSQL, and its first form locked the customer's row as
+every write had since the service began: `SELECT ... FOR UPDATE`. Every test
+passed, and the load test with it. The independent review ran the load test
+with every worker on one customer and two server processes, and a new
+conversation every turn: 40 deadlocks in 9 runs, where v85 had 1 in 6 — 13
+conversations opened answered 500, and 22 tool calls answered as ones the
+platform could not carry out. Opening a conversation inserts a row whose
+foreign key names her customer row, and the check takes `FOR KEY SHARE` on
+it; `FOR UPDATE` conflicts with that, and with her row updated by the write
+before, the two waited on each other along the row's versions. v85's
+transaction took the same lock, held it for a whole transaction, and
+deadlocked the same way, rarely; v86 took it on every try of every write.
+
+**Fix.** Her row is locked `FOR NO KEY UPDATE`, in the statement and in the
+transaction alike: every writer of hers still waits for it — it conflicts
+with itself — and her foreign keys' checks never do. With it, no deadlock in
+the same runs. A statement that loses one anyway is a lost try, run again as
+a transaction's deadlock always was, and opening a conversation runs again on
+one too. A test holds her row as each kind of write does and opens a
+conversation of hers, which must not wait.
+
+**What else the tests caught.** The statement takes her own changed fields
+as JSONB, and SQLAlchemy writes Python's None into a JSONB parameter as JSON's
+`null`, not SQL's NULL: `IS NULL` was false, and every write that did not
+change her row advanced its version anyway. The comparison of one statement
+a write with one statement at a time — which compared the conversation's rows
+but not hers until this version — found it at once, and the reference
+solutions failed with it. The parameter binds None as NULL now, and the
+comparison covers her row and the outbox.
+
+**What else the measurement caught.** The first count of a v85 turn on the
+new machine was 40.4 statements, not 15: `pg_stat_statements.track` was
+`all`, which counts what the server runs inside a statement — 18.8 a turn
+were the foreign keys' own checks. The counts in SERVICE.md are of what the
+service sends, each a round trip: `track = top`. And on macOS the
+PostgreSQL suite stopped at a socket option only Linux has, and the load
+test could not count the server's CPU, which it read from /proc: both read
+what macOS has now.
+
+**The review.** An independent review of v86 before release — five
+reviewers, each on a PostgreSQL cluster of its own, each finding run again
+by a second — found, besides the deadlock:
+
+- **A deadlock in the statement failed the call.** Only the transaction's
+  were run again: the statement's was answered to the model as a call the
+  platform could not carry out.
+- **A customer under contention wrote worse than in v85.** With every worker
+  on one customer, nearly every write lost twice — on the slice kept, then on
+  her world read again — before the transaction ran it: 196–198 of 200 writes
+  at three tries, the turns a second 344–379 where v85 answered 435–486, and
+  533–560 ids drawn for 200 kept. A write that loses on a world it had just
+  read now sends her writes to the transaction for a second.
+- **The statement's UPDATEs scanned the tenant.** PostgreSQL takes a
+  function's rows for 100, and planned the changed rows' list joined to
+  `orders`, `order_items` and `payments` as a scan of the tenant — or, as the
+  plan it caches, of the table: 518 buffers for a voucher that changes none
+  of them, where an update by key reads 3. #74's class, in a
+  statement the load test's writes never exercised. Each UPDATE is now off
+  when its list is empty, and looks its rows up by their keys; a test
+  explains the statement as sent and as cached and fails on a scan.
+- **A call that fell back to the transaction drew new ids**, so that after a
+  change the store refused, every later id was one higher than one statement
+  at a time gives. The ids a try drew and did not keep go to its next try now.
+- **A database error under a tool's catalog read was the tool's answer** —
+  its SQL shown to the model, replay told the call answered differently. v85
+  had it too, on its reads. Every statement a call runs with no transaction
+  notes its error now, raised once the tool is done.
+- **Nine checks that no test made**: mutants of the statement — its UPDATEs
+  ungated, her own row's version unchecked, her lock dropped, the id's error
+  swallowed — passed the suite. Each has a check now, and each check fails
+  with its defect put back: 20 mutants, 20 caught. A test that crashed ended
+  the suite with no summary; each test runs on its own now.
+- **A field the statement does not write** — not a column, or the row's key —
+  was dropped without a word, where the transaction refuses it. No tool sets
+  one; such a change goes to the transaction now.
+
+Left as it is: a new id equal to a row already in her slice overwrites that
+row, in the transaction as in v85 — the benchmark's own allocator does the
+same, and the service matches it (only task T14 seeds such an id, REF9999).
+And one fixed that was older than v86: a test that ended every session of one
+name on the cluster, another run's among them, ends its own database's now.
+
 ## What this list is for
 
 Two things.
