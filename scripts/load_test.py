@@ -23,10 +23,11 @@ the server's own time of each turn; every status that was not 200, and every
 request that failed in transport (both fail the run); the time the tool calls
 spent in their transactions (from the audit log); the CPU a turn cost -- the
 server's, this client's, and the whole machine's, the database's among the
-rest -- and the server's threads and memory at their peak (Linux: /proc); the
-event loop's lag (pasar_event_loop_lag_seconds); and then replays the tenant:
-every tool call the run made, run again against the rebuilt world, must answer
-and change the same.
+rest (Linux: /proc; macOS: ps and the kernel's count) -- and the server's
+threads and memory at their peak; the event loop's lag
+(pasar_event_loop_lag_seconds); and then replays the tenant: every tool call
+the run made, run again against the rebuilt world, must answer and change the
+same.
 
     python scripts/load_test.py ... --profile p.json
 
@@ -92,9 +93,37 @@ def _ticks(fields: list[str]) -> float:
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
+def _ps(pid: int) -> list[list[str]] | None:
+    """macOS, which has no /proc: what ps says of a process and its children
+    -- pid, parent, CPU time (user and system, to the hundredth of a second),
+    resident KB -- or None if it says nothing."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,time=,rss="], capture_output=True,
+                             text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    rows = [line.split() for line in out.splitlines()]
+    return [r for r in rows if len(r) == 4 and str(pid) in (r[0], r[1])] or None
+
+
+def _clock(t: str) -> float:
+    """ps's CPU time, minutes:seconds.hundredths (hours first if any), in seconds."""
+    s = 0.0
+    for part in t.split(":"):
+        s = s * 60 + float(part)
+    return s
+
+
 def process_cpu(pid: int) -> float | None:
     """The CPU seconds a process and its children (a server's workers) have
-    used so far, every thread of each; None where there is no /proc."""
+    used so far, every thread of each (Linux: /proc; macOS: ps); None where
+    neither says."""
+    if not Path("/proc").is_dir():
+        rows = _ps(pid) if sys.platform == "darwin" else None
+        try:
+            return sum(_clock(r[2]) for r in rows) if rows else None
+        except ValueError:
+            return None
     try:
         total = 0.0
         for d in Path("/proc").iterdir():
@@ -113,7 +142,18 @@ def process_cpu(pid: int) -> float | None:
 
 def server_threads(pid: int) -> tuple[int, float] | None:
     """The threads a process has now and its resident memory in MB (Linux:
-    /proc), its children's included."""
+    /proc; macOS: ps), its children's included."""
+    if not Path("/proc").is_dir():
+        rows = _ps(pid) if sys.platform == "darwin" else None
+        if not rows:
+            return None
+        try:
+            listed = subprocess.run(["ps", "-M", "-p", ",".join(r[0] for r in rows)],
+                                    capture_output=True, text=True, timeout=10).stdout
+            return (max(0, len(listed.splitlines()) - 1),        # a line a thread, and a header
+                    sum(int(r[3]) for r in rows) / 1024)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
     try:
         threads, rss = 0, 0.0
         for d in Path("/proc").iterdir():
@@ -168,8 +208,23 @@ def lag_between(a: dict[str, float] | None, b: dict[str, float] | None) -> dict 
 
 
 def machine_cpu() -> float | None:
-    """The CPU seconds every process on the machine has used (/proc/stat),
-    idle and I/O wait not counted."""
+    """The CPU seconds every process on the machine has used (Linux:
+    /proc/stat; macOS: the kernel's own count, host_statistics), idle and I/O
+    wait not counted."""
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+            import ctypes.util
+            libc = ctypes.CDLL(ctypes.util.find_library("System"))
+            libc.mach_host_self.restype = ctypes.c_uint32
+            ticks = (ctypes.c_uint32 * 4)()             # user, system, idle, nice
+            n = ctypes.c_uint32(4)
+            if libc.host_statistics(libc.mach_host_self(), 3,      # HOST_CPU_LOAD_INFO
+                                    ticks, ctypes.byref(n)) != 0:
+                return None
+            return (ticks[0] + ticks[1] + ticks[3]) / os.sysconf("SC_CLK_TCK")
+        except (OSError, AttributeError):
+            return None
     try:
         v = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]]
         return (sum(v[:8]) - v[3] - v[4]) / os.sysconf("SC_CLK_TCK")
