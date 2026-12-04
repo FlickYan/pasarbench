@@ -13,6 +13,10 @@ customers the agent.
                                                the process (operator token)
     GET  /healthz /readyz /metrics /docs /openapi.json
 
+Who calls: the tenant's API key (its backend: every customer's conversations),
+or a customer's own token, which the storefront signs for her (v88,
+tokens.py): her conversations alone, opened with what the storefront chose.
+
 Every error is application/problem+json (errors.py) with its own type; 429
 and 503 carry Retry-After. Every request carries X-Request-ID back, and logs
 one JSON line (observability.py). A turn is a coroutine (v81): it holds one of
@@ -59,6 +63,7 @@ from .profiling import MAX_SECONDS, Busy, Sampler, running
 from .replay import replay_tenant
 from .resilience import TenantLimits
 from .runtime import LeaseLost, Runtime, Turn, iso, utcnow
+from .tokens import Caller, Tokens, create_token_key, revoke_token_key
 from .store import (SQLITE_BUSY_SECONDS, DatabaseSilent, deadline, is_sqlite, make_engine,
                     seed_tenant, slices, transaction, unavailable)
 
@@ -68,6 +73,10 @@ REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 TENANT_ID = r"^[a-z0-9][a-z0-9-]{1,62}$"
 CONVERSATION_ID = r"^cv_[0-9a-f]{24}$"
 KEY_ID = r"^key_[0-9a-f]{12}$"
+TOKEN_KEY_ID = r"^tk_[0-9a-f]{12}$"
+CUSTOMER_KEY_MAX = 128                  # characters of a customer's Idempotency-Key (v88)
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+CUSTOMERS = "\x1e"                       # what a customer's Idempotency-Key is kept under
 NAME = r"^[^\x00-\x1f]{1,64}$"          # an id a storefront names: no control characters
 READY_SECONDS = 2.0                     # /readyz answers within it (v83)
 DELTA_SECONDS = 0.05                    # a stream's model.delta frames at most this often (v87)
@@ -87,6 +96,36 @@ def _no_nul(v: str) -> str:
 Text = Annotated[str, AfterValidator(_no_nul)]
 Cid = Annotated[str, Path(pattern=CONVERSATION_ID)]
 
+# What a customer's token is not shown (v88, the review): a failed provider's
+# own words -- they name its endpoint, and may quote what it was sent -- and
+# where her conversation's model is served from. The storefront's key reads
+# both, as before.
+NOT_HERS = ("base_url", "extra_body")
+PROVIDER_FAILED = "the model's provider did not answer; the storefront reads why"
+
+
+def to_her(who: Caller | None, data: dict[str, Any]) -> dict[str, Any]:
+    """A turn's result, or a model.error's data, as a customer's token is
+    told it."""
+    if who is None or who.user_id is None or not data.get("error"):
+        return data
+    return {**data, "error": PROVIDER_FAILED}
+
+
+def event_to_her(who: Caller | None, ev: dict[str, Any]) -> dict[str, Any]:
+    if who is None or who.user_id is None or ev["type"] not in ("model.error",
+                                                                "turn.completed"):
+        return ev
+    return {**ev, "data": to_her(who, ev["data"])}
+
+
+def conversation_to_her(who: Caller | None, out: dict[str, Any]) -> dict[str, Any]:
+    if who is None or who.user_id is None:
+        return out
+    p = out["provenance"]
+    return {**out, "provenance": {**p, "model_settings": {
+        k: v for k, v in p["model_settings"].items() if k not in NOT_HERS}}}
+
 
 # ---------------------------------------------------------------------------
 # Request and response bodies (the OpenAPI document is built from these)
@@ -101,14 +140,19 @@ class Problem(BaseModel):
 
 
 class OpenConversation(BaseModel):
-    user_id: str = Field(pattern=NAME, description="the customer, as the storefront knows "
-                         "her: her identity is still verified in the conversation, by the "
-                         "agent, as the policy says")
+    user_id: str | None = Field(None, pattern=NAME, description="the customer, as the "
+                                "storefront knows her -- required with an API key; with her "
+                                "own token, hers or left out. Her identity is still verified "
+                                "in the conversation, by the agent, as the policy says")
     model: Text | None = Field(None, max_length=200,
-                               description="default: PASAR_DEFAULT_MODEL")
+                               description="default: PASAR_DEFAULT_MODEL; with a customer's "
+                               "token, the token's model or the default, which the body may "
+                               "only repeat")
     market: str | None = Field(None, pattern=r"^[A-Z]{2}$",
                                description="the market she is shopping in, which the agent "
-                               "is told: SG, MY, ID, TH, VN or PH (default: her country)")
+                               "is told: SG, MY, ID, TH, VN or PH (default: her country); "
+                               "with a customer's token, the token's, which the body may "
+                               "only repeat")
 
 
 class CustomerMessage(BaseModel):
@@ -254,6 +298,12 @@ class KeyCreated(BaseModel):
     api_key: str
 
 
+class TokenKeyCreated(BaseModel):
+    key_id: str
+    token_key: str = Field(description="shown once, and kept nowhere: the storefront signs "
+                           "its customers' tokens with it (HS256, kid: key_id)")
+
+
 class OutboxAck(BaseModel):
     event_ids: list[int] = Field(max_length=1000)
 
@@ -261,6 +311,8 @@ class OutboxAck(BaseModel):
 ERRORS: dict[int | str, dict[str, Any]] = {
     code: {"model": Problem, "content": {PROBLEM: {}}}
     for code in (400, 401, 404, 409, 422, 429, 503)}
+# A route a customer's token reaches, or is refused (v88).
+TOKEN_ERRORS = {**ERRORS, 403: {"model": Problem, "content": {PROBLEM: {}}}}
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +353,11 @@ class Observe:
             self.metrics.http_seconds.labels(method, route).observe(seconds)
             log.info("request", extra={"request_id": rid, "method": method, "route": route,
                                        "status": status[0], "ms": int(seconds * 1000),
-                                       "tenant_id": scope["state"].get("tenant_id")})
+                                       "tenant_id": scope["state"].get("tenant_id"),
+                                       # whose key or token it was (v88): a key leaked,
+                                       # or one customer spending the tenant's rate
+                                       "key_id": scope["state"].get("key_id"),
+                                       "user_id": scope["state"].get("user_id")})
 
 
 def sent(model: type[BaseModel], out: dict[str, Any]) -> dict[str, Any]:
@@ -338,6 +394,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     deployment = Deployment(engine, settings, runtime.gates, metrics) if shared else None
     limits = deployment.rate if deployment else TenantLimits(settings.rate, settings.burst)
     keys = KeyCache(engine)
+    tokens = Tokens(engine, settings.token_secret, settings.token_max_seconds,
+                    refused=lambda why: metrics.tokens_refused.labels(why).inc())
     idem = Idempotency(engine, settings.idempotency_hours, settings.lease_seconds)
     # /readyz's own connection (v83): one, apart from the pool's.
     ready = None if is_sqlite(engine) else make_engine(
@@ -377,6 +435,16 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     app.state.runtime, app.state.settings, app.state.metrics = runtime, settings, metrics
     app.state.deployment = deployment
     app.state.engine = engine
+    if settings.cors_origins:
+        # A storefront's pages calling the API from her browser, with her
+        # token (v88): those origins, and no cookie is ever asked for.
+        from starlette.middleware.cors import CORSMiddleware
+        app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
+                           allow_methods=["GET", "POST"], allow_credentials=False,
+                           allow_headers=["Authorization", "Content-Type", "Accept",
+                                          "Idempotency-Key", "X-Request-ID"],
+                           expose_headers=["X-Request-ID", "Idempotent-Replayed",
+                                           "Retry-After"], max_age=600)
     app.add_middleware(Observe, metrics=metrics)
 
     @app.exception_handler(E.ServiceError)
@@ -447,20 +515,53 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             f"the database did not answer within {waits}; try again shortly", retry_after=5)
 
     # --- who is calling ---------------------------------------------------
-    def tenant(request: Request,
-               authorization: Annotated[str | None, Header()] = None) -> str:
+    def caller(request: Request,
+               authorization: Annotated[str | None, Header()] = None) -> Caller:
+        """The tenant's API key, or a customer's own token (v88) -- a JWT,
+        which has two dots where a key has none. Either counts against the
+        tenant's rate."""
         if not authorization or not authorization.startswith("Bearer "):
-            raise E.Unauthorized("send Authorization: Bearer <api key>")
-        found = keys.lookup(authorization[7:].strip())
-        if found is None:
-            raise E.Unauthorized()
-        tenant_id = found[0]
-        request.scope["state"]["tenant_id"] = tenant_id
-        wait = limits.take(tenant_id)
+            raise E.Unauthorized("send Authorization: Bearer <API key or customer token>")
+        given = authorization[7:].strip()
+        if given.count(".") == 2:
+            who = tokens.verify(given)
+        else:
+            found = keys.lookup(given)
+            if found is None:
+                raise E.Unauthorized()
+            who = Caller(found[0], key_id=found[1])
+        state = request.scope["state"]
+        state["tenant_id"], state["key_id"], state["user_id"] = (who.tenant_id, who.key_id,
+                                                                  who.user_id)
+        wait = limits.take(who.tenant_id)
         if wait is not None:
             metrics.rejections.labels("rate_limited").inc()
             raise E.RateLimited(f"more than {settings.rate:g} requests a second", retry_after=wait)
-        return tenant_id
+        return who
+
+    def tenant(who: Annotated[Caller, Depends(caller)]) -> str:
+        """The tenant's API key alone: what is the storefront's, not hers --
+        its ledger, the audit log (v88)."""
+        if who.user_id is not None:
+            raise E.Forbidden("a customer's token reaches her conversations; this is for the "
+                              "storefront's API key")
+        return who.tenant_id
+
+    def scoped(who: Caller, key: str | None) -> str | None:
+        """An Idempotency-Key, as it is kept. A customer's is hers (v88): kept
+        as \\x1e, her id, \\x1f and the key -- her id holds neither -- so that it
+        never meets another customer's, nor the storefront's, none of which
+        begins with \\x1e (refused: the one key v87 took that v88 does not)."""
+        if key is None:
+            return None
+        if who.user_id is None:
+            if key.startswith(CUSTOMERS):
+                raise E.BadRequest("Idempotency-Key: not beginning with \\x1e")
+            return key
+        if not key or len(key) > CUSTOMER_KEY_MAX or CONTROL.search(key):
+            raise E.BadRequest(f"Idempotency-Key: 1 to {CUSTOMER_KEY_MAX} characters, none a "
+                               f"control character, with a customer's token")
+        return f"{CUSTOMERS}{who.user_id}\x1f{key}"
 
     def operator(authorization: Annotated[str | None, Header()] = None) -> None:
         token = settings.admin_token
@@ -471,6 +572,25 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             raise E.Unauthorized("the operator's token is needed here")
 
     Tenant = Annotated[str, Depends(tenant)]
+    Who = Annotated[Caller, Depends(caller)]
+
+    def hers(who: Caller, body: OpenConversation) -> tuple[str, str, str | None]:
+        """A conversation a customer's token opens (v88): hers, on the model
+        and in the market the storefront signed for -- the model it names or
+        the default, the market it names or her own country. The body may
+        repeat them, not choose others: what she is served, and what it costs
+        the storefront, is the storefront's to say."""
+        model = who.model or settings.default_model
+        if body.user_id is not None and body.user_id != who.user_id:
+            raise E.Forbidden("a customer's token opens conversations for her alone")
+        if body.model is not None and body.model != model:
+            raise E.Forbidden(f"the model is the one her token names, or the default: "
+                              f"{model!r}")
+        if who.market is not None and body.market not in (None, who.market):
+            raise E.Forbidden(f"the market is the one her token names: {who.market!r}")
+        # Naming none, it is her own country, which the body may repeat: the
+        # conversation's opening refuses any other, where it reads her row.
+        return who.user_id, model, who.market or body.market
     IdemKey = Annotated[str | None, Header(alias="Idempotency-Key")]
 
     def idempotent(tenant_id: str, key: str | None, request: Request, body: BaseModel,
@@ -514,7 +634,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         return response
 
     def forget_later(request: Request, tenant_id: str, key: str | None,
-                     turn: Turn | None = None) -> None:
+                     turn: Turn | None = None, who: Caller | None = None) -> None:
         """The key of a request the database did not answer: forgotten as soon
         as it answers again (Runtime.later), so that the request can be sent
         again under it -- not held until it expires, a lease on, which would
@@ -538,7 +658,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             if done is None:
                 idem.forget_in(conn, tenant_id, key, held)
             else:
-                body = JSONResponse(sent(TurnResult, done.payload)).body.decode()
+                body = JSONResponse(sent(TurnResult, to_her(who, done.payload))).body.decode()
                 idem.complete_in(conn, tenant_id, key, 200, body, rh, held)
 
         runtime.later(("key", tenant_id, key), settle)
@@ -621,15 +741,23 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
 
     # --- conversations ----------------------------------------------------
     @app.post("/v1/conversations", status_code=201, response_model=Conversation,
-              tags=["conversations"], responses=ERRORS)
-    def open_conversation(body: OpenConversation, request: Request, tenant_id: Tenant,
+              tags=["conversations"], responses=TOKEN_ERRORS)
+    def open_conversation(body: OpenConversation, request: Request, who: Who,
                           idempotency_key: IdemKey = None) -> Any:
-        """Open a conversation for one of the tenant's customers."""
+        """Open a conversation for one of the tenant's customers -- with her
+        own token, for her, on the model and market her token names (v88)."""
+        tenant_id, user_id, model, market = who.tenant_id, body.user_id, body.model, body.market
+        if who.user_id is None and user_id is None:
+            raise _Invalid("body.user_id: Field required")
+        if who.user_id is not None:
+            user_id, model, market = hers(who, body)
+        idempotency_key = scoped(who, idempotency_key)
         if (stored := idempotent(tenant_id, idempotency_key, request, body)) is not None:
             return stored
         try:
-            out = sent(Conversation, runtime.open_conversation(tenant_id, body.user_id,
-                                                               body.model, body.market))
+            out = conversation_to_her(who, sent(Conversation, runtime.open_conversation(
+                tenant_id, user_id, model, market,
+                her_country=who.user_id is not None and who.market is None)))
         except BaseException as e:
             # One transaction, rolled back: nothing happened, and the key is
             # free -- now, or if the database did not answer, once it does.
@@ -642,51 +770,60 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         return answered(request, tenant_id, idempotency_key, JSONResponse(out, status_code=201))
 
     @app.get("/v1/conversations", response_model=ConversationPage, tags=["conversations"],
-             responses=ERRORS)
-    def list_conversations(tenant_id: Tenant,
+             responses=TOKEN_ERRORS)
+    def list_conversations(who: Who,
                            user_id: Annotated[str | None, Query(pattern=NAME)] = None,
                            limit: Annotated[int, Query(ge=1, le=200)] = 50,
                            before: Annotated[str | None,
                                              Query(pattern=CONVERSATION_ID)] = None) -> Any:
-        """The tenant's conversations, newest first."""
-        return runtime.list_conversations(tenant_id, user_id, limit, before)
+        """The tenant's conversations, newest first; with a customer's token, hers."""
+        page = runtime.list_conversations(who.tenant_id, user_id, limit, before, who.user_id)
+        return {**page, "data": [conversation_to_her(who, x) for x in page["data"]]}
 
     @app.get("/v1/conversations/{cid}", response_model=Conversation, tags=["conversations"],
-             responses=ERRORS)
-    def get_conversation(cid: Cid, tenant_id: Tenant) -> Any:
-        return runtime.get_conversation(tenant_id, cid)
+             responses=TOKEN_ERRORS)
+    def get_conversation(cid: Cid, who: Who) -> Any:
+        return conversation_to_her(who, runtime.get_conversation(who.tenant_id, cid,
+                                                                 who.user_id))
 
     @app.post("/v1/conversations/{cid}/close", response_model=Conversation,
-              tags=["conversations"], responses=ERRORS)
-    def close_conversation(cid: Cid, tenant_id: Tenant) -> Any:
-        return runtime.close(tenant_id, cid)
+              tags=["conversations"], responses=TOKEN_ERRORS)
+    def close_conversation(cid: Cid, who: Who) -> Any:
+        return conversation_to_her(who, runtime.close(who.tenant_id, cid, who.user_id))
 
     @app.get("/v1/conversations/{cid}/messages", response_model=list[TranscriptMessage],
-             response_model_exclude_none=True, tags=["conversations"], responses=ERRORS)
-    def transcript(cid: Cid, tenant_id: Tenant, include_system: bool = False) -> Any:
+             response_model_exclude_none=True, tags=["conversations"], responses=TOKEN_ERRORS)
+    def transcript(cid: Cid, who: Who, include_system: bool = False) -> Any:
         """Every message, as the model saw them: the customer's, the agent's,
-        the tools' answers."""
-        return runtime.messages(tenant_id, cid, include_system)
+        the tools' answers -- and the system prompt, to the storefront's key
+        (a customer's token: 403)."""
+        if include_system and who.user_id is not None:
+            raise E.Forbidden("the system prompt is the storefront's")
+        return runtime.messages(who.tenant_id, cid, include_system, who.user_id)
 
     @app.get("/v1/conversations/{cid}/events", response_model=list[Event],
-             tags=["conversations"], responses=ERRORS)
-    def events(cid: Cid, tenant_id: Tenant, after: Annotated[int, Query(ge=0)] = 0,
+             tags=["conversations"], responses=TOKEN_ERRORS)
+    def events(cid: Cid, who: Who, after: Annotated[int, Query(ge=0, le=2 ** 63 - 1)] = 0,
                limit: Annotated[int, Query(ge=1, le=1000)] = 500) -> Any:
         """What the turns did, step by step: a stream's events, kept. Pass the
         last id you have as `after` to pick up where a dropped stream left off."""
-        return runtime.events(tenant_id, cid, after, limit)
+        return [event_to_her(who, ev)
+                for ev in runtime.events(who.tenant_id, cid, after, limit, who.user_id)]
 
     @app.get("/v1/conversations/{cid}/tool-calls", response_model=list[AuditedToolCall],
-             tags=["audit"], responses=ERRORS)
+             tags=["audit"], responses=TOKEN_ERRORS)
     def audit(cid: Cid, tenant_id: Tenant) -> Any:
-        """Every tool call, as the audit log keeps it."""
+        """Every tool call, as the audit log keeps it: the storefront's, not
+        a customer's (her token: 403) -- it holds the tenant's own count of
+        writes (world_seq) and the ids it drew. What she was told of each
+        call is in her events (tool.result)."""
         return runtime.tool_calls(tenant_id, cid)
 
     @app.post("/v1/conversations/{cid}/messages", response_model=TurnResult,
               tags=["conversations"],
-              responses={**ERRORS, 200: {"content": {"text/event-stream": {}}}})
+              responses={**TOKEN_ERRORS, 200: {"content": {"text/event-stream": {}}}})
     async def post_message(cid: Cid, body: CustomerMessage, request: Request,
-                           tenant_id: Tenant, idempotency_key: IdemKey = None,
+                           who: Who, idempotency_key: IdemKey = None,
                            stream: bool = False) -> Any:
         """The customer's message. The answer is the agent's reply when the
         turn is done -- or, with `stream=true` (or Accept: text/event-stream),
@@ -698,12 +835,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         an id, and each step's text is its model.call's."""
         stream = stream or "text/event-stream" in request.headers.get("accept", "")
         thread = anyio.to_thread.run_sync
+        tenant_id, idempotency_key = who.tenant_id, scoped(who, idempotency_key)
         if idempotency_key is not None:
             stored = await thread(idempotent, tenant_id, idempotency_key, request, body, stream)
             if stored is not None:
                 return stored
         try:
-            turn = await runtime.abegin_turn(tenant_id, cid)
+            turn = await runtime.abegin_turn(tenant_id, cid, who.user_id)
         except BaseException as e:
             # Turned away before anything was written: the key is free -- now,
             # or if the database did not answer, once it does.
@@ -714,10 +852,10 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                              getattr(request.state, "idem_held", None))
             raise
         if stream:
-            return streamed(turn, body.content, tenant_id, idempotency_key, request)
+            return streamed(turn, body.content, tenant_id, idempotency_key, request, who)
         try:
-            response = JSONResponse(sent(TurnResult, await turn.arun(
-                body.content, keepalive=keepalive(tenant_id, idempotency_key))))
+            response = JSONResponse(sent(TurnResult, to_her(who, await turn.arun(
+                body.content, keepalive=keepalive(tenant_id, idempotency_key)))))
         except asyncio.CancelledError:
             # The process is going: its lease and its key's row expire as a
             # crash's would, and the next turn answers what it left unanswered.
@@ -727,12 +865,12 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             if unavailable(e):
                 # Not kept: the database that did not answer would be asked
                 # again, for as long. The key is settled once it answers.
-                forget_later(request, tenant_id, idempotency_key, turn)
+                forget_later(request, tenant_id, idempotency_key, turn, who)
                 return response
         return await kept(request, tenant_id, idempotency_key, response)
 
     def streamed(turn: Turn, content: str, tenant_id: str, key: str | None,
-                 request: Request) -> StreamingResponse:
+                 request: Request, who: Caller | None = None) -> StreamingResponse:
         """The turn as a task of its own, started here -- not when the stream
         is first read, which a client gone before the response starts never
         does: the turn runs to its end, gives its lease and slot back and keeps
@@ -786,12 +924,12 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                     release()
                 return
             flush()
-            queue.put_nowait(("event", ev))
+            queue.put_nowait(("event", event_to_her(who, ev)))
 
         async def work() -> None:
             try:
-                out = sent(TurnResult, await turn.arun(
-                    content, emit=emit, keepalive=keepalive(tenant_id, key)))
+                out = sent(TurnResult, to_her(who, await turn.arun(
+                    content, emit=emit, keepalive=keepalive(tenant_id, key))))
                 await kept(request, tenant_id, key, JSONResponse(out))
                 flush()
                 queue.put_nowait(("done", out))
@@ -805,7 +943,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                     if not unavailable(e):      # (not asked again: post_message says why)
                         await kept(request, tenant_id, key, response)
                     else:
-                        forget_later(request, tenant_id, key, turn)
+                        forget_later(request, tenant_id, key, turn, who)
                 finally:
                     flush()
                     queue.put_nowait(("error", response.body.decode()))
@@ -849,7 +987,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     # --- usage --------------------------------------------------------------
-    @app.get("/v1/usage", response_model=list[UsageRow], tags=["usage"], responses=ERRORS)
+    @app.get("/v1/usage", response_model=list[UsageRow], tags=["usage"], responses=TOKEN_ERRORS)
     def usage(tenant_id: Tenant,
               group_by: Annotated[str, Query(pattern="^(model|day|conversation)$")] = "model",
               since: Annotated[str | None, Query(pattern=r"^\d{4}-\d{2}-\d{2}$")] = None,
@@ -899,6 +1037,34 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         """Within 30 seconds every process refuses it (auth.KeyCache)."""
         if not revoke_key(engine, key_id):
             raise E.NotFound(f"no live key {key_id!r}")
+        return Response(status_code=204)
+
+    @app.post("/v1/admin/tenants/{tenant_id}/token-keys", status_code=201,
+              response_model=TokenKeyCreated, tags=["admin"], dependencies=[Operator],
+              responses=ERRORS)
+    def new_token_key(tenant_id: Annotated[str, Path(pattern=TENANT_ID)]) -> Any:
+        """A key the tenant's storefront signs its customers' tokens with (v88,
+        tokens.py): shown once and kept nowhere -- derived again from
+        PASAR_TOKEN_SECRET and the key's row when a token comes. 409 while the
+        deployment has no PASAR_TOKEN_SECRET, or the database is not migrated
+        to 0004."""
+        try:
+            key_id, key = create_token_key(engine, settings.token_secret, tenant_id)
+        except ValueError as e:
+            raise E.Conflict(str(e)) from None
+        return {"key_id": key_id, "token_key": key}
+
+    @app.post("/v1/admin/token-keys/{key_id}/revoke", status_code=204, tags=["admin"],
+              dependencies=[Operator], responses=ERRORS)
+    def revoke_token(key_id: Annotated[str, Path(pattern=TOKEN_KEY_ID)]) -> Response:
+        """Within 30 seconds every process refuses the tokens it signed
+        (tokens.Tokens)."""
+        try:
+            revoked = revoke_token_key(engine, key_id)
+        except ValueError as e:
+            raise E.Conflict(str(e)) from None
+        if not revoked:
+            raise E.NotFound(f"no live token key {key_id!r}")
         return Response(status_code=204)
 
     @app.get("/v1/admin/tenants/{tenant_id}/replay", tags=["admin"], dependencies=[Operator],

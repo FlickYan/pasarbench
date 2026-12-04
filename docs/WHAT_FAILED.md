@@ -3247,6 +3247,95 @@ join a line, not one a piece) first dropped a last line left after a lone CR;
 the test that reads the stream at every size of piece caught it before it
 was run anywhere else.
 
+## 77. A customer's token read what the storefront's backend reads
+
+**What happened.** v88 gives a customer a token of her own, which her client
+sends where the storefront's backend sends the tenant's API key. Its first
+form decided what she could reach — her conversations, another customer's a
+404, the ledger and the audit log a 403 — and not what those answers held.
+Through v87 only the backend read a turn's answer, its events and its
+conversation's settings, and they hold the operator's own words. A provider's
+failure is recorded as its exception says it — `HTTP 401 from <url>: <the
+provider's body>` — the model's `base_url`, which may be a gateway inside the
+operator's network, and what the provider said back: a key's first and last
+characters, an organization's id. A conversation's model settings say where
+its model is served from (`base_url`) and what is sent with each call
+(`extra_body`: a pool, an adapter). The independent security review gave a
+model a provider that answered 401 and posted a message with a customer's
+token: she read the gateway's address, the masked key and the organization in
+the turn's answer, in its `model.error` event and in its stream, and the
+model file's `base_url` and `extra_body` in her conversation. Every test
+passed: they checked which conversations she reached, not what each told her,
+and the tests' failing providers said nothing an operator would keep.
+
+**Fix.** What a customer's token is told is filtered where it leaves the API
+(`app.to_her`, `event_to_her`, `conversation_to_her`): a failed provider's
+words are a fixed sentence — in the answer, the stream, the events, the
+answer kept under her Idempotency-Key and the one kept after the database
+lost it —, `base_url` and `extra_body` are left out of her conversation's
+model settings, and the system prompt is the storefront's (403). The
+storefront's key reads all of it, as before. A test's provider fails in an
+operator's words, and the test reads each place she could find them.
+
+**What else the reviews found** — one for correctness, one for security —
+each reproduced, each fixed and tested before release:
+
+- **The storefront's Idempotency-Keys changed under it.** The first form
+  refused a key holding a control character whoever sent it — a tab among
+  them, which v87 took. The storefront's keys are v87's again, but for one
+  that begins as a customer's is kept (`\x1e`): 400.
+- **Her list was a scan of her tenant's conversations.** The page a
+  customer's token reads by default — hers, newest first — had only the
+  tenant's index (tenant, created_at): on PostgreSQL, with another customer
+  holding a million conversations, a parallel scan, 41 ms where the
+  storefront's page took 1.8; on a tenant among others, a scan of every
+  tenant's rows. Migration 0004 indexes a customer's conversations, built
+  CONCURRENTLY, and a test EXPLAINs her page on a tenant among others.
+- **`PASAR_TOKEN_MAX_SECONDS` of nan or inf turned the lifetime check off**: a
+  token good for ten years was taken. Refused at start now, as 0 and less are.
+- **Half a surrogate pair in a signed `sub`** — JSON spells it `\ud800`, and a
+  JavaScript storefront can make one — was a 500 and a traceback on every
+  request: a claim refused now.
+- **A database not migrated to 0004** answered the operator's new token key
+  with a 500, and every token cost a statement that failed (an ERROR in
+  PostgreSQL's log each time): 409 saying to migrate, and asked once in 30 s.
+- **0004 could not be run again once cut off** between its table, committed,
+  and its index, built outside the transaction: the table is made only if it
+  is missing now, and an invalid index a failed build left is dropped first.
+  Its docstring had said so before it was so.
+- **A customer could not repeat her own market** (a body naming the country
+  her token opened in: 403); **`?after=` past 2⁶³−1 was a 500** (v87's too,
+  now any customer's to send); the API's document listed 403 on every route;
+  the CLI printed tracebacks for a bad `--seconds` or a short secret; and no
+  log line said whose key or token a request came with.
+
+**The mutation review** made 177 mutants of the new code and its fixes; 43
+passed every check, 42 of them distinct — among them the revoke route without
+its operator check, a signature compared only as far as it went (one byte of
+it: forged once in 256), her token not held to the tenant's rate, the key
+cache's ttl ignored, `PASAR_TOKEN_MAX_SECONDS` read from nowhere, a streamed
+answer kept under her key unfiltered, and a database that does not answer
+taken for a refused token (401: sign another, where 503 says wait). 35 have a
+check now. Seven have none: six that no check can tell from the code as it is
+(a nesting the length limit refuses first, a route with no caller), and one
+— an unmigrated database's warning every 30 s rather than every minute — that
+only a test with its own clock could. Writing the check
+for one found a defect: `customer-token --key pst_...` was taken — argparse
+reads `--key` as short for `--key-id` — and signed the key into the token's
+header, where the CLI takes the key from the environment so that no shell's
+history keeps it. That command takes no abbreviation now, and a key id that
+is not one is refused.
+
+**What else went wrong building it.** The first design kept only the public
+half of each key (Ed25519); installing `cryptography` was refused by the
+session's permission check, and the design became HS256 with each key
+derived from a deployment secret and its row, so that a copy of the database
+still signs nothing. A test meant to spell a part two ways flipped a
+character that sometimes decoded to other bytes; a test database's name was
+another test's. And measuring v87 beside v88 on one database failed at the
+first v87 run after a v88 one — v87's migrations do not know 0004 — so each
+run starts on an empty database.
+
 ## What this list is for
 
 Two things.

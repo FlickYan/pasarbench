@@ -62,6 +62,9 @@ class Metrics:
                                  "Tool calls run again after a write conflict", registry=r)
         self.rejections = Counter("pasar_rejections_total", "Requests turned away",
                                   ["reason"], registry=r)
+        self.tokens_refused = Counter("pasar_customer_tokens_refused_total",
+                                      "Customers' tokens refused, by why (v88)", ["reason"],
+                                      registry=r)
         self.provider_in_flight = Gauge("pasar_provider_in_flight",
                                         "Model calls in flight, per provider", ["provider"],
                                         registry=r)
@@ -136,8 +139,9 @@ async def watch_loop(metrics: "Metrics", every: float = 0.1) -> None:
 
 
 class JsonFormatter(logging.Formatter):
-    FIELDS = ("request_id", "tenant_id", "conversation_id", "method", "route", "status",
-              "ms", "turn", "stop_reason", "steps", "tool_calls", "cost_picousd", "event")
+    FIELDS = ("request_id", "tenant_id", "key_id", "user_id", "conversation_id", "method",
+              "route", "status", "ms", "turn", "stop_reason", "steps", "tool_calls",
+              "cost_picousd", "event")
 
     def format(self, record: logging.LogRecord) -> str:
         out: dict[str, Any] = {

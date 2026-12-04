@@ -62,6 +62,13 @@ when it does not. --stream asks for each turn as Server-Sent Events and
 reports when its first text arrived (first_text_ms): a model.delta, or, from
 a server that does not stream its model's tokens, the model.call that
 carries the reply. (v87)
+
+    python scripts/load_test.py ... --customer-tokens
+
+sends each customer's turns with her own token (tokens.py) rather than the
+tenant's API key: the server is given a PASAR_TOKEN_SECRET of the run's own,
+each tenant a token key, and each worker signs a token for its customer, as
+her storefront would. (v88)
 """
 
 from __future__ import annotations
@@ -597,6 +604,8 @@ def main() -> int:
                     help="the turns' model a stand-in provider of the load test's own, over "
                          "HTTP: its first chunk after FIRST_MS, each next one (about a token) "
                          "CHUNK_MS later, streamed when asked (v87)")
+    ap.add_argument("--customer-tokens", action="store_true",
+                    help="each customer's turns with her own token, not the API key (v88)")
     ap.add_argument("--relay", nargs=3, help=argparse.SUPPRESS)      # host port ms: the relay
     ap.add_argument("--standin", nargs=3, help=argparse.SUPPRESS)    # port first chunk
     if "--relay" in sys.argv:
@@ -626,6 +635,8 @@ def main() -> int:
                PASAR_MAX_CONCURRENT_TURNS=str(max(args.concurrency, 1)),
                PASAR_PROVIDER_CONCURRENCY=str(args.provider_concurrency),
                PASAR_LOG_LEVEL="WARNING", PYTHONDONTWRITEBYTECODE="1")
+    if args.customer_tokens:
+        env["PASAR_TOKEN_SECRET"] = secrets.token_urlsafe(36)      # the run's own
     py = sys.executable
     root = Path(args.root).resolve() if args.root else ROOT
     env["PYTHONPATH"] = os.pathsep.join([str(root), *filter(None, [env.get("PYTHONPATH")])])
@@ -698,8 +709,14 @@ def main() -> int:
                            json={"tenant_id": f"load-{run_id}-{n}", "name": "load test",
                                  "world": f"synthetic:{args.customers}"})
             r.raise_for_status()
+            signer = None
+            if args.customer_tokens:
+                k = httpx.post(f"{base}/v1/admin/tenants/load-{run_id}-{n}/token-keys",
+                               headers=op, timeout=60)
+                k.raise_for_status()
+                signer = (k.json()["key_id"], k.json()["token_key"])
             tenants.append((f"load-{run_id}-{n}",
-                            {"Authorization": f"Bearer {r.json()['api_key']}"}))
+                            {"Authorization": f"Bearer {r.json()['api_key']}"}, signer))
 
         seed = Database.fresh().tables
         people = [(u, d["verified_phone_last4"],
@@ -720,10 +737,20 @@ def main() -> int:
 
         def worker(w: int) -> None:
             user, digits, orders = customers[0 if args.hot else w % len(customers)]
-            h = tenants[w % len(tenants)][1]
+            _, h, signer = tenants[w % len(tenants)]
+            if signer is not None:
+                # Her own token, signed as her storefront would sign it.
+                from pasarbench.service.tokens import customer_token
+                h = {"Authorization": f"Bearer {customer_token(signer[1], signer[0], user, 3000)}"}
             if args.ramp_s:
                 time.sleep(random.uniform(0, args.ramp_s))
             with httpx.Client(base_url=base, headers=h, timeout=300) as c:
+                if signer is not None and c.get("/v1/usage").status_code != 403:
+                    # Her token is hers: the tenant's ledger is not (403). Any
+                    # other answer, and these are not her turns.
+                    with lock:
+                        statuses["not a customer's token"] += 1
+                    return
                 cid, used = None, 0
                 while True:
                     with lock:
@@ -850,13 +877,13 @@ def main() -> int:
         with engine.connect() as conn:
             rows = conn.execute(select(S.tool_calls.c.latency_ms, S.tool_calls.c.is_write,
                                        S.tool_calls.c.attempts)
-                                .where(S.tool_calls.c.tenant_id.in_([t for t, _ in tenants]),
+                                .where(S.tool_calls.c.tenant_id.in_([t[0] for t in tenants]),
                                        S.tool_calls.c.dispatched.is_(True))).all()
         engine.dispose()
         reads = [r.latency_ms for r in rows if not r.is_write]
         writes = [r.latency_ms for r in rows if r.is_write]
         reports = [httpx.get(f"{base}/v1/admin/tenants/{t}/replay", headers=op,
-                             timeout=1800).json() for t, _ in tenants]
+                             timeout=1800).json() for t, _, _ in tenants]
         replay = {"calls": sum(r["calls"] for r in reports),
                   "identical": sum(r["identical"] for r in reports),
                   "world_identical": all(r["world_identical"] for r in reports),
@@ -876,6 +903,7 @@ def main() -> int:
             "turn_ms": {f"p{p}": round(pct(latencies, p) * 1000, 1) for p in (50, 95, 99)},
             "turn_ms_mean": round(statistics.mean(latencies) * 1000, 1) if latencies else None,
             "stream": args.stream, "provider": args.provider,
+            "customer_tokens": args.customer_tokens,
             "first_text_ms": ({f"p{p}": round(pct(first_texts, p) * 1000, 1) for p in (50, 95, 99)}
                               | {"turns": len(first_texts)} if args.stream else None),
             "server_turn_ms": {f"p{p}": round(pct(served, p) * 1000, 1) for p in (50, 95, 99)},
@@ -900,6 +928,8 @@ def main() -> int:
             from pasarbench.service.profiling import merge, summarize
             print("\n" + summarize(merge([profiled["response"].json()]), turns=ok))
         who = "hot: 1 customer" if args.hot else f"{out['customers']} customers"
+        if args.customer_tokens:
+            who += ", their own tokens"
         print(f"\n| {db} | {args.workers} | {args.tenants} | {who} "
               f"| {args.concurrency} | {args.mock_latency_ms} ms | {out['turns_per_s']} "
               f"| {out['turn_ms']['p50']} / {out['turn_ms']['p95']} / {out['turn_ms']['p99']} "

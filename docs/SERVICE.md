@@ -100,6 +100,16 @@ What holds it together, and how each claim is checked:
   what it sent before. Each piece costs the server CPU — 3.7 ms a turn more at
   sixteen clients — and 64 streams of a fast provider are more than one
   process reads in time ([below](#tokens-streamed-from-the-provider-v87)).
+- **A customer's own token.** A storefront can sign a token for a customer it
+  has signed in — a JWT, HS256, with a key the service derives again from a
+  deployment secret and does not keep — and her own browser or app talks to
+  the service with it: her conversations alone, another customer's a 404 as
+  another tenant's is, opened on the model and in the market the storefront
+  signed for; the ledger, the audit log and the system prompt stay the
+  storefront's, and a failed provider's words and where her model is served
+  from are not shown her. A turn on her token runs as many statements as one
+  on the storefront's key, and a token is verified in 6 µs
+  ([below](#a-customers-own-token-v88)).
 
 An independent review of the service before release reported thirteen defects
 — a model's bad arguments could crash a turn, a key could be freed after its
@@ -138,11 +148,18 @@ answer, a 200 that was not a stream an empty reply, an emoji in two halves
 failing the turn uncharged — and its second pass, over the fixes, eleven
 more, and 24 mutants its checks let pass; each fixed and tested before
 release but one, measured instead: 64 streams at once on a fast provider are
-more than one process reads in time (#76).
+more than one process reads in time (#76). The reviews of v88's customer
+tokens reproduced thirteen — a customer reading her operator's provider
+errors and model endpoints, the storefront's Idempotency-Keys changed under
+it, her list a scan of her tenant's conversations, a lifetime check `nan`
+turned off, a migration that could not be run again — and 42 mutants its
+checks let pass, 35 of them caught now (six of the rest no check can tell
+from the code); writing one of those checks found the CLI taking the key as
+an argument after all. Each is fixed and tested before release (#77).
 
 ```
 pip install -r requirements-service.txt      # the benchmark itself still needs nothing
-python -m tests.test_service                 # 195 checks on SQLite; PASAR_TEST_POSTGRES_URL, 128 more
+python -m tests.test_service                 # 260 checks on SQLite; PASAR_TEST_POSTGRES_URL, 172 more
 python scripts/service_sweep.py --self-test  # the real-model kit on a stand-in provider: no key
 ```
 
@@ -227,6 +244,34 @@ are offered only when named in `PASAR_MODELS` and only with their provider's
 key on the server, read from that provider's own variables and sent nowhere
 else.
 
+**A customer's own token** (v88). The API key is the storefront's backend's:
+it reaches every customer's conversations. A customer's browser or app is
+given a token instead, which reaches hers alone. The deployment holds a
+secret its token keys are derived from, the same on every process; a tenant
+gets a token key, and its storefront signs with it:
+
+```bash
+export PASAR_TOKEN_SECRET=...       # 32 characters at least; in the environment, never a file
+python -m pasarbench.service create-token-key acme
+#   token key tk_5c1e... -- shown once, keep it; its storefront signs its customers'
+#   tokens with it (HS256, kid tk_5c1e...):
+#   pst_...
+```
+
+For a customer it has signed in, the storefront signs a JWT — any library's
+HS256, the key as its secret, e.g. PyJWT's
+`jwt.encode({"sub": "U002", "aud": "pasarbench", "exp": now + 600}, key,
+algorithm="HS256", headers={"kid": "tk_5c1e..."})`; `python -m
+pasarbench.service customer-token --key-id tk_... --user U002` signs one the
+same way, with the key from `PASAR_TOKEN_KEY`, to try it. Her client sends it
+as the key is sent:
+
+```bash
+T=eyJhbGciOiJIUzI1NiIs...
+curl -s localhost:8000/v1/conversations -H "Authorization: Bearer $T" \
+     -H "Content-Type: application/json" -d '{}'            # hers: no user_id to give
+```
+
 ---
 
 ## How a turn runs
@@ -234,6 +279,8 @@ else.
 ```
 POST /v1/conversations/{id}/messages
   │  Bearer key ─▶ tenant           (SHA-256 lookup, cached 30 s)        401
+  │     or her token ─▶ tenant, her (HS256; its key derived, cached 30 s:  401
+  │        v88) — another customer's conversation not found               404
   │  token bucket, per tenant                                             429 Retry-After
   │  Idempotency-Key: seen? ─▶ the stored answer, byte for byte           (replayed)
   ▼
@@ -507,8 +554,12 @@ table below); a tampered row found.
   like one, and no field may carry a NUL character, which PostgreSQL's text
   cannot hold (422); a NUL the model sends is stored as U+FFFD.
 - **Auth:** a tenant's `Bearer` key, stored as SHA-256, revocable (effective
-  within 30 s everywhere); the operator's token for `/v1/admin`, off unless set.
-  Another tenant's conversation answers 404, not 403.
+  within 30 s everywhere); a customer's own token, which her storefront signs
+  and which reaches her conversations alone (v88,
+  [below](#a-customers-own-token-v88)); the operator's token for `/v1/admin`,
+  off unless set. Another tenant's conversation answers 404, not 403 — and to
+  a customer's token, another customer's does. A browser on another origin
+  reads the answers only of the origins `PASAR_CORS_ORIGINS` names.
 - **Pagination by key**, not offset (`before=<id>`); `X-Request-ID` on every
   response.
 - **Operations:** `/healthz` (the process), `/readyz` (the database answers
@@ -557,6 +608,7 @@ runs it:
 | turns that wait | 24 turns at once on 4 worker threads, three model calls of 0.5 s each, done together in 1.7 s, not the 9 they would take a thread each; a running turn finishes in 0.6 s while every other handler's thread is held for three; a turn cancelled while it waits for a thread gives its slot back; the gate's slots shared by threads and coroutines, its retries the same from either |
 | limits a deployment shares | 16 calls at once shared out 6, 5 and 5, and given back by a process that leaves at once and by one that dies within three heartbeats; a limit resized under waiting threads and coroutines, and shrunk below the slots in use; a tenant's bucket for two processes refusing the 4th request where each process's own admitted 6, remembering a refusal until the time it gave, draining a bucket spent under a slower rate at the new one, two processes with different rates on one bucket admitting no more than the looser allows, 24 clients on 4 processes at 3,000 a second admitting no more than the limit, a full bucket whose time is ahead saying how far, and on a database not migrated counting alone, as v81 did; a stop held on a heartbeat that never ends going within its timeout, and no row written after it; a breaker opening in one process held open in the other and adopted once; a call not sent, nor sent again, once its provider's breaker is open, and not counted the provider's failure; two servers on one database refusing a tenant's 3rd request whichever it reaches; `auto` sharing on PostgreSQL, and on SQLite for `serve --workers 2`; a malformed `PASAR_WORKERS` stopping `serve` alone; on PostgreSQL, with heartbeats 30 s apart, a join, a leave and an opening heard at once, a listener whose session is ended listening again with nothing logged outside the service's lines, and the tables UNLOGGED — on both databases |
 | tokens streamed (v87) | a streamed answer put back together is what the backend's `parse()` reads of the whole one, for chat completions and Anthropic's messages, the shapes providers send among them (tool calls with no index or two under one, names repeated or split, usage in the choice or null, reasoning and thinking left out); the stream read as Server-Sent Events are at every size of piece from one byte to all of it (CR, LF, CRLF and no other line end — U+2028 raw ends none —, a byte order mark, blank data, a byte not UTF-8); an error in a stream the refusal the same error is as a status, retried alike; a stream that ends before its answer says why it stopped (`[DONE]` or not, mid-event or not) a dropped connection, retried, and one dropped after its answer whole kept; a provider that answers whole read as whole; an astral character sent as two escaped halves said and kept as one; through the service: the first text read while the provider still held the rest, no id on a delta, the pieces together the step's `model.call` and the reply, a failed attempt withdrawn before the next — every character it sent first —, frames run together at most every interval and each attempt's first at once, a cancelled or failed turn's waiting text sent before its end, U+2028 escaped in every frame, nothing of it logged, a model that does not stream and a call never made said to be neither, `first_token_ms` and its histogram; the provider's connection kept across an error in its stream; the load test's reader; on both databases. Each fix's defect was put back and its check failed: 16 mutants, 16 caught |
+| a customer's own token (v88) | a token as a storefront's JWT library signs it taken, and 50 that are not each refused saying why — a signature cut short or of another tenant's key, `alg` none or HS512, `crit`, a kid that is not a string, a part spelled two ways, NaN, times before the epoch or past any, a lifetime past `PASAR_TOKEN_MAX_SECONDS` (at its default and at 600), half a surrogate pair, 4097 characters, each bound at its edge; a revoked key refused once its 30 s are out, a rotated secret, a row moved to another tenant or given another salt; the key derived as it always was (a known answer); her conversations alone — another customer's 404 read, posted to, streamed, closed, listed or paged past, no lease taken or event written —, opened for her on the model and market signed for; the ledger, the audit log and the system prompt 403; a failed provider's words and her model's `base_url` not shown her — in the answer, the stream, the events, the replay under her key, and the answer kept once the database lost it; her Idempotency-Keys apart from another customer's and the storefront's, the storefront's as v87's; her token held to the tenant's rate; only the operator makes or revokes a key; a database that does not answer a 503, not a refused token; one not migrated to 0004 refusing tokens and serving keys, asked once in 30 s; 0004 run again after it was cut off, and over an invalid index; her list by its index on a tenant among others (EXPLAIN); a turn on her token as many statements as on the key; the CLI, which takes no key as an argument; CORS from the origins named alone; the load test's `--customer-tokens`; on both databases. Each check was shown to fail with its defect put back: of 177 mutants, 42 passed the first checks; 35 are caught now, six no check can tell from the code as it is, and one (a warning every 30 s, not every minute) only a clock of the test's own could |
 | a model call's transport | the same request through urllib and httpx side by side — the body byte for byte, the key, the content type, the user agent — the same answer, three calls over one connection kept alive; the same failures (a 503 and a 400 word for word, retried and not; a timeout, a refused connection); a redirect followed nowhere, the key never reaching the host it names |
 | the profiler | against threads whose CPU is known: a long call charged 0.392 s of its 0.400, short bursts between waits 0.165 of 0.166, a thread waiting throughout nothing, and the stacks' sum the process's CPU; the endpoint is the operator's, runs one at a time (409), ends on DELETE; the CLI's summary and folded stacks |
 | schema | migration to head equals `schema.py`, 0003's shared tables included; down and up again; 0002 on a database that has tenants: each gets its sequence after its counter, and down again the counter takes the last value back |
@@ -1742,6 +1794,143 @@ What it does not do:
   times a provider call, 9–22 µs each, here and in v86 alike, for a module
   that is not installed (the review measured it). It is not changed here.
 
+### A customer's own token (v88)
+
+Through v87 every request came with the tenant's API key — the storefront's
+backend's, which reaches every one of its customers' conversations. The
+backend said which customer a conversation was for (`user_id`), and the
+service took its word: a customer's own client could not talk to the service
+without that key, and a client that had it could act for any customer.
+
+v88 gives a customer a token of her own (`tokens.py`):
+
+1. **Her storefront signs it**, for a customer it has signed in: a JWT, HS256,
+   naming her (`sub`), the service (`aud: "pasarbench"`), when it ends (`exp`,
+   at most `PASAR_TOKEN_MAX_SECONDS` ahead: an hour) and the key it was signed
+   with (`kid`). Any JWT library signs one. The service takes HS256 and no
+   other algorithm, and checks the type and bounds of every claim it reads: a
+   time that is not a number or is before the epoch, a `sub` with a control
+   character or longer than a `user_id`, a part of the token spelled two ways,
+   a signature cut short — each refused.
+2. **The service keeps no key that signs.** A token key is shown once, when it
+   is made (`create-token-key`, or the admin API). The service derives it
+   again when a token comes, from the deployment's `PASAR_TOKEN_SECRET` (in
+   the environment, the same on every process) and the key's row: its id, its
+   tenant and a salt. A copy of the database signs nothing, nor does the
+   secret without the rows; a row moved to another tenant derives another
+   key. Revoked, a key's tokens are refused within 30 s on every process, as
+   an API key's requests are.
+3. **It reaches her conversations alone.** She opens conversations for herself
+   and no one else, on the model and in the market her storefront signed for
+   (the default model and her own country if it named none; the body may
+   repeat them, not choose others — what she is served, and what it costs, is
+   the storefront's to say). Another customer's conversation answers 404, as
+   another tenant's does — read, posted to, streamed, closed, listed or paged
+   past — and the condition is in the statements those requests run anyway:
+   a turn on her token runs as many statements as one on the key. Her list is
+   read by an index of a customer's conversations (migration 0004), not a scan
+   of her tenant's. The tenant's ledger, the audit log (which holds the
+   tenant's own count of writes) and the system prompt stay the storefront's:
+   403. A failed provider's own words — they name its endpoint, and can quote
+   what it was sent — and where her model is served from (`base_url`,
+   `extra_body`) are not shown her: a turn that failed says so in a fixed
+   sentence, in its answer, its stream, its events and its replay.
+4. **Her Idempotency-Keys are hers**: kept under her id, so that two customers
+   who send the same key, or a customer and her storefront, never meet. The
+   storefront's keys are as they were, but for one that begins as a
+   customer's is kept (`\x1e`): 400.
+5. **Refused, it says why**: 401 `invalid-token` with a `reason` a client can
+   branch on — `expired` is a token to sign again — counted by reason
+   (`pasar_customer_tokens_refused_total`). Her requests are logged with her
+   key's id and her own (`key_id`, `user_id`), never the token.
+6. **A browser may call it**: `PASAR_CORS_ORIGINS` names the storefront's
+   origins (no `*`, no cookies; `Retry-After` and `X-Request-ID` readable).
+   Off unless set.
+
+Measured on the same machine as v87 — an Apple M5, PostgreSQL 16.15 —
+2026-12-04, on the mock model: v87 and v88 alternating, each on the
+storefront's API key; then v88's turns on the key beside the same turns on
+each customer's own token (`--customer-tokens`). Every run began on an empty
+database (v87's migrations do not know 0004). Three runs each of 2,000
+turns at one client and at sixteen, two with the database 1 ms further off
+(600 and 2,000 turns; the relay added 1.0–1.4 ms a round trip); median, and
+the range:
+
+| PostgreSQL, one process | v87 | v88 |
+|---|---|---|
+| 1 client: turns a second | 203.5 (203.4–206.0) | 203.5 (200.6–205.5) |
+| … the server's CPU a turn (ms) | 2.3 (2.2–2.3) | 2.3 (2.2–2.3) |
+| … a turn, p50 / p95 / p99 (ms) | 4.5 / 6.2 / 6.8 | 4.5 / 6.2 / 6.9 |
+| 16 clients: turns a second | 413.6 (400.6–416.0) | 414.0 (351.9–415.8) |
+| … the server's CPU a turn (ms) | 3.2 (3.1–3.3) | 3.2 (3.1–3.5) |
+| … a turn, p50 / p95 / p99 (ms) | 35.4 / 45.9 / 58.1 | 35.4 / 45.9 / 54.0 |
+| further off, 1 client: turns a second | 32.6 (32.3–33.0) | 33.2 (32.9–33.6) |
+| … the server's CPU a turn (ms) | 6.8 (6.7–6.9) | 6.5 (6.2–6.7) |
+| … a turn, p50 / p95 / p99 (ms) | 26.6 / 39.4 / 46.5 | 25.5 / 39.6 / 45.3 |
+| further off, 16 clients: turns a second | 441.4 (437.0–445.7) | 443.7 (441.4–446.0) |
+| … the server's CPU a turn (ms) | 2.95 (2.90–3.00) | 2.85 (2.80–2.90) |
+| … a turn, p50 / p95 / p99 (ms) | 32.5 / 41.6 / 50.7 | 32.6 / 41.0 / 53.0 |
+| a turn's statements, 1 and 16 clients (further off) | 10.7, 10.8 (11.1, 10.8) | 10.7, 10.8 (11.1, 10.8) |
+
+| v88, PostgreSQL, one process | the storefront's key | her own token |
+|---|---|---|
+| 1 client: turns a second | 201.9 (201.2–203.9) | 199.9 (199.7–200.3) |
+| … the server's CPU a turn (ms) | 2.3 (2.3–2.3) | 2.3 (2.3–2.3) |
+| … a turn, p50 / p95 / p99 (ms) | 4.6 / 6.3 / 6.8 | 4.6 / 6.3 / 6.9 |
+| 16 clients: turns a second | 415.8 (415.0–429.8) | 415.3 (412.3–415.8) |
+| … the server's CPU a turn (ms) | 3.2 (3.1–3.2) | 3.1 (3.1–3.2) |
+| … a turn, p50 / p95 / p99 (ms) | 35.3 / 45.0 / 54.3 | 35.3 / 45.3 / 54.7 |
+| a turn's statements, 1 and 16 clients | 10.7, 10.8 | 10.7, 10.8 |
+
+What it says:
+
+1. **A storefront's turns are as they were**: on its API key, v88's turns
+   ran within v87's range in every configuration — turns a second, the
+   server's CPU, the latency — in the same statements a turn. (One of v88's
+   runs at sixteen clients did 352 turns a second, the other two 414 and
+   416.)
+2. **Her token costs no statement**: her turns ran 10.7 and 10.8 statements,
+   as the key's did. The condition that keeps her to her conversations is in
+   statements the request runs anyway, and her key's row is read once in
+   30 s on a process, as an API key's is.
+3. **And next to no CPU**: a token is verified in 6 µs with its key cached —
+   the HMAC, two base64 parts, two JSON objects. At one client her turns ran
+   1% fewer a second than the key's beside them (199.9 against 201.9),
+   within the range of the key's runs beside v87 (200.6–206.0); the
+   server's CPU a turn was the same to the tenth of a millisecond.
+4. **Every request answered 200 and every run replayed identically.**
+
+What it does not do:
+
+- **It does not tell the agent who she is.** The agent still asks for her
+  digits where the policy says to: the policy is the benchmark's, and the
+  service runs it unchanged. The token decides who may talk to the service
+  for her, not what the agent believes.
+- **Her client sees most of her conversation as the storefront's backend
+  does**: its costs, its model's name and provider, every tool call the agent
+  made and what each was told, in the events and the turn's answer. A
+  storefront that would keep more from her keeps its customers behind its
+  backend.
+- **Her requests count against her storefront's rate and budgets**: one
+  customer can spend the tenant's requests a second, or open conversation
+  after conversation until the day's budget is spent. There is no limit a
+  customer (the roadmap's item 2).
+- **A token is good until it ends**, an hour at most: there is no revoking one
+  token, only its key and every token signed with it.
+- **The key is shared**: the storefront signs with a key the service can
+  derive again. Keys of which the service would keep only the public half
+  (Ed25519, ES256) need a cryptographic library the service does not have
+  (`cryptography`); it was not added. Changing `PASAR_TOKEN_SECRET` refuses
+  every tenant's tokens at once.
+- **A token that names a key there is not costs a lookup** — once in 30 s for
+  each key id, on each process — as an unknown API key costs one each time:
+  requests are limited once they are a tenant's, not before.
+- **CORS is the deployment's**, not a tenant's; and an answer 500 carries no
+  CORS header (Starlette answers it outside the middleware), so that a browser
+  on another origin sees a network error.
+- **An API key's request with `"user_id": null`** is told the field is
+  required (422), where v87 said it should be a string.
+
 ### With a real model
 
 The load test runs the service's own mock agent, so that what it measures is
@@ -1825,6 +2014,9 @@ found [WHAT_FAILED #67](WHAT_FAILED.md).
 | `PASAR_DATABASE_URL` | `sqlite:///data/pasar.db` | `postgresql+psycopg://user:pass@host:5432/db` |
 | `PASAR_ADMIN_TOKEN` | — | the operator's token; unset, `/v1/admin` answers 404 (use the CLI) |
 | `PASAR_MODELS` | `mock,scripted:*` | the models a conversation may ask for |
+| `PASAR_TOKEN_SECRET` | — | what customers' token keys are derived from, 32 characters at least, the same on every process (v88); unset, customers' tokens are off and API keys served as before; changed, every token key is another |
+| `PASAR_TOKEN_MAX_SECONDS` | 3600 | how far ahead a customer's token may end (`exp`) |
+| `PASAR_CORS_ORIGINS` | — | the storefront origins whose pages may call the API from a browser, comma-separated (`https://shop.example`); no `*`, no cookies |
 | `PASAR_DEFAULT_MODEL` | `mock` | |
 | `PASAR_MODELS_FILE` | — | more models (`deploy/models.example.json`) |
 | `PASAR_MAX_CONCURRENT_TURNS` / `PASAR_THREADS` | 256 / 64 | turns at once, per process — a turn waiting on its model holds no thread (v81) — and the worker threads that run its transactions and every other handler |
@@ -1845,7 +2037,9 @@ found [WHAT_FAILED #67](WHAT_FAILED.md).
 
 Day to day: `migrate` before a new version starts (migrations are additive
 first, then a release that stops using a column, then one that drops it);
-`create-key` / `revoke-key` to rotate a tenant's key without downtime; `gc`
+`create-key` / `revoke-key` to rotate a tenant's key without downtime, and
+`create-token-key` / `revoke-token-key` its customers' token key (a new key
+first, the storefront signing with it, then the old one revoked); `gc`
 daily for expired Idempotency-Keys; `replay <tenant>` after a deploy that
 touches the tools or the policy, and after anything touches the database by
 hand; the outbox relay acknowledges what it delivered. Back up PostgreSQL as
@@ -1924,15 +2118,17 @@ Built since this list was first written: ids without a tenant-wide lock
 (v79), a turn's CPU cut by three fifths (v80), turns that wait on their model
 without a thread (v81), one limit for the deployment (v82), a database that
 goes silent answered for (v83), one statement a step (v84), fewer reads
-a turn (v85), one statement a write (v86), and tokens streamed from the
-provider (v87; all above).
+a turn (v85), one statement a write (v86), tokens streamed from the
+provider (v87), and a customer's own token (v88; all above).
 
-1. **The customer's own identity.** The storefront asserts which customer a
-   conversation is for; the agent still verifies her digits per the policy. A
-   signed customer token from the storefront would bind the two.
-2. **Retention and erasure.** Conversations hold what customers said; a
+1. **Retention and erasure.** Conversations hold what customers said; a
    per-tenant retention period and an erase-a-customer path (the ledger and
    audit rows keep ids, not text).
+2. **A customer's own limits.** A customer's token is held to her
+   storefront's rate and budgets (v88): one customer, from her own browser,
+   can spend the requests a second of every customer of her storefront, or
+   its day's budget. A rate and a budget a customer — her conversations at
+   once, her turns an hour — would keep one from the rest.
 3. **An outbox relay** that delivers tickets to a helpdesk with retries, rather
    than an endpoint a relay polls.
 4. **Prompt caching per conversation on providers that support a key**, and the

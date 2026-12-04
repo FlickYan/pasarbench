@@ -70,19 +70,37 @@ registry (models.py), each from its own provider's variables only.
                                   longer than a load balancer's usual 60, so that the
                                   balancer closes first (uvicorn's own default, 5,
                                   races a client sending its next request)
+    PASAR_TOKEN_SECRET            the deployment's secret customers' token keys are derived
+                                  from (v88, tokens.py): 32 characters at least, the same
+                                  on every process; unset, customer tokens are refused
+    PASAR_TOKEN_MAX_SECONDS       3600: how far ahead a customer token's exp may be
+    PASAR_CORS_ORIGINS            the origins whose pages may call the API from a browser,
+                                  comma-separated (a storefront's, for its customers'
+                                  tokens: v88); unset, none
     PASAR_LOG_LEVEL               INFO
 """
 
 from __future__ import annotations
 
+import math
 import os
+import re
 from dataclasses import dataclass, field, fields
 from decimal import Decimal
+
+
+TOKEN_SECRET_MIN = 32
 
 
 def _env(name: str, default: str) -> str:
     v = os.environ.get(name)
     return default if v is None or v.strip() == "" else v.strip()
+
+
+def check_token_secret(secret: str) -> None:
+    """PASAR_TOKEN_SECRET, if set, is long enough to derive keys from (v88)."""
+    if secret and len(secret) < TOKEN_SECRET_MIN:
+        raise ValueError(f"PASAR_TOKEN_SECRET: {TOKEN_SECRET_MIN} characters at least")
 
 
 def usd_to_picousd(usd: str) -> int:
@@ -92,7 +110,7 @@ def usd_to_picousd(usd: str) -> int:
 @dataclass
 class Settings:
     database_url: str = "sqlite:///data/pasar.db"
-    admin_token: str = ""
+    admin_token: str = field(default="", repr=False)
     default_model: str = "mock"
     models: tuple[str, ...] = ("mock", "scripted:*")
     models_file: str = ""
@@ -124,6 +142,9 @@ class Settings:
     mock_latency_ms: int = 0
     mock_jitter: float = 0.0
     keep_alive_seconds: float = 75.0
+    token_secret: str = field(default="", repr=False)
+    token_max_seconds: float = 3600.0
+    cors_origins: tuple[str, ...] = ()
     log_level: str = "INFO"
     extra: dict[str, str] = field(default_factory=dict)
 
@@ -165,6 +186,10 @@ class Settings:
             mock_latency_ms=int(_env("PASAR_MOCK_LATENCY_MS", "0")),
             mock_jitter=float(_env("PASAR_MOCK_JITTER", "0")),
             keep_alive_seconds=float(_env("PASAR_KEEP_ALIVE_SECONDS", "75")),
+            token_secret=_env("PASAR_TOKEN_SECRET", ""),
+            token_max_seconds=float(_env("PASAR_TOKEN_MAX_SECONDS", "3600")),
+            cors_origins=tuple(o.strip() for o in _env("PASAR_CORS_ORIGINS", "").split(",")
+                               if o.strip()),
             log_level=_env("PASAR_LOG_LEVEL", "INFO").upper(),
         )
         s.validate()
@@ -182,6 +207,15 @@ class Settings:
             raise ValueError("PASAR_HEARTBEAT_SECONDS is more than 0")
         if self.db_timeout < 1:
             raise ValueError("PASAR_DB_TIMEOUT is 1 second or more")
+        check_token_secret(self.token_secret)
+        if not (math.isfinite(self.token_max_seconds) and self.token_max_seconds > 0):
+            raise ValueError("PASAR_TOKEN_MAX_SECONDS is a number of seconds, more than 0")
+        for origin in self.cors_origins:
+            # As a browser sends it: a scheme and a host, a port perhaps, and
+            # nothing after -- "https://shop.example/" would never match.
+            if not re.fullmatch(r"https?://[^/\s*]+", origin):
+                raise ValueError(f"PASAR_CORS_ORIGINS: {origin!r} is not an origin "
+                                 f"(https://host[:port], no path, not *)")
         for f in fields(self):
             v = getattr(self, f.name)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0:
@@ -190,4 +224,4 @@ class Settings:
     def public(self) -> dict[str, object]:
         """What /v1/admin/settings may show: everything but the token."""
         return {f.name: getattr(self, f.name) for f in fields(self)
-                if f.name not in ("admin_token", "extra")}
+                if f.name not in ("admin_token", "token_secret", "extra")}

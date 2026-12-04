@@ -112,13 +112,18 @@ class LeaseLost(Exception):
 # The statements a turn runs, built once with named parameters (store.py says
 # why: built for each call, one cost more CPU than its round trip).
 _cv, _m, _e = S.conversations, S.messages, S.events
+# Whose the conversation is, for a customer's token (v88): `who` is her
+# user_id, or None for the tenant's API key, which reaches every customer's.
+# A condition of the statements a request runs anyway, not one more: another
+# customer's conversation is not found, as another tenant's is not.
+_HERS = _cv.c.user_id == func.coalesce(bindparam("who"), _cv.c.user_id)
 _Q_CONVERSATION = select(_cv).where(_cv.c.conversation_id == bindparam("cid"),
-                                    _cv.c.tenant_id == bindparam("tenant"))
+                                    _cv.c.tenant_id == bindparam("tenant"), _HERS)
 _Q_DAILY = select(S.tenants.c.daily_budget_picousd).where(
     S.tenants.c.tenant_id == bindparam("tenant"))
 # The lease, and with it the tenant's daily budget -- one round trip (v84).
 _Q_LEASE = (update(_cv).where(
-    _cv.c.conversation_id == bindparam("cid"), _cv.c.tenant_id == bindparam("tenant"),
+    _cv.c.conversation_id == bindparam("cid"), _cv.c.tenant_id == bindparam("tenant"), _HERS,
     _cv.c.status == "open",
     or_(_cv.c.lease_owner.is_(None), _cv.c.lease_expires_at < bindparam("now")))
     .values(lease_owner=bindparam("owner"), lease_expires_at=bindparam("expires"))
@@ -133,7 +138,7 @@ _Q_SPENT = select(func.coalesce(func.sum(_u.c.cost_picousd), 0)).where(
 # running" (the review of v85). The day's spend is read only for a tenant
 # with a daily budget. Its model is checked after (Registry.resolve).
 _Q_LEASE_ADMIT = (update(_cv).where(
-    _cv.c.conversation_id == bindparam("cid"), _cv.c.tenant_id == bindparam("tenant"),
+    _cv.c.conversation_id == bindparam("cid"), _cv.c.tenant_id == bindparam("tenant"), _HERS,
     _cv.c.status == "open",
     or_(_cv.c.lease_owner.is_(None), _cv.c.lease_expires_at < bindparam("now")),
     _cv.c.turns < bindparam("max_turns"),
@@ -464,18 +469,25 @@ class Runtime:
         return p
 
     # --- conversations ----------------------------------------------------
-    def _conversation(self, conn: Connection, tenant_id: str, cid: str) -> Any:
-        row = conn.execute(_Q_CONVERSATION, {"cid": cid, "tenant": tenant_id}).first()
+    def _conversation(self, conn: Connection, tenant_id: str, cid: str,
+                      who: str | None = None) -> Any:
+        """The conversation, if the tenant has it -- and, `who`, if it is that
+        customer's (v88): else 404, whoever's it is."""
+        row = conn.execute(_Q_CONVERSATION, {"cid": cid, "tenant": tenant_id,
+                                             "who": who}).first()
         if row is None:
             raise E.NotFound(f"no conversation {cid!r}")
         return row
 
     def open_conversation(self, tenant_id: str, user_id: str, model: str | None = None,
-                          market: str | None = None) -> dict[str, Any]:
+                          market: str | None = None,
+                          her_country: bool = False) -> dict[str, Any]:
         """`market`: the storefront's market the customer is shopping in, which
         the agent is told (the system prompt) -- by default her own country.
         A customer from Malaysia on the Indonesian site is in the Indonesian
-        market, as the benchmark's task T09 has it (WHAT_FAILED #67)."""
+        market, as the benchmark's task T09 has it (WHAT_FAILED #67).
+        `her_country`: a `market` given may only be her own country (her
+        token named none: v88), refused 403 otherwise."""
         from ..generate import MARKETS
         if market is not None and market not in MARKETS:
             raise E.BadRequest(f"no market {market!r}: one of {', '.join(sorted(MARKETS))}")
@@ -500,6 +512,9 @@ class Runtime:
                                                                    cu.c.user_id == user_id)).first()
                     if cust is None:
                         raise E.NotFound(f"no customer {user_id!r}")
+                    if her_country and market not in (None, cust.country):
+                        raise E.Forbidden(f"the market is her own country, {cust.country!r}: "
+                                          f"her token names no other")
                     market = market or cust.country
                     prompt = system_prompt(user_id, market, self.settings.policy_mode)
                     cid = "cv_" + uuid.uuid4().hex[:24]
@@ -527,21 +542,25 @@ class Runtime:
                                [], 1)
         return self.get_conversation(tenant_id, cid)
 
-    def get_conversation(self, tenant_id: str, cid: str) -> dict[str, Any]:
+    def get_conversation(self, tenant_id: str, cid: str,
+                         who: str | None = None) -> dict[str, Any]:
         with self.engine.connect() as conn:
-            return public_conversation(self._conversation(conn, tenant_id, cid))
+            return public_conversation(self._conversation(conn, tenant_id, cid, who))
 
     def list_conversations(self, tenant_id: str, user_id: str | None = None, limit: int = 50,
-                           before: str | None = None) -> dict[str, Any]:
+                           before: str | None = None, who: str | None = None) -> dict[str, Any]:
         """Newest first, a page at a time: `before` is the last id of the page
-        before (keyset, so a page is as fast at the millionth row as the first)."""
+        before (keyset, so a page is as fast at the millionth row as the first).
+        `who`: that customer's alone (v88)."""
         c = S.conversations
         q = select(c).where(c.c.tenant_id == tenant_id)
         if user_id:
             q = q.where(c.c.user_id == user_id)
+        if who is not None:
+            q = q.where(c.c.user_id == who)
         with self.engine.connect() as conn:
             if before:
-                ref = self._conversation(conn, tenant_id, before)
+                ref = self._conversation(conn, tenant_id, before, who)
                 q = q.where(or_(c.c.created_at < ref.created_at,
                                 (c.c.created_at == ref.created_at)
                                 & (c.c.conversation_id < ref.conversation_id)))
@@ -551,10 +570,11 @@ class Runtime:
         return {"data": page,
                 "next": page[-1]["conversation_id"] if len(rows) > limit else None}
 
-    def messages(self, tenant_id: str, cid: str, include_system: bool = False) -> list[dict]:
+    def messages(self, tenant_id: str, cid: str, include_system: bool = False,
+                 who: str | None = None) -> list[dict]:
         m = S.messages
         with self.engine.connect() as conn:
-            self._conversation(conn, tenant_id, cid)
+            self._conversation(conn, tenant_id, cid, who)
             rows = conn.execute(select(m).where(m.c.conversation_id == cid).order_by(m.c.seq))
             out = []
             for r in rows:
@@ -571,10 +591,11 @@ class Runtime:
                 out.append(d)
             return out
 
-    def events(self, tenant_id: str, cid: str, after: int = 0, limit: int = 500) -> list[dict]:
+    def events(self, tenant_id: str, cid: str, after: int = 0, limit: int = 500,
+               who: str | None = None) -> list[dict]:
         e = S.events
         with self.engine.connect() as conn:
-            self._conversation(conn, tenant_id, cid)
+            self._conversation(conn, tenant_id, cid, who)
             rows = conn.execute(select(e).where(e.c.conversation_id == cid, e.c.event_id > after)
                                 .order_by(e.c.event_id).limit(limit))
             return [{"id": int(r.event_id), "type": r.type, "turn": r.turn, "data": r.payload,
@@ -591,10 +612,10 @@ class Runtime:
                      "customer_seq": r.customer_seq, "allocated_ids": r.allocated_ids,
                      "attempts": r.attempts, "latency_ms": r.latency_ms} for r in rows]
 
-    def close(self, tenant_id: str, cid: str) -> dict[str, Any]:
+    def close(self, tenant_id: str, cid: str, who: str | None = None) -> dict[str, Any]:
         c = S.conversations
         with transaction(self.engine, write=True) as conn:
-            row = self._conversation(conn, tenant_id, cid)
+            row = self._conversation(conn, tenant_id, cid, who)
             now = utcnow()
             if row.lease_owner is not None and row.lease_expires_at is not None \
                     and _aware(row.lease_expires_at) > now:
@@ -603,18 +624,19 @@ class Runtime:
                 conn.execute(update(c).where(c.c.conversation_id == cid)
                              .values(status="closed", closed_at=now, updated_at=now))
                 _event(conn, cid, row.turns, "conversation.closed", {})
-        return self.get_conversation(tenant_id, cid)
+        return self.get_conversation(tenant_id, cid, who)
 
     # --- turns ------------------------------------------------------------
-    def begin_turn(self, tenant_id: str, cid: str) -> "Turn":
+    def begin_turn(self, tenant_id: str, cid: str, who: str | None = None) -> "Turn":
         """Admit a turn and take its conversation's lease. Raises what the
-        client is told: 503 at capacity, 404, 409 (closed, turn running, out of
-        turns), 429 (a budget spent), 400 (its model withdrawn)."""
+        client is told: 503 at capacity, 404 (or, `who`, not that customer's:
+        v88), 409 (closed, turn running, out of turns), 429 (a budget spent),
+        400 (its model withdrawn)."""
         if not self.admission.acquire(self.settings.admission_timeout):
             raise self._overloaded()
-        return self._lease(tenant_id, cid)
+        return self._lease(tenant_id, cid, who)
 
-    async def abegin_turn(self, tenant_id: str, cid: str) -> "Turn":
+    async def abegin_turn(self, tenant_id: str, cid: str, who: str | None = None) -> "Turn":
         """begin_turn(), from a coroutine: the wait for a slot holds no
         thread, and the lease's transaction runs in one. A turn the lease
         made is given back if the coroutine is cancelled before it is had."""
@@ -624,7 +646,7 @@ class Runtime:
 
         def lease() -> None:
             box["asked"] = True
-            box["turn"] = self._lease(tenant_id, cid)
+            box["turn"] = self._lease(tenant_id, cid, who)
         try:
             await self.in_thread(lease)
         except BaseException:
@@ -649,7 +671,7 @@ class Runtime:
         with self._lock:
             return [w[2] for w in self._unreleased if w[0] == "lease" and w[1] == cid]
 
-    def _lease(self, tenant_id: str, cid: str) -> "Turn":
+    def _lease(self, tenant_id: str, cid: str, who: str | None = None) -> "Turn":
         """The lease, on an admitted slot -- given back if the lease is refused.
         A lease of the conversation's that this process owes (release_later)
         is given back first, in the same transaction: the turn that asks for
@@ -660,7 +682,7 @@ class Runtime:
         try:
             owed = self._owed(cid)
             if self.batched and not owed:
-                row, spec, daily = self._lease_alone(tenant_id, cid, owner)
+                row, spec, daily = self._lease_alone(tenant_id, cid, owner, who)
             else:
                 with transaction(self.engine, write=True) as conn:
                     for old in owed:
@@ -673,10 +695,11 @@ class Runtime:
                     # no lease.
                     now = utcnow()
                     row = conn.execute(_Q_LEASE, {
-                        "cid": cid, "tenant": tenant_id, "now": now, "owner": owner,
+                        "cid": cid, "tenant": tenant_id, "who": who, "now": now,
+                        "owner": owner,
                         "expires": now + timedelta(seconds=self.settings.lease_seconds)}).first()
                     if row is None:
-                        self._refused(conn, tenant_id, cid)
+                        self._refused(conn, tenant_id, cid, who=who)
                     # Any refusal below rolls the lease back with the transaction.
                     daily = row.pasar_daily
                     spec = self._admissible(row, tenant_id, conn, daily)
@@ -696,20 +719,21 @@ class Runtime:
         self._admitted(+1)
         return turn
 
-    def _lease_alone(self, tenant_id: str, cid: str, owner: str) -> tuple[Any, ModelSpec,
-                                                                        int | None]:
+    def _lease_alone(self, tenant_id: str, cid: str, owner: str,
+                     who: str | None = None) -> tuple[Any, ModelSpec, int | None]:
         """_lease()'s statement standing alone, in autocommit (v85): one round
         trip where a transaction was three, taken only if a turn may run
         (_Q_LEASE_ADMIT). No row: why, read after. A model withdrawn since
         is found once the lease is had, and the lease given back."""
         s = self.settings
         row = self.alone(_Q_LEASE_ADMIT, {
-            "cid": cid, "tenant": tenant_id, "owner": owner, "max_turns": s.max_turns,
+            "cid": cid, "tenant": tenant_id, "who": who, "owner": owner,
+            "max_turns": s.max_turns,
             "max_cost": s.conversation_budget_picousd, "max_tokens": s.conversation_max_tokens,
             "day_start": utcnow().replace(hour=0, minute=0, second=0, microsecond=0)})
         if row is None:
             with self.engine.connect() as conn:
-                self._refused(conn, tenant_id, cid, why=True)
+                self._refused(conn, tenant_id, cid, why=True, who=who)
         try:
             spec = self._model(row)
         except BaseException as refused:
@@ -722,12 +746,13 @@ class Runtime:
             raise refused
         return row, spec, row.pasar_daily
 
-    def _refused(self, conn: Connection, tenant_id: str, cid: str, why: bool = False) -> None:
+    def _refused(self, conn: Connection, tenant_id: str, cid: str, why: bool = False,
+                 who: str | None = None) -> None:
         """Why the lease was not had: the conversation closed, or a turn
         running -- or, `why` (the lease taken only if a turn may run), the
         refusal its row and its tenant's day give, which a turn running
         comes before; none of them, and it was a turn that has just ended."""
-        row = self._conversation(conn, tenant_id, cid)
+        row = self._conversation(conn, tenant_id, cid, who)
         if row.status != "open":
             raise E.ConversationClosed()
         held = (row.lease_owner is not None and row.lease_expires_at is not None

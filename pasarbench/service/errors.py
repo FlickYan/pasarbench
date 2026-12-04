@@ -46,6 +46,21 @@ class Unauthorized(ServiceError):
     status, kind, title = 401, "unauthorized", "Missing or invalid API key"
 
 
+class TokenRefused(Unauthorized):
+    """A customer's token the service does not take (v88): `reason` says
+    why, in a word a client branches on -- "expired" is a token to sign
+    again, the others a token signed wrong."""
+    kind, title = "invalid-token", "The customer token is not valid"
+
+    def __init__(self, reason: str, detail: str):
+        super().__init__(detail, reason=reason)
+        self.reason = reason
+
+
+class Forbidden(ServiceError):
+    status, kind, title = 403, "forbidden", "Not for this caller"
+
+
 class NotFound(ServiceError):
     status, kind, title = 404, "not-found", "Not found"
 

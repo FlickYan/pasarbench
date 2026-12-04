@@ -385,6 +385,18 @@ def test_migrations(kind: str):
                                  metadata)
     check(f"[{kind}] an empty database migrated to head is exactly schema.py", drift == [],
           drift[:3])
+    # What compare_metadata does not compare: a server default (v88's
+    # token_keys.created_at, which no insert names).
+    from sqlalchemy import text as _sql
+    with engine.begin() as conn:
+        conn.execute(_sql("INSERT INTO tenants (tenant_id, name, world, world_digest, "
+                          "created_at) VALUES ('t_mig', 't', 'demo', 'd', CURRENT_TIMESTAMP)"))
+        conn.execute(_sql("INSERT INTO token_keys (key_id, tenant_id, salt) "
+                          "VALUES ('tk_000000000000', 't_mig', 's')"))
+        made = conn.execute(_sql("SELECT created_at FROM token_keys")).scalar()
+        conn.execute(_sql("DELETE FROM tenants WHERE tenant_id = 't_mig'"))
+    check(f"[{kind}] token_keys.created_at: the database's own time when no insert names it",
+          made is not None, made)
     if kind == "postgres":
         # 0002 on a database that already has tenants (v79): each gets its
         # sequence, starting after its counter; down again, the counter takes
@@ -411,6 +423,40 @@ def test_migrations(kind: str):
         check("[postgres] migration 0002: a tenant there already gets its sequence after its "
               "counter (7, then 8), and down again its counter takes the last value back",
               (first, kept, gone) == (8, 8, None), (first, kept, gone))
+    # 0004 cut off after its table was committed, before its index was built
+    # (CONCURRENTLY, outside the transaction, on PostgreSQL): run again, it
+    # goes on from there.
+    from pasarbench.service.schema import token_keys
+    command.downgrade(cfg, "0003")
+    token_keys.create(engine)
+    try:
+        command.upgrade(cfg, "head")
+        again = None
+    except Exception as e:  # noqa: BLE001
+        again = f"{type(e).__name__}: {e}"[:200]
+    with engine.connect() as conn:
+        drift = compare_metadata(MigrationContext.configure(conn, opts={"compare_type": True}),
+                                 metadata)
+    check(f"[{kind}] 0004 run again after it was cut off between its table and its index "
+          f"finishes, to head", again is None and drift == [], (again, drift[:3]))
+    if kind == "postgres":
+        # Its index's build failed part-way (CONCURRENTLY): an invalid index
+        # is left, and the run again drops it and builds it anew.
+        from sqlalchemy import text as sql
+        ix = "'ix_conversations_tenant_user'::regclass"
+        with engine.begin() as conn:
+            conn.execute(sql(f"UPDATE pg_index SET indisvalid = false WHERE indexrelid = {ix}"))
+        command.stamp(cfg, "0003")
+        try:
+            command.upgrade(cfg, "head")
+            rebuilt = None
+        except Exception as e:  # noqa: BLE001
+            rebuilt = f"{type(e).__name__}: {e}"[:200]
+        with engine.connect() as conn:
+            valid = conn.execute(sql(f"SELECT indisvalid FROM pg_index WHERE indexrelid = {ix}")
+                                 ).scalar()
+        check("[postgres] 0004 run again over the invalid index a failed build left: dropped "
+              "and built anew, valid", rebuilt is None and valid is True, (rebuilt, valid))
     command.downgrade(cfg, "base")
     with engine.connect() as conn:
         left = set(inspect(conn).get_table_names()) - {"alembic_version"}
@@ -3330,6 +3376,8 @@ ROUTES = {
     ("GET", "/v1/usage"),
     ("POST", "/v1/admin/tenants"), ("POST", "/v1/admin/tenants/{tenant_id}/keys"),
     ("POST", "/v1/admin/keys/{key_id}/revoke"), ("GET", "/v1/admin/tenants/{tenant_id}/replay"),
+    ("POST", "/v1/admin/tenants/{tenant_id}/token-keys"),
+    ("POST", "/v1/admin/token-keys/{key_id}/revoke"),
     ("GET", "/v1/admin/outbox"), ("POST", "/v1/admin/outbox/ack"), ("GET", "/v1/admin/gates"),
     ("GET", "/v1/admin/profile"), ("DELETE", "/v1/admin/profile"), ("GET", "/v1/admin/nodes"),
 }
@@ -3548,6 +3596,938 @@ def test_api():
               and "pasar_turns_total" in m and "pasar_model_cost_picousd_total" in m)
         check("ready: the database answers and has the schema",
               c.get("/readyz").json()["status"] == "ready")
+    engine.dispose()
+
+
+def test_customer_tokens(kind: str = "sqlite"):
+    """A customer's own token (v88, tokens.py): signed by her storefront, it
+    reaches her conversations and no one else's -- opened for her, on what the
+    storefront chose -- and is refused, saying why, when it is not one the
+    tenant's live key signed for now; her Idempotency-Keys are hers."""
+    print(f"customer tokens [{kind}]")
+    import contextlib
+    import io
+    from sqlalchemy import event, select, text, update
+    from pasarbench.service import schema as S
+    from pasarbench.service import tokens as T
+    from pasarbench.service.__main__ import main as cli
+    from pasarbench.service.config import Settings
+    engine, url = database(kind, "customer_tokens")
+    secret = "a deployment's secret, " + "x" * 20
+    app = make_app(engine, url, token_secret=secret)
+
+    def bearer(token):
+        return {"Authorization": f"Bearer {token}"}
+
+    with client(app) as c:
+        h = tenant(c, "acme")
+        h2 = tenant(c, "other")
+        k = c.post("/v1/admin/tenants/acme/token-keys", headers=OP)
+        kid, key = k.json()["key_id"], k.json()["token_key"]
+        k2 = c.post("/v1/admin/tenants/other/token-keys", headers=OP).json()
+        with engine.connect() as conn:
+            row = conn.execute(select(S.token_keys).where(S.token_keys.c.key_id == kid)).one()
+        check("a token key: made for its tenant, shown once, and not in the database -- its "
+              "row holds what it is derived from, not it",
+              k.status_code == 201 and kid.startswith("tk_") and key.startswith("pst_")
+              and row.tenant_id == "acme" and all(key not in str(v) and key[4:] not in str(v)
+                                                  for v in row),
+              k.text)
+        check("…no token key for a tenant there is not: 404", c.post(
+            "/v1/admin/tenants/nobody/token-keys", headers=OP).status_code == 404)
+        check("…and only the operator makes one", c.post(
+            "/v1/admin/tenants/acme/token-keys", headers=h).status_code == 401)
+
+        u2 = bearer(T.customer_token(key, kid, "U002"))
+        r = c.post("/v1/conversations", headers=u2, json={})
+        mine = r.json().get("conversation_id")
+        check("her token opens a conversation for her, the body naming no one",
+              r.status_code == 201 and r.json()["user_id"] == "U002"
+              and r.json()["model"] == "mock", r.text)
+        r = c.post("/v1/conversations", headers=u2, json={"user_id": "U002", "model": "mock"})
+        check("…or naming her, and the model she would get", r.status_code == 201, r.text)
+        r = c.post("/v1/conversations", headers=u2, json={"user_id": "U003"})
+        check("…not another customer: 403, as problem details", r.status_code == 403
+              and r.json()["type"] == "/problems/forbidden", r.text)
+        r = c.post("/v1/conversations", headers=u2, json={"model": "scripted:T01"})
+        check("…not a model her storefront did not sign for: 403", r.status_code == 403, r.text)
+        r = c.post("/v1/conversations", headers=u2, json={"market": "ID"})
+        r2 = c.post("/v1/conversations", headers=u2, json={"market": "SG"})
+        check("…nor a market: 403 -- but her own country, which a token naming none gives "
+              "her, the body may repeat", r.status_code == 403 and r2.status_code == 201
+              and r2.json()["market"] == "SG", (r.text, r2.text))
+        chosen = bearer(T.customer_token(key, kid, "U002", model="scripted:T01", market="ID"))
+        r = c.post("/v1/conversations", headers=chosen, json={"market": "ID"})
+        check("a token's model and market are the conversation's, and the body may repeat them",
+              r.status_code == 201 and r.json()["model"] == "scripted:T01"
+              and r.json()["market"] == "ID", r.text)
+        check("…not change them", c.post("/v1/conversations", headers=chosen,
+                                         json={"model": "mock"}).status_code == 403
+              and c.post("/v1/conversations", headers=chosen,
+                         json={"market": "SG"}).status_code == 403)
+        r = c.post("/v1/conversations", headers=h, json={})
+        check("an API key still names the customer: 422 without one", r.status_code == 422
+              and "user_id" in r.json()["detail"], r.text)
+        check("…a token for a customer the tenant does not have opens nothing: 404", c.post(
+            "/v1/conversations", headers=bearer(T.customer_token(key, kid, "U999")),
+            json={}).status_code == 404)
+
+        theirs = c.post("/v1/conversations", headers=h, json={"user_id": "U003"}).json()[
+            "conversation_id"]
+        c.post(f"/v1/conversations/{theirs}/messages", headers=h,
+               json={"content": "Where is my order?"})
+        r = c.post(f"/v1/conversations/{mine}/messages", headers=u2,
+                   json={"content": "Please cancel O1002, last digits 4567"})
+        check("her token posts her message, and the agent answers it", r.status_code == 200
+              and r.json()["stop_reason"] == "replied", r.text)
+        own = [c.get(f"/v1/conversations/{mine}{p}", headers=u2).status_code
+               for p in ("", "/messages", "/events")]
+        other = [c.get(f"/v1/conversations/{theirs}{p}", headers=u2).status_code
+                 for p in ("", "/messages", "/events")]
+        check("her conversation she reads, the transcript and the events; another customer's "
+              "of the same tenant answers 404, as another tenant's does",
+              own == [200, 200, 200] and other == [404, 404, 404], (own, other))
+        before = c.get(f"/v1/conversations/{theirs}/events", headers=h).json()
+        r = c.post(f"/v1/conversations/{theirs}/messages", headers=u2, json={"content": "hi"})
+        r2 = c.post(f"/v1/conversations/{theirs}/messages?stream=true", headers=u2,
+                    json={"content": "hi"})
+        rc = c.post(f"/v1/conversations/{theirs}/close", headers=u2)
+        with engine.connect() as conn:
+            lease = conn.execute(select(S.conversations.c.lease_owner, S.conversations.c.status)
+                                 .where(S.conversations.c.conversation_id == theirs)).one()
+        check("…nor posts to it, streamed or not, nor closes it: 404, and it is as it was -- "
+              "no lease taken, no event written, still open",
+              (r.status_code, r2.status_code, rc.status_code) == (404, 404, 404)
+              and tuple(lease) == (None, "open")
+              and c.get(f"/v1/conversations/{theirs}/events", headers=h).json() == before,
+              (r.status_code, r2.status_code, rc.status_code, tuple(lease)))
+        listed = {x["user_id"] for x in c.get("/v1/conversations", headers=u2).json()["data"]}
+        check("her list holds her conversations alone, whatever user_id it asks for",
+              listed == {"U002"} and c.get("/v1/conversations?user_id=U003",
+                                           headers=u2).json()["data"] == [], listed)
+        check("…and a page after another's conversation is not hers: 404", c.get(
+            f"/v1/conversations?before={theirs}", headers=u2).status_code == 404)
+        check("the ledger and the audit log are the storefront's: 403 to her token, 200 to "
+              "its key",
+              c.get("/v1/usage", headers=u2).status_code == 403
+              and c.get(f"/v1/conversations/{mine}/tool-calls", headers=u2).status_code == 403
+              and c.get("/v1/usage", headers=h).status_code == 200
+              and c.get(f"/v1/conversations/{mine}/tool-calls", headers=h).status_code == 200)
+        check("the storefront's key reaches her conversation as ever", c.get(
+            f"/v1/conversations/{mine}/messages", headers=h).status_code == 200)
+        r = c.post(f"/v1/conversations/{mine}/messages?stream=true", headers=u2,
+                   json={"content": "Thanks"})
+        check("her turn streams", r.status_code == 200
+              and [e.get("event") for e in sse(r.text)][-1] == "turn.completed", r.text[-200:])
+        rc = c.post(f"/v1/conversations/{mine}/close", headers=u2)
+        check("…and she closes her conversation", rc.status_code == 200
+              and rc.json()["status"] == "closed", rc.text)
+
+        o2 = bearer(T.customer_token(k2["token_key"], k2["key_id"], "U002"))
+        ocid = c.post("/v1/conversations", headers=o2, json={}).json()["conversation_id"]
+        check("another tenant's token for a customer of the same id reaches its own "
+              "conversations, not this tenant's",
+              c.get(f"/v1/conversations/{mine}", headers=o2).status_code == 404
+              and c.get(f"/v1/conversations/{ocid}", headers=u2).status_code == 404
+              and c.get(f"/v1/conversations/{ocid}", headers=h2).status_code == 200)
+
+        # Her Idempotency-Keys are hers.
+        u3 = bearer(T.customer_token(key, kid, "U003"))
+        a = c.post("/v1/conversations", headers={**u2, "Idempotency-Key": "same"}, json={})
+        b = c.post("/v1/conversations", headers={**u3, "Idempotency-Key": "same"}, json={})
+        s = c.post("/v1/conversations", headers={**h, "Idempotency-Key": "same"},
+                   json={"user_id": "U001"})
+        again = c.post("/v1/conversations", headers={**u2, "Idempotency-Key": "same"}, json={})
+        check("one Idempotency-Key, sent by two customers and their storefront: three "
+              "conversations, each its sender's; and hers again replays hers",
+              [x.status_code for x in (a, b, s, again)] == [201] * 4
+              and [x.json()["user_id"] for x in (a, b, s)] == ["U002", "U003", "U001"]
+              and again.json()["conversation_id"] == a.json()["conversation_id"]
+              and again.headers.get("idempotent-replayed") == "true"
+              and "idempotent-replayed" not in b.headers
+              and "idempotent-replayed" not in s.headers)
+        mcid = a.json()["conversation_id"]
+        first = c.post(f"/v1/conversations/{mcid}/messages",
+                       headers={**u2, "Idempotency-Key": "m1"}, json={"content": "Hello"})
+        stolen = c.post(f"/v1/conversations/{mcid}/messages",
+                        headers={**u3, "Idempotency-Key": "m1"}, json={"content": "Hello"})
+        check("…another customer sending her request, key and all, is not answered with her "
+              "reply: 404", first.status_code == 200 and stolen.status_code == 404
+              and "idempotent-replayed" not in stolen.headers, stolen.text)
+        long = c.post("/v1/conversations", headers={**u2, "Idempotency-Key": "k" * 129},
+                      json={})
+        fits = c.post("/v1/conversations", headers={**u2, "Idempotency-Key": "k" * 128},
+                      json={})
+        check("a customer's Idempotency-Key: 128 characters at most", long.status_code == 400
+              and fits.status_code == 201, (long.status_code, fits.status_code))
+        with engine.connect() as conn:
+            kept = sorted(conn.execute(select(S.idempotency_keys.c.key).where(
+                S.idempotency_keys.c.tenant_id == "acme")).scalars())
+        check("…kept under her id, apart from the storefront's", "same" in kept
+              and "\x1eU002\x1fsame" in kept and "\x1eU003\x1fsame" in kept, kept)
+
+        # Refused, each saying why.
+        import base64
+        import hmac as _hmac
+        import hashlib
+
+        def b64(raw):
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+        def signed(head, claims, with_key=key):
+            hb = b64(json.dumps(head).encode()) if isinstance(head, dict) else head
+            cb = b64(json.dumps(claims).encode()) if isinstance(claims, dict) else claims
+            mac = _hmac.new(with_key.encode(), f"{hb}.{cb}".encode(), hashlib.sha256).digest()
+            return f"{hb}.{cb}.{b64(mac)}"
+
+        B64 = ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        now = time.time()
+        good = {"sub": "U002", "aud": "pasarbench", "exp": int(now + 600)}
+        head = {"alg": "HS256", "kid": kid}
+        ok_token = signed(head, good)
+        cases = [
+            ("a token as a storefront's JWT library signs it", ok_token, None),
+            ("three parts, not two", ok_token.rsplit(".", 1)[0] + ".", "malformed"),
+            ("base64 with its padding", ok_token + "=", "malformed"),
+            ("a part spelled another way, the same bytes (a bit set past its last byte)",
+             ok_token[:-1] + B64[B64.index(ok_token[-1]) ^ 1], "malformed"),
+            ("a header that is not JSON", signed(b64(b"{not json"), good), "malformed"),
+            ("a header that is a list", signed(b64(b"[1]"), good), "malformed"),
+            ("a header nested a thousand deep", signed(b64(b"[" * 1000 + b"]" * 1000), good),
+             "malformed"),
+            ("longer than 4096 characters", signed(head, {**good, "pad": "x" * 4000}),
+             "malformed"),
+            ("NaN, which is not JSON", signed(head, b64(json.dumps(
+                {**good, "exp": float("nan")}).encode())), "malformed"),
+            ("alg none, unsigned", signed({"alg": "none", "kid": kid}, good).rsplit(".", 1)[0]
+             + ".AA", "algorithm"),
+            ("alg HS512", signed({"alg": "HS512", "kid": kid}, good), "algorithm"),
+            ("no alg", signed({"kid": kid}, good), "algorithm"),
+            ("a crit header", signed({**head, "crit": ["exp"]}, good), "malformed"),
+            ("no kid", signed({"alg": "HS256"}, good), "key"),
+            ("a kid that is not one", signed({"alg": "HS256", "kid": "../x"}, good), "key"),
+            ("a key there is not", signed({"alg": "HS256", "kid": "tk_000000000000"}, good),
+             "key"),
+            ("claims changed after signing", ok_token.split(".")[0] + "." + b64(json.dumps(
+                {**good, "sub": "U003"}).encode()) + "." + ok_token.split(".")[2], "signature"),
+            ("signed with another tenant's key, naming this one's",
+             signed(head, good, k2["token_key"]), "signature"),
+            ("no sub", signed(head, {k: v for k, v in good.items() if k != "sub"}), "claims"),
+            ("a sub with a control character", signed(head, {**good, "sub": "U002\n"}),
+             "claims"),
+            ("a sub that is a number", signed(head, {**good, "sub": 2}), "claims"),
+            ("a sub that is half a surrogate pair", signed(head, {**good, "sub": "\ud800"}),
+             "claims"),
+            ("a model that is half a surrogate pair",
+             signed(head, {**good, "model": "m\udc00"}), "claims"),
+            ("no exp", signed(head, {k: v for k, v in good.items() if k != "exp"}), "claims"),
+            ("an exp that is a string", signed(head, {**good, "exp": str(good["exp"])}),
+             "claims"),
+            ("an exp that is true", signed(head, {**good, "exp": True}), "claims"),
+            ("an exp past any time", signed(head, {**good, "exp": 10 ** 400}), "claims"),
+            ("a model with a control character", signed(head, {**good, "model": "a\x01"}),
+             "claims"),
+            ("a market that is not one", signed(head, {**good, "market": "sg"}), "claims"),
+            ("no aud", signed(head, {k: v for k, v in good.items() if k != "aud"}),
+             "audience"),
+            ("another aud", signed(head, {**good, "aud": "another-service"}), "audience"),
+            ("a list of auds without it", signed(head, {**good, "aud": ["x", "y"]}),
+             "audience"),
+            ("a list of auds holding it", signed(head, {**good, "aud": ["x", "pasarbench"]}),
+             None),
+            ("expired 61 s ago", signed(head, {**good, "exp": int(now - 61)}), "expired"),
+            ("expired 30 s ago: within the leeway", signed(head, {**good, "exp": int(now - 30)}),
+             None),
+            ("valid for 3600 s and two minutes", signed(head, {**good, "exp": int(now + 3720)}),
+             "lifetime"),
+            ("valid for 3600 s and 30", signed(head, {**good, "exp": int(now + 3630)}), None),
+            ("not before two minutes from now", signed(head, {**good, "nbf": int(now + 120)}),
+             "not_yet"),
+            ("issued two minutes from now", signed(head, {**good, "iat": int(now + 120)}),
+             "not_yet"),
+            ("issued 30 s from now: within the leeway",
+             signed(head, {**good, "iat": int(now + 30)}), None),
+        ]
+        wrong = []
+        for label, token, reason in cases:
+            r = c.get("/v1/conversations", headers=bearer(token))
+            got = r.json().get("reason") if r.status_code == 401 else None
+            if (r.status_code, got) != ((200, None) if reason is None else (401, reason)):
+                wrong.append((label, r.status_code, r.json().get("detail")))
+            elif reason and r.json()["type"] != "/problems/invalid-token":
+                wrong.append((label, r.json()["type"]))
+        check(f"{len(cases)} tokens: each taken or refused as it should be, a refusal 401 "
+              f"saying why (reason)", not wrong, wrong)
+        m = c.get("/metrics").text
+        check("refusals are counted, by why", all(
+            f'pasar_customer_tokens_refused_total{{reason="{w}"}}' in m
+            for w in ("malformed", "algorithm", "key", "signature", "claims", "audience",
+                      "expired", "lifetime", "not_yet")))
+
+        # Revoked, and what the key is derived from changed.
+        c.post(f"/v1/admin/token-keys/{kid}/revoke", headers=OP)
+        fresh = make_app(engine, url, token_secret=secret)      # its cache empty
+        with client(fresh) as cf:
+            revoked = cf.get("/v1/conversations", headers=u2)
+            other_live = cf.get("/v1/conversations", headers=o2).status_code
+        check("a revoked token key: its tokens refused (within 30 s on every process: at once "
+              "on a process that had not cached it); another key's still taken",
+              revoked.status_code == 401 and revoked.json()["reason"] == "key"
+              and other_live == 200, revoked.text)
+        check("…revoking it again: 404", c.post(f"/v1/admin/token-keys/{kid}/revoke",
+                                                headers=OP).status_code == 404)
+        rotated = make_app(engine, url, token_secret="another secret, " + "y" * 30)
+        with client(rotated) as cr:
+            r = cr.get("/v1/conversations", headers=o2)
+        check("another PASAR_TOKEN_SECRET derives other keys: every token refused",
+              r.status_code == 401 and r.json()["reason"] == "signature", r.text)
+        with engine.begin() as conn:
+            conn.execute(update(S.token_keys).where(S.token_keys.c.key_id == k2["key_id"])
+                         .values(tenant_id="acme"))
+        moved = make_app(engine, url, token_secret=secret)
+        with client(moved) as cm:
+            r = cm.get("/v1/conversations", headers=o2)
+        check("a key's row moved to another tenant derives another key: its tokens refused",
+              r.status_code == 401 and r.json()["reason"] == "signature", r.text)
+        with engine.begin() as conn:
+            conn.execute(update(S.token_keys).where(S.token_keys.c.key_id == k2["key_id"])
+                         .values(tenant_id="other"))
+
+        off = make_app(engine, url)
+        with client(off) as co:
+            r = co.get("/v1/conversations", headers=o2)
+            made = co.post("/v1/admin/tenants/acme/token-keys", headers=OP)
+            check("no PASAR_TOKEN_SECRET: customer tokens off -- a token 401 (off), a token "
+                  "key not made (409) -- and API keys served as ever",
+                  r.status_code == 401 and r.json()["reason"] == "off"
+                  and made.status_code == 409
+                  and co.get("/v1/conversations", headers=h).status_code == 200
+                  and 'pasar_customer_tokens_refused_total{reason="off"}' in co.get(
+                      "/metrics").text, r.text)
+        try:
+            Settings(token_secret="short").validate()
+            short = None
+        except ValueError as e:
+            short = str(e)
+        try:
+            T.Tokens(engine, "short")
+            short2 = None
+        except ValueError as e:
+            short2 = str(e)
+        never = []
+        for v in (0, float("nan"), float("inf"), -1):
+            try:
+                Settings(token_max_seconds=v).validate()
+            except ValueError:
+                never.append(v)
+        check("a PASAR_TOKEN_SECRET under 32 characters is refused, by the settings and the "
+              "tokens alike; and a PASAR_TOKEN_MAX_SECONDS of 0, nan, inf or less",
+              short is not None and short2 is not None and len(never) == 4,
+              (short, short2, never))
+        doc = app.openapi()["paths"]
+        hers_routes = {("post", "/v1/conversations"), ("get", "/v1/conversations"),
+                       ("get", "/v1/conversations/{cid}"),
+                       ("post", "/v1/conversations/{cid}/close"),
+                       ("get", "/v1/conversations/{cid}/messages"),
+                       ("post", "/v1/conversations/{cid}/messages"),
+                       ("get", "/v1/conversations/{cid}/events"),
+                       ("get", "/v1/conversations/{cid}/tool-calls"), ("get", "/v1/usage")}
+        wrong403 = sorted((m, p) for p, ops in doc.items() for m, op in ops.items()
+                          if ("403" in op.get("responses", {})) != ((m, p) in hers_routes))
+        check("the API's document says 403 where a customer's token may hear it, and nowhere "
+              "else", not wrong403, wrong403)
+
+        tab = [c.post("/v1/conversations", headers={**h, "Idempotency-Key": "order\t42"},
+                      json={"user_id": "U001"}) for _ in range(2)]
+        forged = c.post("/v1/conversations", headers={**h, "Idempotency-Key": "\x1eU002\x1fsame"},
+                        json={"user_id": "U002"})
+        hers_tab = c.post("/v1/conversations", headers={**u2, "Idempotency-Key": "a\tb"},
+                          json={})
+        check("the storefront's Idempotency-Keys are v87's -- a tab in one taken, and its "
+              "retry replayed -- but for one beginning as a customer's is kept (\\x1e): 400; "
+              "a customer's holds no control character: 400",
+              [r.status_code for r in tab] == [201, 201]
+              and tab[1].headers.get("idempotent-replayed") == "true"
+              and forged.status_code == 400 and hers_tab.status_code == 400,
+              [r.status_code for r in (*tab, forged, hers_tab)])
+
+        if kind == "postgres":
+            # The customer's condition rides in the statements a turn runs:
+            # no statement more than an API key's turn.
+            # Her slice kept by a turn first, and each turn a new
+            # conversation's first, the storefront's either side of hers.
+            o_live = bearer(T.customer_token(k2["token_key"], k2["key_id"], "U001"))
+            ran: list[str] = []
+
+            def count(conn, cursor, statement, *a):
+                ran.append(statement)
+            seen = []
+            for name, hh in (("warm", h2), ("key", h2), ("token", o_live), ("key", h2)):
+                cid = c.post("/v1/conversations", headers=hh,
+                             json={} if hh is o_live else {"user_id": "U001"}).json()[
+                    "conversation_id"]
+                c.get(f"/v1/conversations/{cid}", headers=hh)        # the keys cached
+                event.listen(engine, "before_cursor_execute", count)
+                try:
+                    r = c.post(f"/v1/conversations/{cid}/messages", headers=hh,
+                               json={"content": "Where is O1002? last digits 4567"})
+                finally:
+                    event.remove(engine, "before_cursor_execute", count)
+                seen.append((name, r.status_code, len(ran)))
+                ran.clear()
+            check("[postgres] a turn on her token runs as many statements as one on the "
+                  "storefront's key, before it and after", all(x[1] == 200 for x in seen)
+                  and seen[1][2] == seen[2][2] == seen[3][2], seen)
+
+            # Her list, on a tenant among others where another customer has
+            # thousands: her rows by the index, not a scan of her tenant's.
+            cols = [col.name for col in S.conversations.c]
+            src = c.post("/v1/conversations", headers=h, json={"user_id": "U001"}).json()[
+                "conversation_id"]
+            with engine.begin() as conn:
+                for tid, mark in (("acme", "fa"), ("other", "fb")):
+                    exprs = ", ".join(
+                        f"'cv_{mark}' || lpad(to_hex(g), 22, '0')" if n == "conversation_id"
+                        else ":t" if n == "tenant_id"
+                        else "created_at - g * interval '1 second'" if n == "created_at"
+                        else n for n in cols)
+                    conn.execute(text(
+                        f"INSERT INTO conversations ({', '.join(cols)}) SELECT {exprs} "
+                        f"FROM conversations, generate_series(1, 3000) g "
+                        f"WHERE conversation_id = :src"), {"src": src, "t": tid})
+                conn.execute(text("ANALYZE conversations"))
+            rt = app.state.runtime
+            sent_sql: list = []
+
+            def grab(conn, cursor, statement, parameters, *a):
+                sent_sql.append((statement, parameters))
+            plans = {}
+            for name, before in (("first page", None), ("after a page", mine)):
+                event.listen(engine, "before_cursor_execute", grab)
+                try:
+                    page = rt.list_conversations("acme", None, 50, before, who="U002")
+                finally:
+                    event.remove(engine, "before_cursor_execute", grab)
+                statement, params = sent_sql[-1]
+                sent_sql.clear()
+                with engine.connect() as conn:
+                    plan = conn.exec_driver_sql("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+                                                + statement, params).scalar()[0]["Plan"]
+
+                def nodes(n):
+                    yield n
+                    for child in n.get("Plans", []):
+                        yield from nodes(child)
+                scans = sorted({(n["Node Type"], n.get("Index Name") or n.get("Relation Name"))
+                                for n in nodes(plan) if "Scan" in n["Node Type"]})
+                plans[name] = (len(page["data"]), scans,
+                               plan.get("Shared Hit Blocks", 0) + plan.get("Shared Read Blocks", 0))
+            check("[postgres] her token's list, where another customer of her tenant has 3,000 "
+                  "conversations: by ix_conversations_tenant_user, no scan of conversations, a "
+                  "handful of buffers -- the first page and the next",
+                  all(not any(t == "Seq Scan" for t, _ in v[1])
+                      and any(i == "ix_conversations_tenant_user" for _, i in v[1])
+                      and v[2] < 50 for v in plans.values()), plans)
+
+    # The CLI: a key made and revoked, a token signed as a storefront would.
+    saved = {n: os.environ.pop(n, None) for n in ("PASAR_TOKEN_SECRET", "PASAR_TOKEN_KEY")}
+    try:
+        def run_cli(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli(["--database-url", url, *argv])
+            return code, out.getvalue(), err.getvalue()
+        no_secret = run_cli("create-token-key", "acme")
+        os.environ["PASAR_TOKEN_SECRET"] = secret
+        made = run_cli("create-token-key", "acme")
+        cli_key = made[1].split()[-1]
+        cli_kid = made[1].split()[2]
+        no_key = run_cli("customer-token", "--key-id", cli_kid, "--user", "U001")
+        os.environ["PASAR_TOKEN_KEY"] = cli_key
+        token = run_cli("customer-token", "--key-id", cli_kid, "--user", "U001",
+                        "--seconds", "120", "--market", "MY", "--model", "mock")
+        said = json.loads(base64.urlsafe_b64decode(token[1].strip().split(".")[1] + "=="))
+        try:
+            as_arg = run_cli("customer-token", "--key-id", cli_kid, "--user", "U001",
+                             "--key", cli_key)[0]
+        except SystemExit as e:
+            as_arg = e.code
+        as_kid = run_cli("customer-token", "--key-id", cli_key, "--user", "U001")
+        app2 = make_app(engine, url, token_secret=secret)
+        with client(app2) as c2:
+            r = c2.post("/v1/conversations", headers=bearer(token[1].strip()), json={})
+        revoked = run_cli("revoke-token-key", cli_kid)
+        nan = run_cli("customer-token", "--key-id", cli_kid, "--user", "U001",
+                      "--seconds", "nan")
+        os.environ["PASAR_TOKEN_SECRET"] = "short"
+        short_cli = run_cli("revoke-token-key", cli_kid)
+        os.environ["PASAR_TOKEN_SECRET"] = secret
+        check("…a token of nan seconds, or a PASAR_TOKEN_SECRET too short: an error in a "
+              "line, exit 2, no traceback",
+              nan[0] == 2 and short_cli[0] == 2 and "Traceback" not in nan[2] + short_cli[2]
+              and "PASAR_TOKEN_SECRET" in short_cli[2], (nan, short_cli))
+        check("the CLI: no key without PASAR_TOKEN_SECRET; a key made, shown once; a token "
+              "signed with it from PASAR_TOKEN_KEY -- never an argument (--key, or the "
+              "key as --key-id: exit 2) -- "
+              "for the model, market and seconds given, that the service takes; the key "
+              "revoked",
+              no_secret[0] == 2 and "PASAR_TOKEN_SECRET" in no_secret[2]
+              and made[0] == 0 and cli_key.startswith("pst_") and cli_kid.startswith("tk_")
+              and no_key[0] == 2 and token[0] == 0 and r.status_code == 201
+              and r.json()["user_id"] == "U001" and r.json()["market"] == "MY"
+              and revoked[0] == 0 and revoked[1].strip() == "revoked"
+              and said["model"] == "mock" and said["market"] == "MY"
+              and said["exp"] - said["iat"] == 120 and as_arg == 2
+              and as_kid[0] == 2 and cli_key not in as_kid[1] + as_kid[2],
+              (no_secret, made, no_key, token, r.text, revoked, said, as_arg, as_kid))
+    finally:
+        for n, v in saved.items():
+            os.environ.pop(n, None)
+            if v is not None:
+                os.environ[n] = v
+
+    # A database not migrated to 0004: tokens refused, keys served.
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE token_keys"))
+    unmigrated = make_app(engine, url, token_secret=secret)
+    told: list[str] = []
+
+    class Told(logging.Handler):
+        def emit(self, record):
+            told.append(record.getMessage())
+    lg = logging.getLogger("pasar.tokens")
+    grab, lg.propagate = Told(), False
+    lg.addHandler(grab)
+    try:
+        asked: list[str] = []
+
+        def ask(conn, cursor, statement, *a):
+            if "token_keys" in statement:
+                asked.append(statement)
+        with client(unmigrated) as cu:
+            event.listen(engine, "before_cursor_execute", ask)
+            try:
+                r = cu.get("/v1/conversations", headers=o2)
+                r2 = cu.get("/v1/conversations", headers=bearer(
+                    T.customer_token(k2["token_key"], "tk_" + "1" * 12, "U001")))
+            finally:
+                event.remove(engine, "before_cursor_execute", ask)
+            served = cu.get("/v1/conversations", headers=h).status_code
+            made = cu.post("/v1/admin/tenants/acme/token-keys", headers=OP)
+            gone = cu.post(f"/v1/admin/token-keys/{kid}/revoke", headers=OP)
+    finally:
+        lg.removeHandler(grab)
+        lg.propagate = True
+    check("a database not migrated to 0004: a token refused (key), not a 500, and the log "
+          "says so once a minute; the API key served; a token key neither made nor revoked "
+          "there: 409, saying to migrate",
+          r.status_code == r2.status_code == 401 and r.json()["reason"] == "key"
+          and served == 200 and len(told) == 1 and "0004" in told[0] and len(asked) == 1
+          and made.status_code == gone.status_code == 409 and "0004" in made.json()["detail"],
+          (r.text, told, made.text, gone.text, len(asked)))
+    engine.dispose()
+
+
+def test_token_bounds():
+    """Where a customer's token stops being taken (v88, the mutation
+    review): each bound at its edge, each setting at a value not its
+    default, revoking only the operator's, a key cached no longer than its
+    ttl, a database that does not answer not a refused token, and the key
+    derived as it always was -- a known answer, since a change would refuse
+    every key a storefront holds."""
+    print("token bounds")
+    import base64
+    import hashlib
+    import hmac as _hmac
+    from sqlalchemy import create_engine, select, update
+    from pasarbench.service import errors as E
+    from pasarbench.service import schema as S
+    from pasarbench.service import tokens as T
+    from pasarbench.service.config import Settings
+    from pasarbench.service.store import unavailable
+    engine, url = database("sqlite", "token_bounds")
+    secret = "s" * 32
+    shop = "https://shop.example"
+    app = make_app(engine, url, token_secret=secret, token_max_seconds=600)
+
+    def b64(raw):
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    def bearer(token):
+        return {"Authorization": f"Bearer {token}"}
+
+    with client(app) as c:
+        h = tenant(c, "acme")
+        k = c.post("/v1/admin/tenants/acme/token-keys", headers=OP).json()
+        kid, key = k["key_id"], k["token_key"]
+
+        def signed(head, claims):
+            hb = b64(json.dumps(head).encode())
+            cb = b64(json.dumps(claims).encode())
+            mac = _hmac.new(key.encode(), f"{hb}.{cb}".encode(), hashlib.sha256).digest()
+            return f"{hb}.{cb}.{b64(mac)}"
+
+        now = time.time()
+        head = {"alg": "HS256", "kid": kid}
+        good = {"sub": "U002", "aud": "pasarbench", "exp": int(now + 300)}
+        ok = signed(head, good)
+        hb, cb, sig = ok.split(".")
+        mac = base64.urlsafe_b64decode(sig + "=")
+
+        def of_length(n):
+            for extra in range(8):
+                for pad in range(2900, 3200):
+                    t = signed({**head, "typ": "J" * extra}, {**good, "pad": "x" * pad})
+                    if len(t) == n:
+                        return t
+                    if len(t) > n:
+                        break
+            raise AssertionError(f"no token of {n} characters")
+
+        cases = [
+            ("a token", ok, None),
+            ("its signature cut to 16 bytes", f"{hb}.{cb}.{b64(mac[:16])}", "signature"),
+            ("its signature cut to one byte", f"{hb}.{cb}.{b64(mac[:1])}", "signature"),
+            ("a signature of 4k+1 characters, which no bytes spell", f"{hb}.{cb}.AAAAA",
+             "malformed"),
+            ("a kid that is a list", signed({"alg": "HS256", "kid": [kid]}, good), "key"),
+            ("a kid that is an object", signed({"alg": "HS256", "kid": {}}, good), "key"),
+            ("a kid that is a number", signed({"alg": "HS256", "kid": 7}, good), "key"),
+            ("an aud that holds the name in another", signed(head, {**good,
+                                                                     "aud": "xpasarbenchx"}),
+             "audience"),
+            ("an nbf before the epoch", signed(head, {**good, "nbf": -5}), "claims"),
+            ("an iat before the epoch", signed(head, {**good, "iat": -5}), "claims"),
+            ("an exp before the epoch", signed(head, {**good, "exp": -1}), "claims"),
+            ("4096 characters", of_length(4096), None),
+            ("4097 characters", of_length(4097), "malformed"),
+            ("a sub of 64 characters", signed(head, {**good, "sub": "U" * 64}), None),
+            ("a sub of 65", signed(head, {**good, "sub": "U" * 65}), "claims"),
+            ("an empty sub", signed(head, {**good, "sub": ""}), "claims"),
+            ("a model of 200 characters", signed(head, {**good, "model": "m" * 200}), None),
+            ("a model of 201", signed(head, {**good, "model": "m" * 201}), "claims"),
+            ("valid 630 s, PASAR_TOKEN_MAX_SECONDS 600 and the leeway",
+             signed(head, {**good, "exp": int(now + 630)}), None),
+            ("valid 900 s, PASAR_TOKEN_MAX_SECONDS 600",
+             signed(head, {**good, "exp": int(now + 900)}), "lifetime"),
+        ]
+        wrong = []
+        for label, token, reason in cases:
+            r = c.get("/v1/conversations", headers=bearer(token))
+            got = r.json().get("reason") if r.status_code == 401 else None
+            if (r.status_code, got) != ((200, None) if reason is None else (401, reason)):
+                wrong.append((label, r.status_code, r.json().get("detail")))
+        check(f"{len(cases)} tokens at the bounds -- a signature cut short, a kid not a string, "
+              f"times before the epoch, 4096 characters and 4097, a sub of 64 and 65, a model "
+              f"of 200 and 201, PASAR_TOKEN_MAX_SECONDS at 600 -- each taken or refused as it "
+              f"should be", not wrong, wrong)
+
+        no_auth = c.post(f"/v1/admin/token-keys/{kid}/revoke").status_code
+        by_key = c.post(f"/v1/admin/token-keys/{kid}/revoke", headers=h).status_code
+        by_her = c.post(f"/v1/admin/token-keys/{kid}/revoke", headers=bearer(ok)).status_code
+        with engine.connect() as conn:
+            live = conn.execute(select(S.token_keys.c.revoked_at).where(
+                S.token_keys.c.key_id == kid)).scalar() is None
+        check("only the operator revokes a token key: no credentials, the tenant's key, her "
+              "token -- 401, and the key still live", (no_auth, by_key, by_her) == (401,) * 3
+              and live, (no_auth, by_key, by_her, live))
+        dots = c.get("/v1/conversations", headers=bearer(ok + ".x"))
+        check("a bearer of three dots is no token: an API key there is not (401 unauthorized, "
+              "no reason)", dots.status_code == 401
+              and dots.json()["type"] == "/problems/unauthorized"
+              and "reason" not in dots.json(), dots.text)
+        empty = c.post("/v1/conversations", headers={**bearer(ok), "Idempotency-Key": ""},
+                       json={})
+        check("an empty Idempotency-Key from a customer: 400", empty.status_code == 400,
+              empty.text)
+
+        # A key cached no longer than its ttl: revoked, its tokens taken until
+        # then, refused after.
+        k3 = c.post("/v1/admin/tenants/acme/token-keys", headers=OP).json()
+        t3 = T.customer_token(k3["token_key"], k3["key_id"], "U002")
+        tk = T.Tokens(engine, secret, ttl=0.5)
+        first = tk.verify(t3).user_id
+        c.post(f"/v1/admin/token-keys/{k3['key_id']}/revoke", headers=OP)
+        cached = tk.verify(t3).user_id
+        time.sleep(0.6)
+        try:
+            tk.verify(t3)
+            after = "taken"
+        except E.TokenRefused as e:
+            after = e.reason
+        check("a token key cached for its ttl: revoked, still taken within it, refused (key) "
+              "after", (first, cached, after) == ("U002", "U002", "key"),
+              (first, cached, after))
+
+        # A database that does not answer is not a refused token: the
+        # client would be told to sign another (401) when it should wait (503).
+        dead = create_engine("postgresql+psycopg://nobody@127.0.0.1:9/none",
+                             connect_args={"connect_timeout": 2})
+        try:
+            T.Tokens(dead, secret).verify(ok)
+            dead_says = "taken"
+        except E.TokenRefused as e:
+            dead_says = f"refused: {e.reason}"
+        except Exception as e:  # noqa: BLE001
+            dead_says = "unavailable" if unavailable(e) else type(e).__name__
+        dead.dispose()
+        check("a database that does not answer: the database's failure (503), not a refused "
+              "token", dead_says == "unavailable", dead_says)
+
+        # The key derived as it always was, and from its salt too.
+        check("a token key is derived as it always was (a known answer): a change would refuse "
+              "every key a storefront holds",
+              T.derive("s" * 32, "tk_000000000000", "acme", "00" * 16)
+              == "pst_7jD3OrnDWvsreLmLZk2nLhFZr7WrGeDFU9m0mxuO43A")
+        with engine.begin() as conn:
+            conn.execute(update(S.token_keys).where(S.token_keys.c.key_id == kid)
+                         .values(salt="ff" * 16))
+        salted = make_app(engine, url, token_secret=secret)
+        with client(salted) as cs:
+            r = cs.get("/v1/conversations", headers=bearer(ok))
+        check("…from its row's salt: another salt derives another key, its tokens refused",
+              r.status_code == 401 and r.json()["reason"] == "signature", r.text)
+
+    # Held to the storefront's rate, and the wait readable from its pages.
+    k4 = None
+    limited = make_app(engine, url, token_secret=secret, rate=1.0, burst=1, cors_origins=(shop,))
+    with client(limited) as cl:
+        k4 = cl.post("/v1/admin/tenants/acme/token-keys", headers=OP).json()
+        mine = {**bearer(T.customer_token(k4["token_key"], k4["key_id"], "U002")),
+                "Origin": shop}
+        rs = [cl.get("/v1/conversations", headers=mine) for _ in range(3)]
+    check("her token is held to her storefront's rate (1 a second here): 200, then 429 -- "
+          "and its Retry-After readable from the storefront's pages",
+          [r.status_code for r in rs] == [200, 429, 429] and rs[1].headers.get("retry-after")
+          and "retry-after" in rs[1].headers.get("access-control-expose-headers", "").lower(),
+          [(r.status_code, dict(r.headers)) for r in rs[1:2]])
+
+    # The settings, read from the environment and kept out of what is shown.
+    refused, taken = [], []
+    for n in (31, 32):
+        try:
+            Settings(token_secret="x" * n).validate()
+            T.Tokens(engine, "x" * n)
+            taken.append(n)
+        except ValueError:
+            refused.append(n)
+    names = ("PASAR_TOKEN_SECRET", "PASAR_TOKEN_MAX_SECONDS", "PASAR_CORS_ORIGINS")
+    saved = {n: os.environ.get(n) for n in names}
+    os.environ.update({"PASAR_TOKEN_SECRET": secret, "PASAR_TOKEN_MAX_SECONDS": "600",
+                       "PASAR_CORS_ORIGINS": "https://a.example, https://b.example"})
+    try:
+        st = Settings.from_env()
+    finally:
+        for n, v in saved.items():
+            os.environ.pop(n, None)
+            if v is not None:
+                os.environ[n] = v
+    check("PASAR_TOKEN_SECRET: 31 characters refused, 32 taken; PASAR_TOKEN_MAX_SECONDS and "
+          "PASAR_CORS_ORIGINS (a comma between, spaces about) read from the environment; the "
+          "secret in neither the settings' repr nor what they show",
+          (refused, taken) == ([31], [32]) and st.token_max_seconds == 600
+          and st.cors_origins == ("https://a.example", "https://b.example")
+          and st.token_secret == secret and secret not in repr(st)
+          and secret not in json.dumps(st.public(), default=str),
+          (refused, taken, st.token_max_seconds, st.cors_origins))
+    engine.dispose()
+
+
+def test_what_she_reads():
+    """What a customer's token is told of her conversation (v88, the
+    review): not a failed provider's own words, which name its endpoint and
+    may quote what it was sent, nor where her model is served from, nor the
+    system prompt -- in the answer, the stream, the events, and the answer
+    kept under her key. The storefront's key reads all of it. Her requests
+    are logged with her key's id and her own, never the token."""
+    print("what her token reads")
+    from pasarbench.service import tokens as T
+    from pasarbench.service.app import PROVIDER_FAILED
+    from pasarbench.service.observability import JsonFormatter
+    from sqlalchemy.exc import OperationalError
+    from pasarbench.service import runtime as R
+    from pasarbench.service.resilience import CircuitBreaker, Gates
+    engine, url = database("sqlite", "her_view")
+    app = make_app(engine, url, token_secret="s" * 40)
+    rt = app.state.runtime
+    inside = "10.20.0.7:8080/internal-gateway"
+    with client(app) as c:
+        h = tenant(c, "acme")
+        k = c.post("/v1/admin/tenants/acme/token-keys", headers=OP).json()
+        token = T.customer_token(k["token_key"], k["key_id"], "U002")
+        u2 = {"Authorization": f"Bearer {token}"}
+        opened = c.post("/v1/conversations", headers=u2, json={})
+        cid = opened.json()["conversation_id"]
+        theirs = c.get(f"/v1/conversations/{cid}", headers=h).json()
+        mine = [opened.json(), c.get(f"/v1/conversations/{cid}", headers=u2).json(),
+                c.get("/v1/conversations", headers=u2).json()["data"][0]]
+        check("her conversation's model settings without where it is served from (base_url, "
+              "extra_body) -- opened, read and listed; the storefront's with them",
+              all(set(x["provenance"]["model_settings"]) & {"base_url", "extra_body"} == set()
+                  for x in mine)
+              and {"base_url", "extra_body"} <= set(theirs["provenance"]["model_settings"]),
+              [x["provenance"]["model_settings"] for x in mine])
+
+        class Down:
+            name = model = "down"
+            reports_usage = True
+
+            def chat(self, messages, tools):
+                raise RuntimeError(f"HTTP 401 from http://{inside}/v1/chat/completions: "
+                                   '{"error": {"message": "Incorrect API key provided: '
+                                   'sk-proj-AbCd****wxyz"}, "organization": "org-INTERNAL"}')
+        real, gates = rt.registry.backend, rt.gates
+        rt.registry.backend = lambda spec: Down()
+        rt.gates = Gates(sleep=lambda s: None,
+                         breaker=lambda: CircuitBreaker(threshold=100, reset_s=60))
+        lines: list[str] = []
+        real_finish = R.Turn._finish
+
+        def answer_lost(self, *a, **kw):
+            real_finish(self, *a, **kw)
+            raise OperationalError("COMMIT", {}, ConnectionError("the server's answer was lost"))
+
+        class Grab(logging.Handler):
+            def emit(self, record):
+                lines.append(JsonFormatter().format(record))
+        lg = logging.getLogger("pasar")
+        grab, level, handlers = Grab(), lg.level, lg.handlers[:]
+        lg.handlers = [grab]                # only here: the run's own output stays quiet
+        lg.setLevel(logging.INFO)
+        try:
+            plain = c.post(f"/v1/conversations/{cid}/messages",
+                           headers={**u2, "Idempotency-Key": "q1"}, json={"content": "Hi"})
+            again = c.post(f"/v1/conversations/{cid}/messages",
+                           headers={**u2, "Idempotency-Key": "q1"}, json={"content": "Hi"})
+            streamed = c.post(f"/v1/conversations/{cid}/messages?stream=true", headers=u2,
+                              json={"content": "Hi"})
+            sk = {**u2, "Idempotency-Key": "s1"}
+            c.post(f"/v1/conversations/{cid}/messages?stream=true", headers=sk,
+                   json={"content": "Hi"})
+            s_again = c.post(f"/v1/conversations/{cid}/messages?stream=true", headers=sk,
+                             json={"content": "Hi"})
+            # The turn's end written and the database's answer lost: the key
+            # keeps the turn's answer once the database answers (v84) --
+            # as she is told it.
+            lost = []
+            for q, path in (("l1", ""), ("l2", "?stream=true")):
+                R.Turn._finish = answer_lost
+                try:
+                    cut = c.post(f"/v1/conversations/{cid}/messages{path}",
+                                 headers={**u2, "Idempotency-Key": q}, json={"content": "Hi"})
+                finally:
+                    R.Turn._finish = real_finish
+                settled = until(lambda: rt.unreleased() == 0, 15)
+                lost.append((cut, settled, c.post(f"/v1/conversations/{cid}/messages{path}",
+                                                  headers={**u2, "Idempotency-Key": q},
+                                                  json={"content": "Hi"})))
+            her_events = c.get(f"/v1/conversations/{cid}/events", headers=u2)
+        finally:
+            R.Turn._finish = real_finish
+            lg.handlers = handlers
+            lg.setLevel(level)
+            rt.registry.backend, rt.gates = real, gates
+        their_events = c.get(f"/v1/conversations/{cid}/events", headers=h).text
+        told = [plain.text, again.text, streamed.text, s_again.text, her_events.text,
+                *(x[2].text for x in lost)]
+
+        def answer(r):
+            """A turn's answer: the JSON, or a stream's turn.completed."""
+            if r.headers.get("content-type", "").startswith("text/event-stream"):
+                return json.loads(sse(r.text)[-1]["data"])
+            return r.json()
+        check("a provider that fails: her answer, its replay under her key, her stream and her "
+              "events say it did not answer, not its words -- its endpoint, what it quoted",
+              plain.json()["stop_reason"] == "provider_error"
+              and plain.json()["error"] == PROVIDER_FAILED
+              and again.headers.get("idempotent-replayed") == "true"
+              and s_again.headers.get("idempotent-replayed") == "true"
+              and answer(s_again)["error"] == PROVIDER_FAILED
+              and all(inside not in x and "sk-proj" not in x and "org-INTERNAL" not in x
+                      for x in told)
+              and her_events.json()[-1]["data"]["error"] == PROVIDER_FAILED
+              and any(e["type"] == "model.error" and e["data"]["error"] == PROVIDER_FAILED
+                      for e in her_events.json()),
+              [x[:300] for x in told if inside in x])
+        check("…the storefront's key reads the provider's words in the events, as before",
+              inside in their_events and "sk-proj" in their_events)
+        check("…nor once the database lost a turn's answer: the request 503 (an error frame, "
+              "streamed), and the retry under her key, once it answers, gets the turn back "
+              "as she is told it -- plain and streamed",
+              all((cut.status_code == 503 or "event: error" in cut.text) and settled
+                  and retry.status_code == 200
+                  and retry.headers.get("idempotent-replayed") == "true"
+                  and answer(retry)["error"] == PROVIDER_FAILED for cut, settled, retry in lost),
+              [(cut.status_code, settled, retry.status_code, retry.text[:200])
+               for cut, settled, retry in lost])
+        seen = [json.loads(x) for x in lines if '"request"' in x]
+        mine_logged = [x for x in seen if x.get("user_id") == "U002"]
+        check("her requests are logged with her key's id and her own, never the token",
+              mine_logged and all(x.get("key_id") == k["key_id"] for x in mine_logged)
+              and not any(token in x or token.split(".")[2] in x for x in lines),
+              seen[:2])
+        check("the system prompt is the storefront's: 403 to her token, 200 to its key",
+              c.get(f"/v1/conversations/{cid}/messages?include_system=true",
+                    headers=u2).status_code == 403
+              and c.get(f"/v1/conversations/{cid}/messages?include_system=true",
+                        headers=h).status_code == 200
+              and c.get(f"/v1/conversations/{cid}/messages", headers=u2).status_code == 200)
+        closed = c.post(f"/v1/conversations/{cid}/close", headers=u2).json()
+        check("…nor where her model is served from when she closes her conversation",
+              not set(closed["provenance"]["model_settings"]) & {"base_url", "extra_body"},
+              closed["provenance"])
+        check("events after the largest id there can be: 422, not a 500",
+              c.get(f"/v1/conversations/{cid}/events?after={2 ** 63}",
+                    headers=u2).status_code == 422
+              and c.get(f"/v1/conversations/{cid}/events?after={2 ** 63 - 1}",
+                        headers=u2).status_code == 200)
+    engine.dispose()
+
+
+def test_cors():
+    """A storefront's pages calling the API from her browser (v88): only
+    from the origins PASAR_CORS_ORIGINS names, never with cookies, and
+    never "*"."""
+    print("CORS")
+    from pasarbench.service.config import Settings
+    engine, url = database("sqlite", "cors")
+    shop = "https://shop.example"
+    ask = {"Origin": shop, "Access-Control-Request-Method": "POST",
+           "Access-Control-Request-Headers": "authorization,content-type,idempotency-key"}
+    app = make_app(engine, url, cors_origins=(shop,))
+    with client(app) as c:
+        h = tenant(c, "acme")
+        pre = c.options("/v1/conversations", headers=ask)
+        other = c.options("/v1/conversations", headers={**ask, "Origin": "https://evil.example"})
+        got = c.get("/v1/conversations", headers={**h, "Origin": shop})
+        check("a preflight from the storefront's origin: allowed, its headers too, no "
+              "credentials", pre.status_code == 200
+              and pre.headers.get("access-control-allow-origin") == shop
+              and "idempotency-key" in pre.headers.get("access-control-allow-headers", "").lower()
+              and "access-control-allow-credentials" not in pre.headers, dict(pre.headers))
+        check("…from another origin: not", other.status_code == 400
+              and "access-control-allow-origin" not in other.headers)
+        check("a request from it: its answer readable there, X-Request-ID exposed",
+              got.status_code == 200 and got.headers.get("access-control-allow-origin") == shop
+              and "x-request-id" in got.headers.get("access-control-expose-headers", "").lower())
+    plain = make_app(engine, url)
+    with client(plain) as c:
+        r = c.get("/v1/conversations", headers={**h, "Origin": shop})
+        pre = c.options("/v1/conversations", headers=ask)
+        check("no PASAR_CORS_ORIGINS: no browser of another origin reads an answer, and a "
+              "preflight is a method the route does not have (405)",
+              "access-control-allow-origin" not in r.headers and pre.status_code == 405
+              and "access-control-allow-origin" not in pre.headers, pre.status_code)
+    refused = []
+    for origins in (("*",), ("https://shop.example/",), ("shop.example",),
+                    ("https://shop.example/path",)):
+        try:
+            Settings(cors_origins=origins).validate()
+        except ValueError:
+            refused.append(origins[0])
+    Settings(cors_origins=("https://shop.example", "http://127.0.0.1:3000")).validate()
+    check("PASAR_CORS_ORIGINS names its origins as a browser sends them: not *, nor a path, "
+          "nor a host without its scheme", len(refused) == 4, refused)
     engine.dispose()
 
 
@@ -5330,6 +6310,7 @@ def test_stream_reading():
     # fails, its worker does not die with it.
     def garbled(*_a):
         raise json.JSONDecodeError("Expecting value", "{", 1)
+    real_streamed = lt.streamed_turn
     lt.streamed_turn, argv, out = garbled, sys.argv, os.path.join(TMP, "garbled.json")
     sys.argv = ["load_test.py", "--database-url", f"sqlite:///{TMP}/garbled.sqlite",
                 "--turns", "4", "--concurrency", "1", "--stream", "--json", out]
@@ -5344,6 +6325,25 @@ def test_stream_reading():
         counted = json.load(f).get("statuses")
     check("a frame the load test cannot read fails its turn, counted, and the run fails",
           rc not in (0, None) and counted == {"transport: JSONDecodeError": 4}, (rc, counted))
+
+    # --customer-tokens: each worker's turns on its customer's own token
+    # (v88), which it checks is one -- the tenant's ledger is not hers (403).
+    lt.streamed_turn = real_streamed
+    out = os.path.join(TMP, "tokens-load.json")
+    sys.argv = ["load_test.py", "--database-url", f"sqlite:///{TMP}/tokens-load.sqlite",
+                "--turns", "6", "--concurrency", "2", "--customer-tokens", "--json", out]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = lt.main()
+    except SystemExit as e:
+        rc = e.code
+    finally:
+        sys.argv = argv
+    with open(out) as f:
+        ran = json.load(f)
+    check("the load test's --customer-tokens: every turn on a customer's own token, and "
+          "each answered", rc in (0, None) and ran.get("customer_tokens") is True
+          and ran.get("statuses") == {"200": 6}, (rc, ran.get("statuses")))
 
 
 def test_stream_frames():
@@ -5389,7 +6389,7 @@ def test_stream_frames():
         rt = app.state.runtime
         begin = rt.abegin_turn
 
-        async def stand_in(tenant_id, cid):
+        async def stand_in(tenant_id, cid, who=None):
             turn = await begin(tenant_id, cid)
 
             class Saying:
@@ -5943,6 +6943,10 @@ def main() -> int:
         run(test_isolation)
         run(test_concurrency, "sqlite")
         run(test_api)
+        run(test_customer_tokens, "sqlite")
+        run(test_what_she_reads)
+        run(test_token_bounds)
+        run(test_cors)
         run(test_turn_control)
         run(test_limits_and_budgets)
         run(test_market)
@@ -5983,6 +6987,7 @@ def main() -> int:
             run(test_nul, "postgres")
             run(test_order, "postgres")
             run(test_postgres_api)
+            run(test_customer_tokens, "postgres")
             run(test_parity, "postgres")
             run(test_episodes, "postgres")
         check(f"every slice and conversation the suite's turns used from what was kept, and "

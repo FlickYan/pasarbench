@@ -34,14 +34,19 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
 - `pasarbench/service/models.py` — the model registry and backends; the
   provider's transport (`Transport.post`/`.stream`), the stream's reader
   (`_Events`) and folds (`_ChatStream`, `_MessagesStream`), the mock (v87).
+- `pasarbench/service/tokens.py` — a customer's own token (v88): HS256 JWTs a
+  storefront signs, each key derived from `PASAR_TOKEN_SECRET` and its
+  `token_keys` row (the database holds no key), `Tokens.verify` saying why it
+  refuses; `create_token_key`/`revoke_token_key`.
 - `pasarbench/service/config.py` — every `PASAR_*` setting.
 - `tests/test_service.py` — the service suite.
 - `scripts/load_test.py` — load test (`--statements`, `--db-latency-ms`,
   `--root`, `--concurrency`, `--turns`; `--stream` and `--provider FIRST,EACH`
-  for streamed turns on a stand-in provider, v87).
+  for streamed turns on a stand-in provider, v87; `--customer-tokens`: each
+  worker's turns on its customer's own token, v88).
 - `docs/SERVICE.md` — the service's design, its measurements by version, and
   the roadmap ("Not built yet, in the order they matter").
-- `docs/WHAT_FAILED.md` — numbered entries (latest: #76) of what went wrong and
+- `docs/WHAT_FAILED.md` — numbered entries (latest: #77) of what went wrong and
   how it was found and fixed.
 - `README.md` — status table, one row per area, with each version's line.
 
@@ -49,9 +54,9 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
 
 ```bash
 bash run_tests.sh                       # everything, as CI runs it
-python -m tests.test_service            # service suite: 195 checks on SQLite
+python -m tests.test_service            # service suite: 260 checks on SQLite
 PASAR_TEST_POSTGRES_URL=postgresql+psycopg://USER@HOST:PORT/DB \
-  python -m tests.test_service          # + 128 on PostgreSQL (the DB is wiped)
+  python -m tests.test_service          # + 172 on PostgreSQL (the DB is wiped)
 python scripts/load_test.py --database-url postgresql+psycopg://... \
   --turns 400 --concurrency 1 --statements --json out.json
 ```
@@ -71,7 +76,7 @@ path is long (macOS caps a socket path at 103 bytes) and connect over
 40 statements a turn instead of 15) and `pg_stat_statements.track_utility = on`;
 `CREATE EXTENSION pg_stat_statements` in the database the load test uses. On
 macOS the suite skips the profiler's checks (no per-thread CPU clocks) and
-SQLite shows 195 passed and 3 skipped (v87); the load test reads the server's CPU with
+SQLite shows 260 passed and 3 skipped (v88); the load test reads the server's CPU with
 `ps` and the machine's with `host_statistics`. Numbers measured here are not
 comparable with the earlier 2-vCPU Linux ones: measure the previous version
 again beside the new one (`--root` on a `git archive` of its commit).
@@ -120,6 +125,12 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   a tenant among others (#74, #75); for WRITE, as a custom and a generic plan.
 - Seeding a tenant ends with `ANALYZE` (WHAT_FAILED #74: plans on stale
   statistics).
+- A customer's token reaches her conversations alone (`_HERS`, in the
+  statements a request runs anyway: no statement more), and what it is told
+  is filtered where it leaves the API (`app.to_her`, `event_to_her`,
+  `conversation_to_her`): a field added to an answer, an event or a
+  conversation is checked for operator words — a provider's error, an
+  endpoint, a prompt — before her token can read it (#77).
 - Docs are written in the project's plain, measured voice: numbers measured,
   never estimated; what it does not do is stated too.
 
@@ -134,7 +145,7 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   those.
 - Ask before pushing, deleting, or anything that can't be undone.
 
-## Where it stands (v87, delivered 2026-12-04)
+## Where it stands (v88, delivered 2026-12-04)
 
 - v84: one statement a step on PostgreSQL (30.8 statements a turn, from 60.7).
 - v85: fewer reads a turn: slice in one statement, a read tool call as its
@@ -161,17 +172,34 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   server CPU +15 ms a turn at 1 client, +3.7 at 16; at 64 clients and a piece
   every 5 ms one process does 69 turns/s where v86 did 115 (documented, not
   fixed: roadmap item 7). Not streamed: unchanged.
-- Tests: SQLite 195 passed, 3 skipped; with PostgreSQL 323 passed, 0 failed,
-  2 skipped (both for the platform); pyflakes 42 (as v86). Review: two rounds,
-  each finding re-run by a verifier; mutants of the fixes all caught.
-- Not decided: httpcore imports a missing `sniffio` 4–7 times a provider call
-  (9–22 µs each, v86 too); adding the dependency is the user's call.
+- v88: a customer's own token. A storefront signs an HS256 JWT (`sub`, `aud`
+  "pasarbench", `exp` at most `PASAR_TOKEN_MAX_SECONDS`, `kid`) with a token
+  key the service derives from `PASAR_TOKEN_SECRET` and its `token_keys` row
+  (migration 0004, which also indexes a customer's conversations,
+  CONCURRENTLY); her client gets her conversations alone (another's 404),
+  opened on the model and market signed for; ledger, audit log and system
+  prompt 403; a failed provider's words and `base_url`/`extra_body` not shown
+  her (`app.to_her` and siblings); her Idempotency-Keys stored as
+  `\x1e{user}\x1f{key}`; 401 `invalid-token` with a `reason`; CORS opt-in
+  (`PASAR_CORS_ORIGINS`). Measured beside v87 on the Mac: unchanged on the
+  key (10.7 / 10.8 statements a turn, CPU 2.3 / 3.2 ms at 1 / 16 clients);
+  a token's turn the same statements as the key's, a token verified in 6 µs.
+  Three reviews (correctness, security, mutation): 13 defects fixed, 42
+  surviving mutants → 35 caught, 6 equivalent, 1 needing a test clock;
+  WHAT_FAILED #77.
+- Tests: SQLite 260 passed, 3 skipped; with PostgreSQL 432 passed, 0
+  failed, 2 skipped (both for the platform); pyflakes 42 (as v87).
+- Not decided (the user's call): adding `cryptography` for keys of which the
+  service keeps only the public half (Ed25519/ES256; its install was refused
+  by the permission check in v88, so tokens are HS256 with derived keys);
+  httpcore imports a missing `sniffio` 4–7 times a provider call (9–22 µs
+  each, since v86).
 
 ## Next
 
-v88 — **The customer's own identity** (roadmap item 1): the storefront asserts
-which customer a conversation is for; a signed customer token would bind the
-two. Before starting, read the roadmap in `docs/SERVICE.md` again (it is the
-source of truth for the order), and the v87 section's "What it does not do"
-(reads not paced, deltas not kept or shared between processes, Responses not
-streamed).
+v89 — **Retention and erasure** (roadmap item 1): a per-tenant retention
+period for what customers said, and an erase-a-customer path (the ledger and
+audit rows keep ids, not text). Before starting, read the roadmap in
+`docs/SERVICE.md` again (it is the source of truth for the order), and the
+v88 section's "What it does not do" (no limit a customer — roadmap item 2 —,
+no single-token revocation, HS256 shared keys).

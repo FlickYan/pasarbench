@@ -4,6 +4,12 @@
                                  [--daily-budget-usd 25]  a tenant, its world, its first key
     python -m pasarbench.service create-key acme         another key (shown once)
     python -m pasarbench.service revoke-key key_...
+    python -m pasarbench.service create-token-key acme   a key its storefront signs customers'
+                                 tokens with (v88; PASAR_TOKEN_SECRET set; shown once)
+    python -m pasarbench.service revoke-token-key tk_...
+    python -m pasarbench.service customer-token --key-id tk_... --user U002 [--seconds 600]
+                                 [--model M] [--market SG]  a token, signed as a storefront
+                                 would (the key from PASAR_TOKEN_KEY): for a try
     python -m pasarbench.service serve [--host 0.0.0.0] [--port 8000] [--workers N]
                                  N: PASAR_WORKERS, else 1 -- processes sharing the limits
     python -m pasarbench.service replay acme             re-run every tool call; exit 1 on a mismatch
@@ -67,6 +73,21 @@ def main(argv: list[str] | None = None) -> int:
     k.add_argument("tenant_id")
     r = sub.add_parser("revoke-key")
     r.add_argument("key_id")
+    tk = sub.add_parser("create-token-key", help="a key the tenant's storefront signs its "
+                                                  "customers' tokens with (v88)")
+    tk.add_argument("tenant_id")
+    rt = sub.add_parser("revoke-token-key")
+    rt.add_argument("key_id")
+    # No abbreviations: "--key pst_..." would be read as --key-id, and the
+    # key signed into the token's header and kept in the shell's history.
+    ct = sub.add_parser("customer-token", help="a customer's token, signed as her storefront "
+                                               "would, with the key in PASAR_TOKEN_KEY",
+                        allow_abbrev=False)
+    ct.add_argument("--key-id", required=True)
+    ct.add_argument("--user", required=True)
+    ct.add_argument("--seconds", type=float, default=600)
+    ct.add_argument("--model")
+    ct.add_argument("--market")
     s = sub.add_parser("serve")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8000)
@@ -88,6 +109,27 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--top", type=int, default=25)
     args = ap.parse_args(argv)
 
+    if args.cmd == "customer-token":
+        # The storefront's side: no database, no PASAR_TOKEN_SECRET -- the
+        # key it was given, from its environment, never from an argument
+        # (a shell's history would keep it).
+        from .tokens import KID, customer_token
+        import math
+        if not KID.fullmatch(args.key_id):
+            print("error: --key-id: the key's id, tk_ and 12 hex digits (the key itself "
+                  "goes in PASAR_TOKEN_KEY)", file=sys.stderr)
+            return 2
+        key = os.environ.get("PASAR_TOKEN_KEY", "").strip()
+        if not key:
+            print("error: set PASAR_TOKEN_KEY to the token key (pst_...)", file=sys.stderr)
+            return 2
+        if not (math.isfinite(args.seconds) and args.seconds > 0):
+            print("error: --seconds: a number of seconds, more than 0", file=sys.stderr)
+            return 2
+        extra = {k: v for k, v in (("model", args.model), ("market", args.market)) if v}
+        print(customer_token(key, args.key_id, args.user, args.seconds, **extra))
+        return 0
+
     if args.cmd == "profile":
         from .profiling import folded, merge, summarize
         profile = merge([json.loads(Path(f).read_text()) for f in args.files])
@@ -96,7 +138,11 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.folded).write_text(folded(profile))
         return 0
 
-    settings = Settings.from_env()
+    try:
+        settings = Settings.from_env()
+    except ValueError as e:                     # a setting that is not one: said in a line
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     url = args.database_url or settings.database_url
     _sqlite_dir(url)
 
@@ -149,6 +195,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "revoke-key":
             from .auth import revoke_key
             print("revoked" if revoke_key(engine, args.key_id) else "no live key by that id")
+        elif args.cmd == "create-token-key":
+            from .tokens import create_token_key
+            key_id, key = create_token_key(engine, settings.token_secret, args.tenant_id)
+            print(f"token key {key_id} -- shown once, keep it; its storefront signs its "
+                  f"customers' tokens with it (HS256, kid {key_id}):\n{key}")
+        elif args.cmd == "revoke-token-key":
+            from .tokens import revoke_token_key
+            print("revoked" if revoke_token_key(engine, args.key_id)
+                  else "no live token key by that id")
         elif args.cmd == "replay":
             from .replay import replay_tenant
             report = replay_tenant(engine, args.tenant_id)

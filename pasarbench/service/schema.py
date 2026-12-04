@@ -101,6 +101,21 @@ api_keys = Table(
     _tenant_fk("api_keys"),
 )
 
+# The keys a tenant's storefront signs its customers' tokens with (v88,
+# tokens.py). Not the key: what it is derived from, with the deployment's
+# PASAR_TOKEN_SECRET, which is not in the database -- a copy of the database
+# signs no token. The tenant is part of what it is derived from: a row moved
+# to another tenant derives another key, and its tokens are refused.
+token_keys = Table(
+    "token_keys", metadata,
+    Column("key_id", String(32), primary_key=True),
+    Column("tenant_id", String(64), nullable=False),
+    Column("salt", String(32), nullable=False),
+    _now(),
+    Column("revoked_at", DateTime(timezone=True)),
+    _tenant_fk("token_keys"),
+)
+
 # A tenant's ids for new rows (RET0001, REF0002, ...), one count for every
 # prefix as the benchmark's Database has, so a conversation on a fresh tenant
 # names what it creates exactly as the benchmark does. On SQLite this row is the
@@ -421,6 +436,11 @@ conversations = Table(
     _tenant_fk("conversations"),
 )
 Index("ix_conversations_tenant_created", conversations.c.tenant_id, conversations.c.created_at)
+# A customer's conversations, newest first: what her own token lists (v88),
+# and the storefront's ?user_id= -- not a scan of every conversation of her
+# tenant (the review of v88).
+Index("ix_conversations_tenant_user", conversations.c.tenant_id, conversations.c.user_id,
+      conversations.c.created_at)
 
 # What the model sees, in order: the system prompt, her turns, its replies and
 # tool calls, the tool results.

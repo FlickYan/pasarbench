@@ -54,6 +54,11 @@ services:
       # Server processes (uvicorn workers): they share the provider limits,
       # the tenants' buckets and the breakers through the database (v82).
       PASAR_WORKERS: ${PASAR_WORKERS:-1}
+      # Customers' own tokens (v88): the secret their keys are derived from,
+      # from the shell, the same on every process; off unless set. And the
+      # storefront's origins, whose pages may call the API from a browser.
+      PASAR_TOKEN_SECRET: ${PASAR_TOKEN_SECRET:-}
+      PASAR_CORS_ORIGINS: ${PASAR_CORS_ORIGINS:-}
       # Real models: each provider's key, from the shell, to that provider only.
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
