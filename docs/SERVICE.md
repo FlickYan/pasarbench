@@ -91,6 +91,15 @@ What holds it together, and how each claim is checked:
   server's CPU 9–11% less, and with the database 1.2 ms further off a turn
   in 25 ms where it took 33; on one customer every client writes for, as
   v85 ([below](#one-statement-a-write-v86)).
+- **Tokens as the model says them.** A turn asked for as a stream gets its
+  model's text as the provider streams it — a frame at most every 50 ms — and
+  the pieces are put back together as the whole answer was, so what is stored,
+  charged and replayed is what it was: on a stand-in provider whose turns take
+  1.6 s, the customer read the reply's first text at 1.01 s where it was
+  1.63, the turn ending when it did; a turn not asked for as a stream sends
+  what it sent before. Each piece costs the server CPU — 3.7 ms a turn more at
+  sixteen clients — and 64 streams of a fast provider are more than one
+  process reads in time ([below](#tokens-streamed-from-the-provider-v87)).
 
 An independent review of the service before release reported thirteen defects
 — a model's bad arguments could crash a turn, a key could be freed after its
@@ -121,11 +130,19 @@ checks, a deadlock answered as a failed call, a customer's contended writes
 each run three times, the statement's updates planned as scans of her tenant,
 new ids drawn by a call run again, a database error shown to the model as a
 tool's answer (v85's too), nine checks no test made — each fixed and tested
-before release, each test shown to fail with its defect put back (#75).
+before release, each test shown to fail with its defect put back (#75). The
+review of v87's streamed tokens reproduced eighteen, and twelve gaps in its
+tests that 41 mutants passed — a reply holding U+2028 failing its turn and,
+five times over, its provider's breaker, a stream cut short kept as the
+answer, a 200 that was not a stream an empty reply, an emoji in two halves
+failing the turn uncharged — and its second pass, over the fixes, eleven
+more, and 24 mutants its checks let pass; each fixed and tested before
+release but one, measured instead: 64 streams at once on a fast provider are
+more than one process reads in time (#76).
 
 ```
 pip install -r requirements-service.txt      # the benchmark itself still needs nothing
-python -m tests.test_service                 # 160 checks on SQLite; PASAR_TEST_POSTGRES_URL, 107 more
+python -m tests.test_service                 # 195 checks on SQLite; PASAR_TEST_POSTGRES_URL, 128 more
 python scripts/service_sweep.py --self-test  # the real-model kit on a stand-in provider: no key
 ```
 
@@ -232,6 +249,10 @@ Turn.arun ── txn: answer what a crash left unanswered; her message ───
   │             if the lease's counters say so: no reads, her message alone: v85)
   ├─▶ model call ··· awaited, outside any transaction, through the provider's gate:
   │     a slot (16 in flight) · retries with full jitter · circuit breaker
+  │     (a turn asked for as a stream: the call asked to stream, each piece of
+  │      its text as it comes ─────────────────────────────────────────▶ model.delta
+  │      an attempt that fails after saying some ──────────────────────▶ model.retracted
+  │      no row holds either: v87)
   │   txn: the ledger row (always) · counters + the lease renewed (one UPDATE)
   │        · the assistant message ──────────────────────────────────────▶ event model.call
   │        (on PostgreSQL one statement, no transaction of its own: v84)
@@ -265,8 +286,10 @@ Turn.arun ── txn: answer what a crash left unanswered; her message ───
   and while it has stopped answering, at once (v83)
 ```
 
-Every step commits before the next begins, and each event a stream sends is the
-row that step wrote. A heartbeat renews the turn's lease every third of it
+Every step commits before the next begins, and each event a stream sends with
+an id is the row that step wrote; the model's text as it is said (model.delta,
+model.retracted: v87) has no id, and its step's model.call holds what was
+kept. A heartbeat renews the turn's lease every third of it
 while the turn runs, however long one model call takes, and every write the turn
 makes checks that it still holds it: a turn that lost its lease writes nothing
 more. A process that dies mid-turn leaves a conversation whose
@@ -458,7 +481,13 @@ table below); a tampered row found.
   its own, started before the response is, so a client that drops the stream —
   or is gone before it starts — loses nothing: the turn runs to its end (a
   server stopping waits for it), and `GET .../events?after=<id>` returns every
-  event since.
+  event since. Between them, the model's text as it says it (v87):
+  `model.delta {step, attempt, text}` frames, at most one every 50 ms after an
+  attempt's first, and `model.retracted {step, attempt, chars}` when an
+  attempt that said some fails before the gate tries again — frames no row
+  holds, so with no id: a client keeps a step's text from the attempt its
+  `model.call` ends, and what a client that dropped the stream missed of it
+  is that `model.call`.
 - **Errors are RFC 9457 problem details** (`application/problem+json`), each
   kind its own `type` — `turn-in-progress`, `budget-exhausted`,
   `idempotency-key-reused`, `database-unavailable`, ... — so a client branches
@@ -527,6 +556,7 @@ runs it:
 | one statement a write (v86) | the statement whose lease is another's, or whose customer's world has moved, writes nothing — not her row, not the rows it changes or makes, not the ticket or the record, nor draws an event id — and says which; once both are as the call found them it writes all of it; a row of hers, or her own row, changed behind her write_seq ends it in its guard's error, nothing written; a value past its column refused, not cut; a write of hers in progress — the statement or the transaction — does not hold up opening a conversation of hers; a statement that waits for her lock, held by a write that then commits, writes nothing (no second 60% refund); two 60% refunds on two processes, the first written after the second: run again, and refused; eight 30% refunds at once on two processes: three paid, her writes numbered 1, 2, 3; a write on a slice kept from before another process's write draws no id on it and takes the next, in one statement; a deadlock (40P01) run again with the id it drew; a lease taken mid-call: 409 at once, one statement, one id; a write that loses on her world read anew sends her writes to the transaction for the while, then one statement again; the slice a write leaves kept — her world read once for a cancellation, a read, credit and a read; a change the store refuses recorded once, as refused, in a transaction, with the id the statement drew; the platform's own refusal sends no write; the database failing under a tool's own statement — its id, a catalog row — fails the call with no SQL shown to the model, 503 once it has stopped answering; the statement's UPDATEs key lookups, as sent and as cached (the generic plan), on a tenant among others; with `PASAR_SLICE_CACHE=0`, a row another system changes between the read and the write caught by the guard, and the call run again; a change to a table, a field or a key the statement does not write given to the transaction. Each check was shown to fail with the defect it guards against put back: 20 mutants, 20 caught (PostgreSQL) |
 | turns that wait | 24 turns at once on 4 worker threads, three model calls of 0.5 s each, done together in 1.7 s, not the 9 they would take a thread each; a running turn finishes in 0.6 s while every other handler's thread is held for three; a turn cancelled while it waits for a thread gives its slot back; the gate's slots shared by threads and coroutines, its retries the same from either |
 | limits a deployment shares | 16 calls at once shared out 6, 5 and 5, and given back by a process that leaves at once and by one that dies within three heartbeats; a limit resized under waiting threads and coroutines, and shrunk below the slots in use; a tenant's bucket for two processes refusing the 4th request where each process's own admitted 6, remembering a refusal until the time it gave, draining a bucket spent under a slower rate at the new one, two processes with different rates on one bucket admitting no more than the looser allows, 24 clients on 4 processes at 3,000 a second admitting no more than the limit, a full bucket whose time is ahead saying how far, and on a database not migrated counting alone, as v81 did; a stop held on a heartbeat that never ends going within its timeout, and no row written after it; a breaker opening in one process held open in the other and adopted once; a call not sent, nor sent again, once its provider's breaker is open, and not counted the provider's failure; two servers on one database refusing a tenant's 3rd request whichever it reaches; `auto` sharing on PostgreSQL, and on SQLite for `serve --workers 2`; a malformed `PASAR_WORKERS` stopping `serve` alone; on PostgreSQL, with heartbeats 30 s apart, a join, a leave and an opening heard at once, a listener whose session is ended listening again with nothing logged outside the service's lines, and the tables UNLOGGED — on both databases |
+| tokens streamed (v87) | a streamed answer put back together is what the backend's `parse()` reads of the whole one, for chat completions and Anthropic's messages, the shapes providers send among them (tool calls with no index or two under one, names repeated or split, usage in the choice or null, reasoning and thinking left out); the stream read as Server-Sent Events are at every size of piece from one byte to all of it (CR, LF, CRLF and no other line end — U+2028 raw ends none —, a byte order mark, blank data, a byte not UTF-8); an error in a stream the refusal the same error is as a status, retried alike; a stream that ends before its answer says why it stopped (`[DONE]` or not, mid-event or not) a dropped connection, retried, and one dropped after its answer whole kept; a provider that answers whole read as whole; an astral character sent as two escaped halves said and kept as one; through the service: the first text read while the provider still held the rest, no id on a delta, the pieces together the step's `model.call` and the reply, a failed attempt withdrawn before the next — every character it sent first —, frames run together at most every interval and each attempt's first at once, a cancelled or failed turn's waiting text sent before its end, U+2028 escaped in every frame, nothing of it logged, a model that does not stream and a call never made said to be neither, `first_token_ms` and its histogram; the provider's connection kept across an error in its stream; the load test's reader; on both databases. Each fix's defect was put back and its check failed: 16 mutants, 16 caught |
 | a model call's transport | the same request through urllib and httpx side by side — the body byte for byte, the key, the content type, the user agent — the same answer, three calls over one connection kept alive; the same failures (a 503 and a 400 word for word, retried and not; a timeout, a refused connection); a redirect followed nowhere, the key never reaching the host it names |
 | the profiler | against threads whose CPU is known: a long call charged 0.392 s of its 0.400, short bursts between waits 0.165 of 0.166, a thread waiting throughout nothing, and the stacks' sum the process's CPU; the endpoint is the operator's, runs one at a time (409), ends on DELETE; the CLI's summary and folded stacks |
 | schema | migration to head equals `schema.py`, 0003's shared tables included; down and up again; 0002 on a database that has tenants: each gets its sequence after its counter, and down again the counter takes the last value back |
@@ -1582,6 +1612,136 @@ What it does not do:
   not choose it.
 - **SQLite is as it was**: one writer, in process, no round trips to save.
 
+### Tokens streamed from the provider (v87)
+
+Through v86 a turn asked for as a stream sent each step as it was written: the
+model's reply reached the customer with its step's `model.call`, once the
+provider had said all of it. The backends asked for whole answers.
+
+v87 asks the provider to stream for a turn whose client is reading a stream,
+and only for one:
+
+1. **The request is the backend's own**, with `"stream": true` added (and, for
+   chat completions, `stream_options` asking for the usage at the end). A turn
+   not asked for as a stream sends the request it sent before, byte for byte.
+   OpenAI's chat completions and Anthropic's messages stream; the Responses
+   API does not.
+2. **The stream is read as Server-Sent Events are** (`models._Events`): from its
+   bytes, lines ending at CR, LF or CRLF and nowhere else — JSON may hold
+   U+2028 raw, and a reader that splits as `str.splitlines` does would cut a
+   line there (WHAT_FAILED #76).
+3. **It is put back together as the whole answer was** (`_ChatStream`,
+   `_MessagesStream`) and handed to the backend's own `parse()`: the same
+   message, tool calls and usage as the whole answer gives, so what is stored,
+   charged and replayed does not depend on how it came. It is an answer only
+   once it says why it stopped; a stream that ends before that is a dropped
+   connection, retried. An error the provider sends inside it is the refusal
+   the same error would have been as a status, retried alike.
+4. **Each piece of text is a `model.delta` frame**, the first of an attempt at
+   once and what follows run together into one at most every 50 ms
+   (`app.DELTA_SECONDS`). No row holds it, so it has no id. An attempt that
+   fails after saying some is withdrawn — `model.retracted`, with how many
+   characters — before the gate tries again: a client keeps a step's text from
+   the attempt its `model.call` ends. That `model.call` says it was streamed,
+   when its first text came (`first_token_ms`, and the histogram
+   `pasar_model_first_token_seconds`) and what was withdrawn: no statement
+   more.
+
+Measured on the same machine as v86 — an Apple M5, PostgreSQL 16.15, its
+desktop session running — 2026-12-04, v86 and v87 alternating. The streamed
+turns ran on the load test's stand-in provider (`--stream --provider`): the
+mock agent's answers, as OpenAI's chat completions, the first piece after
+300 ms and one every 20 ms after it — a turn's three steps take 1.6 s — so
+that what differs is how the reply comes, not the model. Three runs each (100
+turns at one client, 400 at sixteen), two with the database 1 ms further off
+(60 and 300 turns; the relay added 1.4–1.6 ms a round trip); median, and the
+range:
+
+| PostgreSQL, one process | v86 | v87 |
+|---|---|---|
+| ***A stream's turns, on the stand-in provider*** | | |
+| 1 client: the reply's first text, p50 / p95 / p99 (ms) | 1631 / 2104 / 2114 | 1011 / 1365 / 1380 |
+| … the turn, p50 / p95 / p99 (ms) | 1632 / 2105 / 2116 | 1632 / 2105 / 2113 |
+| … the server's CPU a turn (ms) | 24.1 (24.1–24.6) | 39.1 (38.5–39.6) |
+| 16 clients: the reply's first text, p50 / p95 / p99 (ms) | 1609 / 2092 / 2183 | 1000 / 1349 / 1494 |
+| … the turn, p50 / p95 / p99 (ms) | 1611 / 2094 / 2183 | 1607 / 2087 / 2205 |
+| … turns a second | 9.5 (9.5–9.6) | 9.5 (9.5–9.6) |
+| … the server's CPU a turn (ms) | 12.7 (11.7–13.2) | 16.4 (14.6–16.6) |
+| further off, 1 client: first text p50 / turn p50 (ms) | 1646 / 1648 | 1028 / 1649 |
+| further off, 16 clients: first text p50 / turn p50 (ms) | 1630 / 1633 | 1019 / 1629 |
+| … the server's CPU a turn, 1 and 16 clients (ms) | 28.0, 15.2 | 43.7, 20.8 |
+| a turn's statements, 1 and 16 clients | 13.1, 11.3 | 13.1, 11.2 |
+| ***Turns not streamed*** | | |
+| the stand-in, 16 clients: turns a second | 9.5 (9.5–9.5) | 9.5 (9.5–9.6) |
+| … the server's CPU a turn (ms) | 12.3 (12.3–12.3) | 12.2 (12.1–12.4) |
+| … the turn, p50 / p95 / p99 (ms) | 1613 / 2096 / 2198 | 1614 / 2094 / 2181 |
+| the mock, 1 client (2,000 turns): turns a second | 198.9 (197.2–199.5) | 198.6 (198.4–198.8) |
+| … the server's CPU a turn (ms) | 2.3 (2.2–2.3) | 2.3 (2.3–2.3) |
+| the mock, 16 clients: turns a second | 391.2 (387.9–399.8) | 387.3 (386.5–397.8) |
+| … the server's CPU a turn (ms) | 3.2 (3.2–3.3) | 3.2 (3.2–3.3) |
+| … a turn's statements | 10.8 | 10.8 |
+| ***64 clients, a piece every 5 ms*** (two runs of 3,840 turns) | | |
+| turns a second | 115.2 (113.9–116.6) | 69.4 (66.2–72.6) |
+| the reply's first text, p50 / p95 / p99 (ms) | 488 / 919 / 1481 | 550 / 1623 / 2072 |
+| the turn, p50 / p95 / p99 (ms) | 489 / 927 / 1481 | 722 / 1812 / 2263 |
+| the server's CPU a turn (ms) | 5.2 (5.1–5.2) | 9.9 (9.5–10.3) |
+
+The first text of v86 is its reply's `model.call`, at the end of the turn; the
+load test reads either (`--stream`).
+
+What it says:
+
+1. **The customer reads the reply 0.6 s sooner, the turn ending when it did.**
+   At the median, its first text came at 1.01 s where it came at 1.63, at one
+   client and at sixteen, and with the database further off — 0.62 s before
+   the turn's end, the time the stand-in takes to say its reply, which the
+   customer no longer waits for. The turn takes as long as it did: what is
+   stored waits for the whole answer, as before.
+2. **Each piece costs the server CPU**: 15.0 ms a turn more at one client
+   (39.1 where it was 24.1) and 3.7 more at sixteen (16.4 where it was 12.7):
+   the pieces read from the provider, and the frames sent. At sixteen clients
+   both versions answered as many turns a second: the stand-in's 1.6 s was
+   the limit, not the process.
+3. **At 64 clients and a piece every 5 ms, one process cannot read the
+   streams in time**: 69 turns a second where v86 answered 115, a turn at the
+   median in 722 ms where it took 489, its CPU 9.9 ms where it was 5.2 — and
+   the first text came no sooner at the median (550 ms, the two runs 397 and
+   702, against 488), later at the tail. The review measured 27–30 µs of CPU
+   a piece in httpx's read path alone (a whole answer is one read). That
+   stand-in sends 200 pieces a second a stream; a deployment streaming at
+   that rate needs more processes (`PASAR_WORKERS`) than one that does not.
+4. **A turn not asked for as a stream is as it was**: the same request to the
+   provider (a test compares them), the same CPU, throughput and latency
+   within the runs' range, on the mock and through the stand-in.
+5. **Nothing more to the database**: the same statements a turn in every
+   configuration; what a streamed step records is in its `model.call`.
+6. **Every request answered 200 and every run replayed identically.**
+
+What it does not do:
+
+- **OpenAI's Responses API is not streamed**: its turns come step by step as
+  before.
+- **The text said is not kept until its step's `model.call`**: a client that
+  drops the stream and reads `GET .../events?after=` gets the step, not its
+  pieces; and a stream shows the pieces of the process that runs the turn
+  only — there is no stream of them between processes.
+- **The reads are not paced**: every piece the provider sends is read as it
+  comes, whoever is reading the stream (above, 3). Reading a fast stream once
+  every frame interval, or streaming only so many calls at once, would read
+  fewer times; neither is built.
+- **What an attempt said before it failed is not charged**: the ledger charges
+  the calls that answered. The provider may bill the attempt.
+- **A lease lost mid-answer does not stop the provider's stream**: the call
+  runs to its end, its text is sent, and the turn ends 409 with nothing more
+  written.
+- **A chat stream that never says why it stopped is never an answer**: a
+  provider that sends no `finish_reason` would have every streamed call retried
+  and failed. Read after its last event: 0.25 s at most
+  (`models.DRAIN_SECONDS`), so that a connection is kept for the next call.
+- **httpcore tries to import `sniffio` on every lock it makes** — four to seven
+  times a provider call, 9–22 µs each, here and in v86 alike, for a module
+  that is not installed (the review measured it). It is not changed here.
+
 ### With a real model
 
 The load test runs the service's own mock agent, so that what it measures is
@@ -1764,27 +1924,32 @@ Built since this list was first written: ids without a tenant-wide lock
 (v79), a turn's CPU cut by three fifths (v80), turns that wait on their model
 without a thread (v81), one limit for the deployment (v82), a database that
 goes silent answered for (v83), one statement a step (v84), fewer reads
-a turn (v85), and one statement a write (v86; all above).
+a turn (v85), one statement a write (v86), and tokens streamed from the
+provider (v87; all above).
 
-1. **Tokens streamed from the provider.** Events are per step today; the
-   backends do not stream.
-2. **The customer's own identity.** The storefront asserts which customer a
+1. **The customer's own identity.** The storefront asserts which customer a
    conversation is for; the agent still verifies her digits per the policy. A
    signed customer token from the storefront would bind the two.
-3. **Retention and erasure.** Conversations hold what customers said; a
+2. **Retention and erasure.** Conversations hold what customers said; a
    per-tenant retention period and an erase-a-customer path (the ledger and
    audit rows keep ids, not text).
-4. **An outbox relay** that delivers tickets to a helpdesk with retries, rather
+3. **An outbox relay** that delivers tickets to a helpdesk with retries, rather
    than an endpoint a relay polls.
-5. **Prompt caching per conversation on providers that support a key**, and the
+4. **Prompt caching per conversation on providers that support a key**, and the
    policy's preload/JIT choice per tenant — both measured in the benchmark,
    neither wired here.
-6. **Prices by the hour.** DeepSeek's page has a peak and an off-peak rate
+5. **Prices by the hour.** DeepSeek's page has a peak and an off-peak rate
    (RUNBOOK 1y ran at the second); the price book holds one rate a model and a
    date, the peak, so a conversation run off-peak is charged above its bill.
    1z's figures are at the peak rate, whatever hour they ran in.
-7. **A share that follows the load.** A process's share of a provider's
+6. **A share that follows the load.** A process's share of a provider's
    limit is fixed by how many processes there are, not by their turns (v82):
    with clients spread unevenly, one process's turns wait for slots another
    leaves idle. Slots leased from the database and renewed with the heartbeat
    would let a busy process borrow them, at a statement a lease.
+7. **A stream read in fewer pieces.** A streamed call reads every piece its
+   provider sends as it comes (v87): at 64 streams of a piece every 5 ms, one
+   process answered 69 turns a second where it answered 115 not streaming.
+   Reading a stream once a frame interval after its first text, or streaming
+   only so many calls at once, would read fewer times; each costs a step up
+   to that interval, or some customers their early text.

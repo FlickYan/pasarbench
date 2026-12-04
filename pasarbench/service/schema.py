@@ -502,7 +502,9 @@ actions = Table(
                          ondelete="CASCADE", name="fk_actions_conversation_id_tool_calls"),
 )
 
-# Events a turn emits, in order (runtime.py): what an SSE stream sends, kept.
+# Events a turn emits, in order (runtime.py): what an SSE stream sends, kept --
+# all but the model's text as it comes (v87: model.delta, model.retracted),
+# which carries no id, and is its step's model.call's when it ends.
 events = Table(
     "events", metadata,
     Column("event_id", BigInteger().with_variant(Integer, "sqlite"), primary_key=True,

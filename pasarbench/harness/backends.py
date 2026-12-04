@@ -7,7 +7,9 @@ one class -- nothing in loop.py changes.
 
 Real HTTP is done with urllib so the harness itself stays dependency-free.
 Swap in the official SDKs later if you want retries and streaming; the
-interface is the same.
+interface is the same. (The agent service streams these backends' answers
+itself, v87: service/models.py asks for a stream and puts it back together
+as the whole answer each parse() here reads.)
 """
 
 from __future__ import annotations

@@ -20,8 +20,11 @@ A conversation turn: the customer's message in, the agent's reply out.
                                 it, and the customer gets a fallback reply rather
                                 than silence
 
-Every step commits before the next begins, and every event a stream sends is
-the row that step wrote. A process that dies mid-turn leaves a conversation
+Every step commits before the next begins, and every event a stream sends
+with an id is the row that step wrote. What a streamed turn's model says as
+it says it (v87) -- model.delta, and model.retracted for an attempt that
+failed after it -- has none: no row holds it, and its step's model.call holds
+the text it ends with. A process that dies mid-turn leaves a conversation
 whose last committed step is true: a tool call either ran and was recorded, or
 neither, and the next turn answers any call the crash left unanswered
 ("interrupted: this call was not run") before it starts.
@@ -765,6 +768,63 @@ def _aware(t: datetime) -> datetime:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
+class _Heard:
+    """What a streamed turn's model call has said so far (v87). Each piece of
+    its text is emitted as it comes -- model.delta {step, attempt, text}, a
+    frame no row holds -- and an attempt that fails after saying something is
+    withdrawn at once -- model.retracted {step, attempt, chars} -- before the
+    gate tries again or gives up: a client keeps a step's text from the
+    attempt its model.call ends, the one row that holds it. Nothing done here
+    raises into the gate, which would take it for the provider's failure."""
+
+    def __init__(self, turn: "Turn", emit: Emit, step: int, t0: float) -> None:
+        self.turn, self.emit, self.step, self.t0 = turn, emit, step, t0
+        self.attempts = 0
+        self.first: float | None = None     # seconds to the first piece of text, any attempt's
+        self.retracted = 0                  # characters said and withdrawn, this step
+
+    def _tell(self, kind: str, data: dict[str, Any]) -> None:
+        try:
+            self.emit({"type": kind, "turn": self.turn.number,
+                       "data": {"step": self.step, **data}})
+        except Exception:  # noqa: BLE001 -- a client's frame is never the provider's failure
+            log.exception("a streamed frame was not emitted",
+                          extra={"conversation_id": self.turn.cid})
+
+    async def attempt(self, backend: Any) -> Any:
+        """One try of the step's model call (the gate's to repeat)."""
+        self.attempts += 1
+        n, said = self.attempts, [0]
+
+        def on_delta(text: str) -> None:
+            text = storable(text)
+            if text:
+                if self.first is None:
+                    self.first = time.monotonic() - self.t0
+                said[0] += len(text)
+                self._tell("model.delta", {"attempt": n, "text": text})
+
+        try:
+            return await achat(backend, list(self.turn.messages), TOOL_SCHEMAS,
+                               on_delta=on_delta)
+        except BaseException:
+            if said[0]:
+                self.retracted += said[0]
+                self._tell("model.retracted", {"attempt": n, "chars": said[0]})
+            raise
+
+    def recorded(self, backend: Any) -> dict[str, Any]:
+        """What the step's event keeps of it, from a backend that streams:
+        that it was streamed, when its first text came, and how much of what
+        it said was withdrawn -- what the customer may have read, which no
+        message holds."""
+        if not getattr(backend, "streams", False) or not self.attempts:
+            return {}                       # (no call made: the breaker open, no slot)
+        return {"streamed": True,
+                **({"first_token_ms": int(self.first * 1000)} if self.first is not None else {}),
+                **({"retracted": self.retracted} if self.retracted else {})}
+
+
 class Turn:
     """One turn, admitted and holding its conversation's lease until arun()
     returns (or release() is called without running it)."""
@@ -840,10 +900,12 @@ class Turn:
         thread, the model's calls awaited on the event loop -- a turn waiting
         on its model holds no thread -- and the lease renewed by a task of its
         own. `emit` is called on the loop, with each event as its step
-        commits."""
+        commits. A turn given `emit` is streamed (v87): its model is asked to
+        stream too, where it can, and each piece of its text is emitted as it
+        comes (model.delta), a piece no row holds."""
         beat = asyncio.ensure_future(self._beat(keepalive))
         try:
-            return await self._arun(text, emit or (lambda _e: None))
+            return await self._arun(text, emit or (lambda _e: None), live=emit is not None)
         except BaseException as e:
             # Whatever it wrote, nothing of it is kept: the next turn reads.
             self.rt.histories.forget(self.cid)
@@ -879,7 +941,7 @@ class Turn:
                 else:
                     log.exception("lease heartbeat failed", extra={"conversation_id": self.cid})
 
-    async def _arun(self, text: str, emit: Emit) -> dict[str, Any]:
+    async def _arun(self, text: str, emit: Emit, live: bool = False) -> dict[str, Any]:
         rt, s, spec = self.rt, self.rt.settings, self.spec
         t0 = time.monotonic()
         thread = rt.in_thread
@@ -916,19 +978,22 @@ class Turn:
                 break
 
             t1 = time.monotonic()
+            heard = _Heard(self, emit, steps + 1, t1) if live else None
             try:
                 resp = await gate.acall(
-                    lambda: achat(backend, list(self.messages), TOOL_SCHEMAS))
+                    lambda: heard.attempt(backend) if heard else
+                    achat(backend, list(self.messages), TOOL_SCHEMAS))
             except (Overloaded, CircuitOpen) as e:
                 stop, error = "provider_unavailable", str(e)
             except Exception as e:  # noqa: BLE001 -- the provider's failure ends the turn, not the server
                 stop, error = "provider_error", f"{type(e).__name__}: {e}"[:500]
             seconds = time.monotonic() - t1
+            streamed = heard.recorded(backend) if heard else {}
             if stop is not None:
                 if rt.metrics:
                     rt.metrics.model_call(spec.provider, spec.model, seconds, 0, 0, 0, 0,
                                           outcome=stop)
-                emit(await thread(self._model_error, steps + 1, error, stop))
+                emit(await thread(self._model_error, steps + 1, error, stop, streamed))
                 break
 
             u, estimated = resp.usage, spec.api in ("mock", "scripted")
@@ -951,10 +1016,12 @@ class Turn:
             steps += 1
             msg = resp.as_message()
             lost, ev = await thread(self._step, steps, u, estimated, call_cost, seconds,
-                                    resp.served_model, msg, price)
+                                    resp.served_model, msg, price, streamed)
             if rt.metrics:
                 rt.metrics.model_call(spec.provider, spec.model, seconds, u.prompt_tokens,
                                       u.cached_tokens, u.completion_tokens, call_cost)
+                if heard and heard.first is not None:
+                    rt.metrics.first_token_seen(spec.provider, heard.first)
             if lost:
                 raise LeaseLost(f"conversation {self.cid}: the turn outlived its lease")
             emit(ev)
@@ -1095,21 +1162,23 @@ class Turn:
         with self.rt.engine.connect() as conn:
             return costs.spent_today(conn, self.tenant_id)
 
-    def _model_error(self, step: int, error: str | None, stop: str) -> dict:
+    def _model_error(self, step: int, error: str | None, stop: str,
+                     streamed: dict[str, Any] | None = None) -> dict:
         with transaction(self.rt.engine, write=True) as conn:
             self._as_holder(conn)
             return _event(conn, self.cid, self.number, "model.error",
-                          {"step": step, "error": error, "stop": stop})
+                          {"step": step, "error": error, "stop": stop, **(streamed or {})})
 
     def _step(self, step: int, u: Usage, estimated: bool, call_cost: int, seconds: float,
-              served_model: str | None, msg: Message, price: Price | None
-              ) -> tuple[bool, dict | None]:
+              served_model: str | None, msg: Message, price: Price | None,
+              streamed: dict[str, Any] | None = None) -> tuple[bool, dict | None]:
         """A model call recorded: the ledger row (always), the step's counters
-        and the lease renewed in one statement, the assistant's message."""
+        and the lease renewed in one statement, the assistant's message.
+        `streamed` (v87): what its event says of a call streamed to its turn."""
         spec, s = self.spec, self.rt.settings
         if self.rt.batched:
             return self._step_one(step, u, estimated, call_cost, seconds, served_model, msg,
-                                  price)
+                                  price, streamed)
         with transaction(self.rt.engine, write=True) as conn:
             # The money first: a call that was made is charged, whatever else happens.
             conn.execute(_Q_LEDGER, {
@@ -1139,11 +1208,11 @@ class Turn:
                 "prompt_tokens": u.prompt_tokens, "cached_tokens": u.cached_tokens,
                 "completion_tokens": u.completion_tokens, "estimated": estimated,
                 "cost_picousd": call_cost, "tool_calls": [tc.name for tc in msg.tool_calls],
-                **({"content": msg.content} if msg.content else {})})
+                **({"content": msg.content} if msg.content else {}), **(streamed or {})})
 
     def _step_one(self, step: int, u: Usage, estimated: bool, call_cost: int, seconds: float,
-                  served_model: str | None, msg: Message, price: Price | None
-                  ) -> tuple[bool, dict | None]:
+                  served_model: str | None, msg: Message, price: Price | None,
+                  streamed: dict[str, Any] | None = None) -> tuple[bool, dict | None]:
         """_step(), as one statement (PostgreSQL): the ledger row always, the
         rest only while the lease is the turn's."""
         spec = self.spec
@@ -1151,7 +1220,7 @@ class Turn:
                 "prompt_tokens": u.prompt_tokens, "cached_tokens": u.cached_tokens,
                 "completion_tokens": u.completion_tokens, "estimated": estimated,
                 "cost_picousd": call_cost, "tool_calls": [tc.name for tc in msg.tool_calls],
-                **({"content": msg.content} if msg.content else {})}
+                **({"content": msg.content} if msg.content else {}), **(streamed or {})}
         row = self.rt.alone(B.STEP, {
             "cid": self.cid, "owner": self.owner, "l_tenant": self.tenant_id,
             "l_turn": self.number, "l_step": step, "l_provider": spec.provider,

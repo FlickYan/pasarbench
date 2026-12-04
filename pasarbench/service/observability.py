@@ -44,6 +44,9 @@ class Metrics:
         self.turns_in_flight = Gauge("pasar_turns_in_flight", "Turns running now", registry=r)
         self.model_calls = Counter("pasar_model_calls_total", "Model calls",
                                    ["provider", "model", "outcome"], registry=r)
+        self.first_token = Histogram("pasar_model_first_token_seconds",
+                                     "Time to a streamed model call's first text (v87)",
+                                     ["provider"], buckets=LATENCY, registry=r)
         self.model_seconds = Histogram("pasar_model_call_seconds", "Model call latency",
                                        ["provider"], buckets=LATENCY, registry=r)
         self.tokens = Counter("pasar_model_tokens_total", "Model tokens",
@@ -106,6 +109,9 @@ class Metrics:
             self.tokens.labels(provider, model, "cached").inc(cached)
             self.tokens.labels(provider, model, "completion").inc(completion)
             self.cost.labels(provider, model).inc(cost)
+
+    def first_token_seen(self, provider: str, seconds: float) -> None:
+        self.first_token.labels(provider).observe(seconds)
 
     def tool_call(self, tool: str, outcome: str, is_write: bool, seconds: float,
                   attempts: int) -> None:

@@ -4020,6 +4020,1434 @@ def test_transport():
     servers[0].server_close()
 
 
+
+def test_streamed_tokens(kind: str = "sqlite"):
+    """A turn asked for as Server-Sent Events streams its model's text as the
+    model says it (v87): the provider asked to stream (chat completions,
+    Anthropic's messages), each piece of text a model.delta frame with no id
+    -- no row holds it -- before its step's model.call, and the pieces put
+    back together as the whole answer was: the backend's own parse() reads
+    them, the same message, tool calls and usage as a whole answer gives. An
+    attempt that fails after saying something is withdrawn (model.retracted)
+    before the gate tries again; a call that never answers is not charged.
+    A turn not asked for as a stream sends what it sent before."""
+    print(f"tokens streamed [{kind}]")
+    import asyncio
+    import contextlib
+    import http.server
+    import socket
+    from sqlalchemy import select
+    import pasarbench.service.app as A
+    from pasarbench.harness import backends as B
+    from pasarbench.harness.types import Message
+    from pasarbench.rescore import all_tasks
+    from pasarbench.service import schema as S
+    from pasarbench.service.models import STREAMED, MockAgent, Transport, _Unhalted, solutions
+    from pasarbench.service.observability import JsonFormatter
+    from pasarbench.service.resilience import is_transient
+    from pasarbench.service.store import transaction
+
+    reply = "Your order O1001 is on its way: it left the warehouse this morning."
+    script = [{"calls": [("verify_identity", {"user_id": "U001", "phone_last4": "6789"})]},
+              {"calls": [("get_order", {"order_id": "O1001"})]},
+              {"text": reply}]
+    knobs = {"drop": 0, "error": 0, "hold": None, "plan": script, "gap": 0.0, "first": 0.0,
+             "cut": 0, "refuse": 0, "jsonerr": 0, "raw": False, "reason": False,
+             "error_type": None, "cr": False}
+    bodies: list = []
+    sent_at: dict = {}              # step: when its first and its last text left the stand-in
+    conns: set = set()              # the stand-in's clients' (host, port): connections made
+    thought = "Let me think: she wants O1001."
+
+    def usage(pos):
+        return {"prompt_tokens": 100 + pos, "completion_tokens": 10 + pos,
+                "prompt_cache_hit_tokens": 40}
+
+    def chat_pieces(answer, pos, malformed=False, reason=False):
+        """An answer as chat completions streams it, and as it answers whole
+        (with reasoning first: DeepSeek's reasoning_content)."""
+        pieces, msg = [], {"role": "assistant", "content": answer.get("text")}
+        if reason:
+            msg["reasoning_content"] = thought
+            pieces += [{"choices": [{"index": 0, "delta": {"reasoning_content": part},
+                                     "finish_reason": None}]}
+                       for part in (thought[:14], thought[14:])]
+        for i in range(0, len(answer.get("text", "")), 6):
+            pieces.append({"choices": [{"index": 0, "delta": {"content": answer["text"][i:i + 6]},
+                                        "finish_reason": None}]})
+        calls = []
+        for j, (name, args) in enumerate(answer.get("calls", [])):
+            raw = json.dumps(args)[:-3] if malformed else json.dumps(args)
+            calls.append({"id": f"call_{pos}_{j}", "type": "function",
+                          "function": {"name": name, "arguments": raw}})
+            pieces.append({"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": j, "id": f"call_{pos}_{j}", "type": "function",
+                 "function": {"name": name, "arguments": ""}}]}, "finish_reason": None}]})
+            pieces += [{"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": j, "function": {"arguments": part}}]}, "finish_reason": None}]}
+                for part in (raw[:len(raw) // 2], raw[len(raw) // 2:])]
+        if calls:
+            msg["tool_calls"] = calls
+        finish = "tool_calls" if calls else "stop"
+        pieces.append({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                       "model": "standin-1"})
+        pieces.append({"choices": [], "usage": usage(pos), "model": "standin-1"})
+        whole = {"model": "standin-1", "usage": usage(pos),
+                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}]}
+        return [("", p) for p in pieces], whole
+
+    def messages_pieces(answer, pos, malformed=False, reason=False):
+        """An answer as Anthropic's messages streams it, and as it answers whole
+        (with thinking first: a thinking block, its signature)."""
+        u = {"input_tokens": 100 + pos, "cache_read_input_tokens": 30, "output_tokens": 1}
+        events = [("message_start", {"type": "message_start", "message": {
+            "id": "msg", "type": "message", "role": "assistant", "model": "standin-1",
+            "content": [], "stop_reason": None, "usage": u}})]
+        blocks = []
+        if reason:
+            blocks.append({"type": "thinking", "thinking": thought, "signature": "sig"})
+            events += [("content_block_start", {"type": "content_block_start", "index": 0,
+                                                "content_block": {"type": "thinking",
+                                                                  "thinking": "",
+                                                                  "signature": ""}}),
+                       ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                                "delta": {"type": "thinking_delta",
+                                                          "thinking": thought}}),
+                       ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                                "delta": {"type": "signature_delta",
+                                                          "signature": "sig"}}),
+                       ("content_block_stop", {"type": "content_block_stop", "index": 0})]
+        if answer.get("text"):
+            k = len(blocks)
+            blocks.append({"type": "text", "text": answer["text"]})
+            events.append(("content_block_start", {"type": "content_block_start", "index": k,
+                                                   "content_block": {"type": "text", "text": ""}}))
+            events += [("content_block_delta", {"type": "content_block_delta", "index": k,
+                                                "delta": {"type": "text_delta",
+                                                          "text": answer["text"][i:i + 6]}})
+                       for i in range(0, len(answer["text"]), 6)]
+            events.append(("content_block_stop", {"type": "content_block_stop", "index": k}))
+        for j, (name, args) in enumerate(answer.get("calls", []), start=len(blocks)):
+            raw = json.dumps(args)[:-3] if malformed else json.dumps(args)
+            blocks.append({"type": "tool_use", "id": f"toolu_{pos}_{j}", "name": name,
+                           "input": {"__malformed__": raw} if malformed else args})
+            events.append(("content_block_start", {"type": "content_block_start", "index": j,
+                                                   "content_block": {"type": "tool_use",
+                                                                     "id": f"toolu_{pos}_{j}",
+                                                                     "name": name, "input": {}}}))
+            events += [("content_block_delta", {"type": "content_block_delta", "index": j,
+                                                "delta": {"type": "input_json_delta",
+                                                          "partial_json": part}})
+                       for part in (raw[:len(raw) // 2], raw[len(raw) // 2:])]
+            events.append(("content_block_stop", {"type": "content_block_stop", "index": j}))
+        stop = "tool_use" if answer.get("calls") else "end_turn"
+        events += [("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop},
+                                      "usage": {"output_tokens": 10 + pos}}),
+                   ("message_stop", {"type": "message_stop"})]
+        whole = {"id": "msg", "type": "message", "role": "assistant", "model": "standin-1",
+                 "content": blocks, "stop_reason": stop,
+                 "usage": {**u, "output_tokens": 10 + pos}}
+        return events, whole
+
+    # What a streamed answer is put back together as is what parse() reads of
+    # the whole: text, tool calls whose arguments came in pieces, two of them,
+    # malformed arguments, usage with its cache; reasoning or thinking first,
+    # which is not the answer's and not said.
+    parity = {}
+    for api, pieces_of, backend in (
+            ("chat", chat_pieces, B.OpenAICompatBackend("m", "http://x", api_key="k")),
+            ("messages", messages_pieces, B.AnthropicBackend("m", base_url="http://x", api_key="k"))):
+        same = []
+        for answer, malformed, reason in (
+                (script[2], False, False), (script[0], False, False), (script[1], True, False),
+                ({"text": "two", "calls": script[0]["calls"] + script[1]["calls"]}, False,
+                 False), (script[2], False, True), (script[0], False, True)):
+            events, whole = pieces_of(answer, 7, malformed, reason)
+            folded = STREAMED[api]("http://x")
+            said = "".join(folded.feed(name, data) for name, data in events)
+            got, want = backend.parse(folded.whole()), backend.parse(whole)
+            same.append(got == want and said == (answer.get("text") or "")
+                        and folded.done and thought not in repr(got))
+        parity[api] = same
+    check("a streamed answer put back together is what the backend's parse() reads of the "
+          "whole one -- text, tool calls whose arguments came in pieces, two of them, "
+          "malformed arguments kept as malformed, usage and its cache, reasoning and "
+          "thinking left out and not said -- for chat completions and Anthropic's messages "
+          "alike", all(all(v) for v in parity.values()), parity)
+
+    class Provider(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_a):
+            pass
+
+        def chunk(self, data: bytes) -> None:
+            self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+            self.wfile.flush()
+
+        def event(self, text: str) -> None:
+            """An event, its lines ended by LF -- or by CR alone (knobs["cr"])."""
+            self.chunk((text.replace("\n", "\r") if knobs["cr"] else text).encode())
+
+        def refuse(self, code):
+            self.send_response(code)
+            if code == 302:
+                self.send_header("Location", "http://127.0.0.1:9/steal")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"no")
+
+        def whole_json(self, obj):
+            out = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            bodies.append((self.path, body))
+            conns.add(self.client_address)
+            if self.path.startswith(("/s503", "/s400", "/moved")):
+                self.refuse({"/s503": 503, "/s400": 400, "/moved": 302}[self.path[:6].rstrip("/")])
+                return
+            if knobs["refuse"] and body.get("stream"):
+                knobs["refuse"] -= 1
+                self.refuse(503)
+                return
+            plan = knobs["plan"]
+            msgs = body.get("messages") or []
+            # The customer's last message (Anthropic's tool results are a
+            # user's too, as lists), and the answers since: the step.
+            start = max(i for i, m in enumerate(msgs)
+                        if m["role"] == "user" and isinstance(m["content"], str))
+            pos = min(sum(1 for m in msgs[start:] if m["role"] == "assistant"), len(plan) - 1)
+            api = "messages" if self.path.endswith("/messages") else "chat"
+
+            def is_text(name, data):
+                if api == "messages":
+                    return name == "content_block_delta" and \
+                        data["delta"].get("type") == "text_delta"
+                choices = data.get("choices") or []
+                return bool(choices and (choices[0].get("delta") or {}).get("content"))
+            events, whole = (messages_pieces if api == "messages" else chat_pieces)(
+                plan[pos], pos, reason=knobs["reason"])
+            if knobs["jsonerr"]:
+                knobs["jsonerr"] -= 1           # a 200 that is an error, whole
+                self.whole_json({"error": {"type": "overloaded_error", "message": "busy"}})
+                return
+            if not body.get("stream") or self.path.startswith("/whole"):
+                self.whole_json(whole)          # (/whole: a provider that does not stream)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            dumps = (lambda d: json.dumps(d, ensure_ascii=False)) if knobs["raw"] else json.dumps
+            try:
+                if self.path.startswith("/trickle"):
+                    while True:                 # a byte at a time, never done
+                        self.chunk(b":\n")
+                        time.sleep(0.2)
+                if self.path.startswith("/drop"):
+                    self.chunk(b"data: {}\n\n")
+                    self.connection.shutdown(socket.SHUT_RDWR)   # mid-answer, gone
+                    return
+                text_seen = 0
+                for name, data in events:
+                    text = is_text(name, data)
+                    if text and not text_seen and knobs["first"]:
+                        time.sleep(knobs["first"])
+                    head = f"event: {name}\n" if name else ""
+                    self.event(f"{head}data: {dumps(data)}\n\n")
+                    if not text:
+                        continue
+                    text_seen += 1
+                    now = time.monotonic()
+                    sent_at[pos + 1] = [sent_at[pos + 1][0] if text_seen > 1 else now, now]
+                    if text_seen == 1 and knobs["hold"] is not None:
+                        knobs["hold"].wait(5)
+                        knobs["hold"] = None
+                    if knobs["gap"]:
+                        time.sleep(knobs["gap"])
+                    if text_seen == 2 and knobs["cut"]:
+                        knobs["cut"] -= 1
+                        self.chunk(b"")         # ended as a response ends, mid-answer
+                        return
+                    if text_seen == 2 and knobs["drop"]:
+                        knobs["drop"] -= 1
+                        self.connection.shutdown(socket.SHUT_RDWR)   # mid-answer, gone
+                        return
+                    if text_seen == 2 and knobs["error"]:
+                        knobs["error"] -= 1
+                        kind_ = knobs["error_type"] or (
+                            "api_error" if api == "messages" else "server_error")
+                        self.chunk(("event: error\n" if api == "messages" else "").encode()
+                                   + b"data: " + json.dumps({"type": "error", "error": {
+                                       "type": kind_, "message": "boom"}}).encode() + b"\n\n")
+                        self.chunk(b"")
+                        return
+                if api == "chat":
+                    self.event("data: [DONE]\n\n")
+                if self.path.startswith("/held"):
+                    time.sleep(3)               # the answer over, the response held open
+                self.chunk(b"")
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    server.handle_error = lambda *_a: None      # a client gone mid-response: not news here
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    try:
+        models = os.path.join(TMP, f"models-{kind}.json")
+        with open(models, "w") as f:
+            f.write(json.dumps([
+            {"name": "standin", "provider": "standin", "model": "standin-1", "api": "chat",
+             "base_url": f"http://127.0.0.1:{port}/v1"},
+            {"name": "standin-msg", "provider": "standin", "model": "standin-1", "api": "messages",
+             "base_url": f"http://127.0.0.1:{port}/v1"},
+            {"name": "standin-whole", "provider": "standin", "model": "standin-1", "api": "chat",
+             "base_url": f"http://127.0.0.1:{port}/whole/v1"},
+            {"name": "standin-held", "provider": "held", "model": "standin-1", "api": "chat",
+             "base_url": f"http://127.0.0.1:{port}/v1"}]))
+        engine, url = database(kind, "tokens")
+        with transaction(engine, write=True) as conn:
+            for provider in ("standin", "held"):
+                conn.execute(S.price_book.insert().values(
+                    price_id=f"{provider}:standin-1:2026-01-01", provider=provider,
+                    model="standin-1", input_microusd_per_mtok=0, cached_microusd_per_mtok=0,
+                    output_microusd_per_mtok=0, effective_from="2026-01-01",
+                    source="tests: the stand-in, free"))
+        app = make_app(engine, url, models=("mock", "standin", "standin-msg", "standin-whole",
+                                            "standin-held", "scripted:*"),
+                       models_file=models)
+
+        def frames_of(c, h, cid, text="where is my order O1001? digits 6789", on_frame=None,
+                      stamps=None, raw=None):
+            """The stream's frames: (id or None, event, data), as they came (and
+            when, and its bytes as they came: `stamps`, `raw`). A line ends at LF."""
+            out, frame, rest = [], {}, b""
+            with c.stream("POST", f"/v1/conversations/{cid}/messages?stream=true", headers=h,
+                          json={"content": text}) as s:
+                for chunk in s.iter_bytes():
+                    if raw is not None:
+                        raw.append(chunk)
+                    *lines, rest = (rest + chunk).split(b"\n")
+                    for line in (x.decode() for x in lines):
+                        if line.startswith("id: "):
+                            frame["id"] = int(line[4:])
+                        elif line.startswith("event: "):
+                            frame["event"] = line[7:]
+                        elif line.startswith("data: "):
+                            data = json.loads(line[6:]) if line[6:7] in "{[" else line[6:]
+                            out.append((frame.get("id"), frame.get("event"), data))
+                            frame = {}
+                            if stamps is not None:
+                                stamps.append(time.monotonic())
+                            if on_frame is not None and on_frame(out) is False:
+                                return out
+            return out
+
+        def said(frames, step, attempt=None):
+            return "".join(d["text"] for _i, e, d in frames if e == "model.delta"
+                           and d["step"] == step and (attempt is None or d["attempt"] == attempt))
+
+        def ledger(cid):
+            with engine.connect() as conn:
+                return [(r.step, r.prompt_tokens, r.cached_tokens, r.completion_tokens, r.estimated)
+                        for r in conn.execute(select(S.usage_ledger).where(
+                            S.usage_ledger.c.conversation_id == cid).order_by(S.usage_ledger.c.step))]
+
+        @contextlib.contextmanager
+        def logs_kept():
+            """Every line the service logs, at DEBUG, as its formatter writes it."""
+            lines: list = []
+
+            class Keep(logging.Handler):
+                def emit(self, record):
+                    lines.append(self.format(record))
+            keep, pasar = Keep(), logging.getLogger("pasar")
+            keep.setFormatter(JsonFormatter())
+            level, shown = pasar.level, [(x, x.level) for x in pasar.handlers]
+            for x, _l in shown:                 # what was shown is still all that is
+                x.setLevel(max(level, x.level))
+            pasar.addHandler(keep)
+            pasar.setLevel(logging.DEBUG)
+            try:
+                yield lines
+            finally:
+                pasar.removeHandler(keep)
+                pasar.setLevel(level)
+                for x, was in shown:
+                    x.setLevel(was)
+
+        def last(frames):
+            return frames[-1][2] if frames[-1:] and frames[-1][1] == "turn.completed" else {}
+
+        def step_call(frames, step=3):
+            return next((d for _i, e, d in frames if e == "model.call" and d["step"] == step), {})
+
+        with client(app) as c, logs_kept() as logged:
+            h = tenant(c, "acme")
+
+            def opened(model="standin"):
+                return c.post("/v1/conversations", headers=h,
+                              json={"user_id": "U001", "model": model}).json()["conversation_id"]
+
+            # The step's text reaches the client while the provider is still
+            # saying it: the stand-in holds the rest of its answer until the test
+            # has read the first piece -- a turn that did not stream would only
+            # send it with the step's model.call, after the whole answer.
+            cid = opened()
+            knobs["hold"] = threading.Event()
+            early = {}
+
+            def watch(out):
+                if "early" not in early and out[-1][1] == "model.delta":
+                    early["early"] = not any(e == "model.call" and d.get("step") == 3
+                                             for _i, e, d in out)
+                    knobs["hold"].set()
+            bodies.clear()
+            frames = frames_of(c, h, cid, on_frame=watch)
+            events = c.get(f"/v1/conversations/{cid}/events", headers=h).json()
+            ids = [i for i, _e, _d in frames if i is not None]
+            call3 = next((d for _i, e, d in frames if e == "model.call" and d["step"] == 3), {})
+            done = frames[-1][2] if frames[-1:] and frames[-1][1] == "turn.completed" else {}
+            deltas = [(i, d) for i, e, d in frames if e == "model.delta"]
+            streamed_bodies = [b for _p, b in bodies]
+            check(f"[{kind}] a turn asked for as a stream gets its model's text as the model says "
+                  f"it: the first piece read while the provider still held the rest, before the "
+                  f"step's model.call",
+                  early.get("early") is True and len(deltas) >= 1, (early, len(deltas)))
+            check(f"[{kind}] …each piece a model.delta with no id -- no row holds it -- the ids of "
+                  f"the rest those of GET /events, and the pieces together the step's model.call "
+                  f"and the turn's reply, the step's event saying when its first text came",
+                  all(i is None for i, _d in deltas) and ids == [e["id"] for e in events
+                                                                  if e["id"] >= ids[0]]
+                  and said(frames, 3) == call3.get("content") == done.get("reply") == reply
+                  and call3.get("streamed") is True and call3.get("first_token_ms", -1) >= 0
+                  and frames[:1] and frames[0][1] == "turn.started"
+                  and frames[-1][1] == "turn.completed",
+                  (said(frames, 3), call3, [x[1] for x in frames][:6]))
+            check(f"[{kind}] …its provider asked to stream (stream, and its usage at the end), "
+                  f"each step charged at the usage it reported, tool calls whose arguments came "
+                  f"in pieces run as asked",
+                  len(streamed_bodies) == 3 and all(b.get("stream") is True and b.get(
+                      "stream_options") == {"include_usage": True} for b in streamed_bodies)
+                  and ledger(cid) == [(1, 100, 40, 10, False), (2, 101, 40, 11, False),
+                                      (3, 102, 40, 12, False)]
+                  and [d.get("tool") for _i, e, d in frames if e == "tool.result"]
+                  == ["verify_identity", "get_order"]
+                  and all(d.get("ok") for _i, e, d in frames if e == "tool.result"),
+                  (ledger(cid), [sorted(b) for b in streamed_bodies]))
+
+            # A turn not asked for as a stream: the request it sent before.
+            cid2 = opened()
+            bodies.clear()
+            whole = c.post(f"/v1/conversations/{cid2}/messages", headers=h,
+                           json={"content": "where is my order O1001? digits 6789"}).json()
+            plain = [b for _p, b in bodies]
+            check(f"[{kind}] a turn not asked for as a stream sends what it sent before -- no "
+                  f"stream, the same body otherwise -- and gets the same answer",
+                  whole.get("reply") == reply and len(plain) == 3
+                  and all("stream" not in b and "stream_options" not in b for b in plain)
+                  and [{k: v for k, v in b.items() if k not in ("stream", "stream_options")}
+                       for b in streamed_bodies] == plain,
+                  (whole.get("reply"), [sorted(b) for b in plain]))
+
+            # An answer that breaks off mid-way: what it said is withdrawn, the
+            # gate tries again, and the step is charged once. Its second piece
+            # comes while the first's frame is still the newest (pieces 10 ms
+            # apart): it is sent before the withdrawal, and nothing of the attempt
+            # after it. What was said is counted in characters, not bytes.
+            reply_u = "Ihr Paket für O1001 ist unterwegs, schön verpackt."
+            cid3 = opened()
+            knobs.update(plan=script[:2] + [{"text": reply_u}], drop=1, gap=0.01)
+            try:
+                frames = frames_of(c, h, cid3)
+            finally:
+                knobs.update(plan=script, gap=0.0)
+            kinds = [(e, d.get("attempt")) for _i, e, d in frames if e in
+                     ("model.delta", "model.retracted") and d.get("step") == 3]
+            retracted = next((d for _i, e, d in frames if e == "model.retracted"), {})
+            call3 = step_call(frames)
+            at = kinds.index(("model.retracted", 1)) if ("model.retracted", 1) in kinds else 0
+            check(f"[{kind}] an answer that breaks off mid-way is withdrawn -- model.retracted for "
+                  f"its attempt, how many characters it had said, all of them sent before it -- "
+                  f"before the gate tries again; the step's text is the second attempt's, its "
+                  f"model.call keeping what was withdrawn, and it is charged once",
+                  kinds[:1] == [("model.delta", 1)] and at > 0
+                  and ("model.delta", 1) not in kinds[at:]
+                  and kinds[at + 1:][:1] == [("model.delta", 2)]
+                  and retracted.get("chars") == len(said(frames, 3, 1)) == 12
+                  and said(frames, 3, 1) == reply_u[:12]
+                  and said(frames, 3, 2) == reply_u == call3.get("content")
+                  and call3.get("retracted") == retracted.get("chars")
+                  and [x[0] for x in ledger(cid3)] == [1, 2, 3],
+                  (kinds[:8], retracted, call3.get("retracted"), ledger(cid3)))
+
+            # One that breaks off every time: each attempt withdrawn, the turn's
+            # fallback reply, the step's error keeping what was withdrawn, nothing
+            # charged for it. And a provider's error inside its stream is its
+            # refusal: retried as a 500 is.
+            cid4 = opened()
+            knobs["drop"] = 3
+            frames = frames_of(c, h, cid4)
+            errors = [d for _i, e, d in frames if e == "model.error"]
+            done = frames[-1][2] if frames[-1:] and frames[-1][1] == "turn.completed" else {}
+            withdrawn = [d for _i, e, d in frames if e == "model.retracted"]
+            cid5 = opened()
+            knobs["error"] = 1
+            frames5 = frames_of(c, h, cid5)
+            check(f"[{kind}] an answer that breaks off every time: each attempt withdrawn, the "
+                  f"step's model.error keeping all of it, the fallback reply, nothing charged for "
+                  f"the step; an error inside a provider's stream is its refusal, retried as a 500 "
+                  f"is, and the turn replies",
+                  [d["attempt"] for d in withdrawn] == [1, 2, 3] and len(errors) == 1
+                  and errors[0].get("retracted") == sum(d["chars"] for d in withdrawn)
+                  and done.get("fallback") is True and [x[0] for x in ledger(cid4)] == [1, 2]
+                  and any(e == "model.retracted" for _i, e, _d in frames5)
+                  and frames5[-1:] and frames5[-1][1] == "turn.completed"
+                  and frames5[-1][2].get("reply") == reply,
+                  (withdrawn, errors, done.get("fallback"), ledger(cid4),
+                   frames5[-1:], knobs))
+
+            # Anthropic's messages, streamed: the same turn, the same answer.
+            cid6 = opened("standin-msg")
+            bodies.clear()
+            frames = frames_of(c, h, cid6)
+            done = frames[-1][2] if frames[-1:] and frames[-1][1] == "turn.completed" else {}
+            check(f"[{kind}] Anthropic's messages stream too: the text as it comes, a tool's input "
+                  f"from its pieces, each step charged at its input, cache and output",
+                  said(frames, 3) == reply == done.get("reply")
+                  and all(b.get("stream") is True and "stream_options" not in b
+                          for _p, b in bodies)
+                  and ledger(cid6) == [(1, 130, 30, 10, False), (2, 131, 30, 11, False),
+                                       (3, 132, 30, 12, False)],
+                  (said(frames, 3), done.get("reply"), ledger(cid6)))
+
+            # A client that goes mid-answer: the turn runs to its end.
+            cid7 = opened()
+            knobs["hold"] = threading.Event()
+
+            def leave(out):
+                if out[-1][1] == "model.delta":
+                    knobs["hold"].set()
+                    return False                    # the client goes
+            frames_of(c, h, cid7, on_frame=leave)
+            finished = until(lambda: any(e["type"] == "turn.completed" for e in c.get(
+                f"/v1/conversations/{cid7}/events", headers=h).json()), 10)
+            again = c.post(f"/v1/conversations/{cid7}/messages", headers=h,
+                           json={"content": "thanks"})
+            check(f"[{kind}] a client that goes mid-answer: the turn runs to its end, and the "
+                  f"conversation takes the next",
+                  finished and again.status_code == 200, (finished, again.status_code))
+
+            # Each attempt's first text goes at once -- the next step's too --
+            # and what follows runs together into a frame at most every
+            # DELTA_SECONDS, sent as it goes, not held to the step's end: three
+            # steps that each say something, pieces 30 ms apart, frames at most
+            # every 0.2 s here.
+            talk = [{"text": "Let me look that up for you.", "calls": script[0]["calls"]},
+                    {"text": "Found it, one moment please.", "calls": script[1]["calls"]},
+                    {"text": reply}]
+            delta_was, A.DELTA_SECONDS = A.DELTA_SECONDS, 0.2
+            knobs.update(plan=talk, gap=0.03)
+            sent_at.clear()
+            stamps: list = []
+            try:
+                frames = frames_of(c, h, opened(), stamps=stamps)
+            finally:
+                A.DELTA_SECONDS = delta_was
+                knobs.update(plan=script, gap=0.0)
+            timed = [(t, e, d) for t, (_i, e, d) in zip(stamps, frames)]
+            firsts = {st: next((t for t, e, d in timed if e == "model.delta" and d["step"] == st),
+                               None) for st in (1, 2, 3)}
+            late = {st: round(firsts[st] - sent_at[st][0], 3)
+                    if firsts[st] is not None and st in sent_at else None for st in (1, 2, 3)}
+            third = [t for t, e, d in timed if e == "model.delta" and d["step"] == 3]
+            spread = third[-1] - third[0] if third else 0.0
+            contents = [d.get("content") for _t, e, d in timed if e == "model.call"]
+            check(f"[{kind}] each attempt's first text is sent at once, the next step's too; what "
+                  f"follows runs together into a frame at most every DELTA_SECONDS, sent as it "
+                  f"goes, not held to the step's end, in the order it was said",
+                  all(v is not None and v < 0.1 for v in late.values())
+                  and 2 <= len(third) <= spread / 0.2 + 2 and 3 in sent_at
+                  and third[1] < sent_at[3][1]
+                  and [said(frames, st) for st in (1, 2, 3)] == contents
+                  == [a["text"] for a in talk],
+                  (late, len(third), round(spread, 2), contents))
+
+            # A turn that fails after its step's text was said (its lease taken
+            # meanwhile): the text still waiting for its frame is sent before the
+            # error.
+            cid8, stolen = opened(), []
+            knobs["hold"] = threading.Event()
+
+            def steal(out):
+                if out[-1][1] == "model.delta" and not stolen:
+                    stolen.append(True)
+                    with transaction(engine, write=True) as conn:
+                        conn.execute(S.conversations.update().where(
+                            S.conversations.c.conversation_id == cid8).values(
+                            lease_owner="another"))
+                    knobs["hold"].set()
+            delta_was, A.DELTA_SECONDS = A.DELTA_SECONDS, 1.0
+            try:
+                frames = frames_of(c, h, cid8, on_frame=steal)
+            finally:
+                A.DELTA_SECONDS = delta_was
+                knobs["hold"] = None
+            check(f"[{kind}] a turn that fails after its text was said sends what was said "
+                  f"first, the error after it",
+                  frames[-1:] and frames[-1][1] == "error" and said(frames, 3) == reply
+                  and [e for _i, e, _d in frames].count("model.delta") >= 2,
+                  ([e for _i, e, _d in frames], said(frames, 3)))
+
+            # A call never made -- its provider's breaker open -- says nothing of
+            # a stream; nor does a turn on a model that does not stream (the
+            # scripted one): no model.delta, as before.
+            app.state.runtime.gates.get("held").breaker.hold(30)
+            frames = frames_of(c, h, opened("standin-held"))
+            error = next((d for _i, e, d in frames if e == "model.error"), {})
+            tid = sorted(solutions())[0]
+            task = all_tasks()[tid]
+            hs = tenant(c, "scripted", f"task:{tid}")
+            cid9 = c.post("/v1/conversations", headers=hs, json={
+                "user_id": task.user_id, "model": f"scripted:{tid}",
+                "market": task.market}).json()["conversation_id"]
+            scripted = frames_of(c, hs, cid9, text="hello")
+            check(f"[{kind}] a call never made (the breaker open) is not called streamed, and a "
+                  f"model that does not stream runs a streamed turn as before: no model.delta, "
+                  f"no streamed field",
+                  error.get("stop") == "provider_unavailable" and "streamed" not in error
+                  and last(scripted) and any(e == "model.call" for _i, e, _d in scripted)
+                  and not any(e in ("model.delta", "model.retracted") for _i, e, _d in scripted)
+                  and all("streamed" not in d for _i, e, d in scripted
+                          if e in ("model.call", "model.error")),
+                  (error, [e for _i, e, _d in scripted][:8]))
+
+            # Reasoning and thinking are not the answer's: not said, not kept.
+            knobs["reason"] = True
+            try:
+                reasoned = [frames_of(c, h, opened(m)) for m in ("standin", "standin-msg")]
+            finally:
+                knobs["reason"] = False
+            check(f"[{kind}] a model's reasoning (chat completions) or thinking (messages) is "
+                  f"neither said nor kept: the step's text is its answer's",
+                  all(said(f, 3) == reply == last(f).get("reply")
+                      and "Let me think" not in json.dumps(f) for f in reasoned),
+                  [said(f, 3)[:30] for f in reasoned])
+
+            # A step's first_token_ms is when its first text came: after the
+            # 0.3 s the provider waited to say it, before the call ended; the
+            # histogram counts it.
+            def first_token():
+                m = c.get("/metrics").text
+                return [next((float(x.split()[-1]) for x in m.splitlines()
+                              if x.startswith(f"pasar_model_first_token_seconds_{k}{{")
+                              and 'provider="standin"' in x), 0.0) for k in ("count", "sum")]
+            before = first_token()
+            knobs["first"] = 0.3
+            try:
+                call3 = step_call(frames_of(c, h, opened()))
+            finally:
+                knobs["first"] = 0.0
+            after = first_token()
+            check(f"[{kind}] first_token_ms is when the step's first text came (the provider "
+                  f"waited 0.3 s to say it), before its call ended, and "
+                  f"pasar_model_first_token_seconds counts it",
+                  300 <= call3.get("first_token_ms", -1) <= call3.get("latency_ms", 0)
+                  and call3.get("first_token_ms", 0) < 600
+                  and after[0] - before[0] == 1 and 0.3 <= after[1] - before[1] < 0.6,
+                  (call3.get("first_token_ms"), call3.get("latency_ms"), before, after))
+
+            # An attempt that fails before it says anything withdraws nothing.
+            knobs["refuse"] = 1
+            frames = frames_of(c, h, opened())
+            check(f"[{kind}] an attempt refused before it said anything withdraws nothing: no "
+                  f"model.retracted, no model.call saying it withdrew",
+                  knobs["refuse"] == 0 and last(frames).get("reply") == reply
+                  and not any(e == "model.retracted" for _i, e, _d in frames)
+                  and all("retracted" not in d for _i, e, d in frames if e == "model.call"),
+                  [e for _i, e, _d in frames])
+
+            # An astral character the provider sent as two escaped halves in two
+            # events is that character, said and kept; a NUL, and a half alone,
+            # U+FFFD in what is said as in what is kept; the step charged.
+            odd = "Hello\ud83d\ude00 there\x00, a lone \udc00 too."
+            cid10 = opened()
+            knobs["plan"] = script[:2] + [{"text": odd}]
+            try:
+                frames = frames_of(c, h, cid10)
+            finally:
+                knobs["plan"] = script
+            want = "Hello\U0001f600 there\ufffd, a lone \ufffd too."
+            check(f"[{kind}] an astral character sent as two escaped halves in two events is that "
+                  f"character, said and kept; a NUL and a half alone are U+FFFD in what is said "
+                  f"as in what is kept; the step is charged",
+                  said(frames, 3) == step_call(frames).get("content") == last(frames).get("reply")
+                  == want and [x[0] for x in ledger(cid10)] == [1, 2, 3],
+                  (said(frames, 3), last(frames).get("reply"), ledger(cid10)))
+
+            # U+2028, U+2029 and U+0085 raw in what the provider sends (JSON may
+            # hold them raw; a line split as str.splitlines splits ends there): the
+            # text whole, and the service's own frames carry them escaped.
+            seps = "Line one\u2028line two\u2029a para\x85the end."
+            raw: list = []
+            keyed, cid12 = {**h, "Idempotency-Key": f"seps-{kind}"}, opened()
+            knobs.update(plan=script[:2] + [{"text": seps}], raw=True)
+            try:
+                lines_ = [frames_of(c, keyed, cid12, raw=raw), frames_of(c, h, opened("standin-msg"))]
+                again = frames_of(c, keyed, cid12, raw=raw)       # replayed under its key
+            finally:
+                knobs.update(plan=script, raw=False)
+            sent = b"".join(raw)
+            check(f"[{kind}] text with U+2028, U+2029 or U+0085 raw in it streams whole, on chat "
+                  f"completions and messages, and the service's frames carry them escaped -- "
+                  f"the replay under the request's key too",
+                  all(said(f, 3) == seps == last(f).get("reply") for f in lines_)
+                  and last(again).get("reply") == seps
+                  and not any(x in sent for x in (b"\xe2\x80\xa8", b"\xe2\x80\xa9", b"\xc2\x85")),
+                  [said(f, 3) for f in lines_])
+
+            # Anthropic's errors in its stream: overloaded, a rate limit and its
+            # own error are tried again, a request it refuses is not.
+            outcome = {}
+            for error_type in ("overloaded_error", "rate_limit_error", "api_error",
+                               "invalid_request_error"):
+                knobs.update(error=1, error_type=error_type)
+                bodies.clear()
+                frames = frames_of(c, h, opened("standin-msg"))
+                outcome[error_type] = (len(bodies), last(frames).get("fallback"),
+                                       last(frames).get("reply") == reply,
+                                       any(e == "model.retracted" for _i, e, _d in frames))
+            knobs.update(error=0, error_type=None)
+            check(f"[{kind}] Anthropic's errors inside its stream: overloaded, a rate limit and its "
+                  f"own error tried again and the turn replies; a request it refuses not tried "
+                  f"again, the fallback reply",
+                  all(outcome[k] == (4, False, True, True)
+                      for k in ("overloaded_error", "rate_limit_error", "api_error"))
+                  and outcome["invalid_request_error"] == (3, True, False, True), outcome)
+
+            # A provider that answers a stream request whole is read as a whole
+            # answer; a 200 that is an error is its error (an overload: tried again).
+            cid11 = opened("standin-whole")
+            whole_ = frames_of(c, h, cid11)
+            knobs["jsonerr"] = 1
+            bodies.clear()
+            jsonerr = frames_of(c, h, opened())
+            asked_stream = len(bodies)
+            knobs["jsonerr"] = 1
+            plain_err = c.post(f"/v1/conversations/{opened()}/messages", headers=h,
+                               json={"content": "where is my order O1001? digits 6789"}).json()
+            check(f"[{kind}] a provider that answers a stream request whole is read as a whole "
+                  f"answer -- the same reply, charged at its usage, nothing said early -- and a "
+                  f"200 that is an error is its error, an overload tried again, in a turn not "
+                  f"streamed too",
+                  plain_err.get("reply") == reply and plain_err.get("fallback") is False and
+                  last(whole_).get("reply") == reply
+                  and not any(e == "model.delta" for _i, e, _d in whole_)
+                  and ledger(cid11) == [(1, 100, 40, 10, False), (2, 101, 40, 11, False),
+                                        (3, 102, 40, 12, False)]
+                  and knobs["jsonerr"] == 0 and asked_stream == 4
+                  and last(jsonerr).get("reply") == reply and last(jsonerr).get("fallback") is False,
+                  (last(whole_).get("reply"), ledger(cid11), last(jsonerr), asked_stream))
+
+            # A stream that ends as a response ends, mid-answer -- no finish, no
+            # [DONE], no message_stop -- is a dropped connection, not an answer.
+            cut = {}
+            for model in ("standin", "standin-msg"):
+                knobs["cut"] = 1
+                cidc = opened(model)
+                frames = frames_of(c, h, cidc)
+                cut[model] = (knobs["cut"], [d["attempt"] for _i, e, d in frames
+                                             if e == "model.retracted"],
+                              said(frames, 3, 2), last(frames).get("reply"),
+                              [x[0] for x in ledger(cidc)])
+            check(f"[{kind}] a stream that ends cleanly mid-answer (no finish, no [DONE], no "
+                  f"message_stop) is a dropped connection, not an answer: withdrawn, tried again, "
+                  f"the reply whole, charged once",
+                  all(v == (0, [1], reply, reply, [1, 2, 3]) for v in cut.values()), cut)
+
+            # What the model says is never logged: none of its text in any line,
+            # at DEBUG, through drops, errors and withdrawals.
+            asked = "where is my order O1001? digits 6789"
+            pieces = [x for text in (reply, reply_u) for x in
+                      (text[i:i + 6] for i in range(0, len(text), 6))
+                      if len(x.strip()) >= 4 and x not in asked]
+            check(f"[{kind}] what the model says is never logged, at DEBUG either: none of its text "
+                  f"in any line, through drops, errors and withdrawals",
+                  not any(x in line for x in pieces for line in logged),
+                  [line for line in logged if any(x in line for x in pieces)][:3])
+        engine.dispose()
+
+        if kind != "sqlite":
+            return
+
+        # What the transport makes of a stream that goes wrong: what post() makes
+        # of the same -- a refusal, retried or not as before; a redirect followed
+        # nowhere; a connection dropped mid-answer a connection reset; and a whole
+        # call held to its timeout, though each read comes in time.
+        t = Transport()
+        base = f"http://127.0.0.1:{port}"
+        msgs = [Message(role="user", content="hello")]
+
+        async def failure(path, timeout=5.0):
+            backend = B.OpenAICompatBackend("m", base + path, api_key="k")
+            url, payload, headers = backend.request(msgs, [])
+            t0 = time.monotonic()
+            try:
+                await t.stream(url, {**payload, "stream": True}, headers, lambda n, d: None,
+                               timeout=timeout)
+                return None, round(time.monotonic() - t0, 1)
+            except Exception as e:  # noqa: BLE001
+                return e, round(time.monotonic() - t0, 1)
+
+        async def all_of():
+            out = {p: await failure(p) for p in ("/s503", "/s400", "/moved", "/drop")}
+            # (bounded from outside too: a regression fails here, not hangs the suite)
+            out["/trickle"] = await asyncio.wait_for(failure("/trickle", timeout=1.0), 5)
+            await t.aclose()
+            return out
+
+        got = asyncio.run(all_of())
+        kinds = {p: (type(e).__name__ if e else None, is_transient(e) if e else None, s)
+                 for p, (e, s) in got.items()}
+        check("a stream that goes wrong fails as post() does: 503 retried, 400 not, a redirect "
+              "refused and followed nowhere, a connection dropped mid-answer a connection reset "
+              "(retried), and a provider that trickles a timeout at the call's time, though "
+              "each read came in time",
+              kinds["/s503"][:2] == ("RuntimeError", True) and "HTTP 503" in str(got["/s503"][0])
+              and kinds["/s400"][:2] == ("RuntimeError", False)
+              and kinds["/moved"][:2] == ("RuntimeError", False)
+              and "HTTP 302" in str(got["/moved"][0])
+              and not any(p.startswith("/steal") for p, _b in bodies)
+              and kinds["/drop"][:2] == ("ConnectionResetError", True)
+              and kinds["/trickle"][0] == "TimeoutError" and kinds["/trickle"][1]
+              and 0.9 <= kinds["/trickle"][2] < 2, kinds)
+
+        # A response read to its end keeps its connection: after a whole answer,
+        # and after an error the provider sent inside its stream (read on to the
+        # end, then raised). A response held open after its answer is not
+        # waited for. And a gateway whose plan limit was reached is not sent to.
+        async def kept_alive():
+            t2 = Transport()
+            chat = _Unhalted(B.OpenAICompatBackend("m", base + "/v1", api_key="k"), B, t2, "chat")
+            held = _Unhalted(B.OpenAICompatBackend("m", base + "/held/v1", api_key="k"), B, t2,
+                             "chat")
+            out = []
+            for error in (0, 1, 0, 0):
+                knobs["error"] = error
+                try:
+                    out.append((await chat.achat(msgs, [], on_delta=lambda _t: None)).content)
+                except Exception as e:  # noqa: BLE001
+                    out.append(f"{type(e).__name__}: {e}"[:40])
+            made = len(conns)
+            t0 = time.monotonic()
+            late = await held.achat(msgs, [], on_delta=lambda _t: None)
+            knobs["cr"] = True                      # its lines ended by CR alone
+            try:
+                late_cr = await held.achat(msgs, [], on_delta=lambda _t: None)
+            finally:
+                knobs["cr"] = False
+            took = time.monotonic() - t0
+            await t2.aclose()
+            return out, made, (late.content, late_cr.content), took
+
+        knobs["plan"] = [{"text": reply}]
+        conns.clear()
+        try:
+            out, made, late, took = asyncio.run(kept_alive())
+        finally:
+            knobs.update(plan=script, error=0)
+        B._HALTED[B._host(base)] = "the plan's limit"
+        bodies.clear()
+        try:
+            halted = asyncio.run(failure("/v1"))[0]
+        finally:
+            B._HALTED.pop(B._host(base), None)
+        check("a provider's connection is kept after a whole streamed answer and after an error "
+              "it sent inside its stream (read to its end first); a response held open after its "
+              "answer is not waited for, its lines ended by LF or by CR alone; a gateway whose "
+              "plan limit was reached is not sent to",
+              out[0] == out[2] == out[3] == reply and out[1].startswith("RuntimeError: HTTP 500")
+              and made == 1 and late == (reply, reply) and took < 2.0
+              and "not sent" in str(halted) and bodies == [],
+              (out, made, late, round(took, 2), str(halted)[:60]))
+    finally:
+        server.shutdown()
+        server.server_close()
+        engine.dispose()
+
+    # The mock streams too, its pieces its whole text, in about its latency.
+    agent, pieces = MockAgent(latency_ms=200), []
+
+    async def mock():
+        msgs_ = [Message(role="system", content="customer U001"),
+                 Message(role="user", content="hello")]
+        t0 = time.monotonic()
+        resp = await agent.achat(msgs_, [], on_delta=pieces.append)
+        return resp, time.monotonic() - t0, agent.respond(msgs_, [])
+
+    resp, took, whole = asyncio.run(mock())
+    check("the mock streams its text in pieces of about a token, together its whole answer, "
+          "in about its latency",
+          "".join(pieces) == resp.content == whole.content and len(pieces) > 3
+          and 0.15 < took < 0.4, (len(pieces), round(took, 2)))
+
+
+def test_stream_reading():
+    """What a provider's stream is read as (v87), piece by piece: the events
+    in its bytes, as Server-Sent Events are read wherever the bytes break;
+    the answer put back together, for the shapes providers send; an error
+    sent inside it, as the refusal the same error is before it; and the
+    mock's pieces and the load test's own reader."""
+    print("stream reading")
+    import asyncio
+    import contextlib
+    import dataclasses
+    import io
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+    import httpx
+    from pasarbench.harness import backends as B
+    from pasarbench.harness.types import Message
+    from pasarbench.service.models import (STREAMED, MockAgent, Transport, _Events, _in_stream,
+                                           _Unhalted)
+    from pasarbench.service.resilience import is_transient
+    from pasarbench.service.runtime import _Heard
+    from pasarbench.service.store import storable
+
+    # The events, wherever the bytes break: CRLF split in two, a character's
+    # bytes split, a byte order mark first, a comment, data with no space and
+    # with two, data on two lines (CRLF between them, CR after), data empty or
+    # blank, a byte that is not UTF-8, the last event with no blank line
+    # after it -- and U+2028, U+2029, U+0085 raw, which end no line.
+    text = "H\u00e9llo \U0001f600\u2028next\u2029para\x85end"
+    body = ("\ufeffdata:  x\r\n\r\n: a comment\r\ndata: "
+            + json.dumps({"t": text}, ensure_ascii=False)
+            + "\r\n\r\nevent: x\ndata:{\"t\": 1}\n\ndata: \n\ndata:  \n\ndata: a\r\ndata: b\r\r"
+            ).encode() + b'data: "\xff"\n\ndata: last'
+    want = [("", " x"), ("", json.dumps({"t": text}, ensure_ascii=False)), ("x", '{"t": 1}'),
+            ("", "a\nb"), ("", '"\ufffd"'), ("", "last")]
+
+    def events_of(size):
+        ev, out = _Events(), []
+        for i in range(0, len(body), size):
+            out += ev.feed(body[i:i + size])
+        return out + ev.end()
+    wrong = [n for n in range(1, len(body) + 1) if events_of(n) != want]
+    check("a provider's stream is read as Server-Sent Events are, wherever its bytes break: "
+          "lines end at CR, LF or CRLF and nowhere else (not at U+2028, U+2029, U+0085), a "
+          "byte order mark first is dropped, comments skipped, data after one space read, "
+          "on two lines joined, an event with blank data none, a byte not UTF-8 U+FFFD, the "
+          "last one kept",
+          not wrong, (wrong[:5], events_of(len(body))))
+
+    # Shapes providers send, put back together as their whole answer.
+    chat = B.OpenAICompatBackend("m", "http://x", api_key="k")
+    msgs_ = B.AnthropicBackend("m", base_url="http://x", api_key="k")
+
+    def fold(api, events):
+        folded = STREAMED[api]("http://x")
+        said = "".join(folded.feed(name, data) for name, data in events)
+        return folded, said
+
+    def c(delta=None, finish=None, **more):
+        return ("", {"choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}],
+                     **more})
+
+    def tc(**kw):
+        return {"tool_calls": [kw]}
+    verify = '{"user_id": "U001", "phone_last4": "6789"}'
+    order = '{"order_id": "O1001"}'
+    shapes = {
+        "no index, two calls in one piece": [c({"tool_calls": [
+            {"id": "a", "function": {"name": "verify_identity", "arguments": verify}},
+            {"id": "b", "function": {"name": "get_order", "arguments": order}}]})],
+        "no index, a call a piece": [
+            c(tc(id="a", function={"name": "verify_identity", "arguments": verify})),
+            c(tc(id="b", function={"name": "get_order", "arguments": order}))],
+        "no index, the open call's arguments": [
+            c(tc(id="a", function={"name": "verify_identity", "arguments": ""})),
+            c(tc(function={"arguments": verify[:9]})), c(tc(function={"arguments": verify[9:]})),
+            c(tc(id="b", function={"name": "get_order", "arguments": order}))],
+        "the name in every piece, and split": [
+            c(tc(index=0, id="a", function={"name": "verify_", "arguments": ""})),
+            c(tc(index=0, function={"name": "identity", "arguments": verify[:5]})),
+            c(tc(index=0, function={"name": "verify_identity", "arguments": verify[5:]})),
+            c(tc(index=1, id="b", function={"name": "get_order", "arguments": ""})),
+            c(tc(index=1, function={"name": "get_order", "arguments": order}))],
+        "the name split, said once": [
+            c(tc(index=0, id="a", function={"name": "verify_", "arguments": ""})),
+            c(tc(index=0, function={"name": "identity", "arguments": verify})),
+            c(tc(index=1, id="b", function={"name": "get_order", "arguments": order}))],
+        "one index, two ids": [
+            c(tc(index=0, id="a", function={"name": "verify_identity", "arguments": verify})),
+            c(tc(index=0, id="b", function={"name": "get_order", "arguments": ""})),
+            c(tc(index=0, function={"arguments": order}))],
+    }
+    calls_want = [("verify_identity", json.loads(verify)), ("get_order", json.loads(order))]
+    got_calls = {}
+    for label, events in shapes.items():
+        folded, _said = fold("chat", events + [c(finish="tool_calls")])
+        got_calls[label] = [(t.name, t.arguments) for t in chat.parse(folded.whole()).tool_calls]
+    usage = {"prompt_tokens": 19, "completion_tokens": 13}
+    moon, _ = fold("chat", [c({"content": "Hi"}), ("", {"choices": [
+        {"index": 0, "delta": {}, "finish_reason": "stop", "usage": usage}]})])
+    late, _ = fold("chat", [c({"content": "Hi"}), c(finish="stop"),
+                            ("", {"choices": [], "usage": usage}),
+                            ("", {"choices": [], "usage": None}), c(finish=None)])
+    unnamed, _ = fold("chat", [c(tc(index=0, id="", function={
+        "name": "get_order", "arguments": order})), c(finish="tool_calls")])
+    other, said_other = fold("chat", [("", {"choices": [
+        {"index": 1, "delta": {"content": "not this"}, "finish_reason": "stop"},
+        {"index": 0, "delta": {"content": "this"}, "finish_reason": None}]}), c(finish="stop")])
+    check("chat completions' shapes put back together: tool calls with no index (in one "
+          "piece, a piece each, an open call's arguments), a name repeated in every piece or "
+          "split, two calls under one index, a call whose id is empty; usage in the choice "
+          "(Moonshot), and kept past a usage of null; why it stopped kept past a later null; "
+          "a second choice not the answer's",
+          all(v == calls_want for v in got_calls.values())
+          and [(t.name, t.arguments) for t in chat.parse(unnamed.whole()).tool_calls]
+          == calls_want[1:]
+          and chat.parse(moon.whole()).usage.prompt_tokens == 19
+          and chat.parse(late.whole()).usage.completion_tokens == 13
+          and late.whole()["choices"][0]["finish_reason"] == "stop"
+          and said_other == "this" == chat.parse(other.whole()).content,
+          (got_calls, moon.usage, late.usage, said_other))
+
+    start = ("message_start", {"type": "message_start", "message": {
+        "id": "m", "type": "message", "role": "assistant", "model": "x", "content": [],
+        "stop_reason": None, "usage": {"input_tokens": 1320, "cache_read_input_tokens": 1000,
+                                       "output_tokens": 1}}})
+    anth, said_anth = fold("messages", [
+        start, ("content_block_start", {"type": "content_block_start", "index": 0,
+                                        "content_block": {"type": "text", "text": "Pesanan "}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                 "delta": {"type": "text_delta", "text": "O1001 dikirim."}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                           "usage": {"output_tokens": 77, "input_tokens": None,
+                                     "cache_read_input_tokens": None}}),
+        ("message_delta", {"type": "message_delta", "delta": {}, "usage": {}}),
+        ("message_stop", {"type": "message_stop"})])
+    resp = msgs_.parse(anth.whole())
+    check("Anthropic's shapes put back together: text a block starts with is said too; usage "
+          "a message_delta gives as null is the one message_start gave; why it stopped kept "
+          "past a later message_delta",
+          said_anth == "Pesanan O1001 dikirim." == resp.content
+          and (resp.usage.prompt_tokens, resp.usage.cached_tokens,
+               resp.usage.completion_tokens) == (2320, 1000, 77)
+          and anth.whole()["stop_reason"] == "end_turn" and anth.done and anth.over,
+          (said_anth, resp.usage, anth.whole().get("stop_reason")))
+
+    # An error sent inside a stream is the refusal the same error is as a
+    # status: retried, or not, alike -- by the status it names, or its kind.
+    table = [({"type": "requests", "code": "rate_limit_exceeded"}, 429), ({"code": 503}, 503),
+             ({"code": 429, "type": "x"}, 429), ({"type": "None", "code": "500"}, 500),
+             ({"type": "InternalServerError"}, 500), ({"type": "Overloaded"}, 529),
+             ({"type": "overloaded_error"}, 529), ({"type": "rate_limit_error"}, 429),
+             ({"type": "api_error"}, 500), ({"type": "server_error"}, 500),
+             ({"type": "timeout_error"}, 504), ({"type": "invalid_request_error"}, 400),
+             ({"status": 502}, 502), ({"code": True}, 400), ("plain words", 400),
+             ({"type": "context_length_exceeded"}, 400), ({"code": 1302, "type": "rate_limit_error"},
+                                                          429),
+             ({"type": "RateLimitError"}, 429), ({"code": "too_many_requests"}, 429),
+             ("upstream overloaded, try later", 529)]
+    mapped = {repr(e): str(_in_stream("http://x/v1", e)) for e, _c in table}
+    unlike = [(e, code, mapped[repr(e)][:9]) for e, code in table
+              if not mapped[repr(e)].startswith(f"HTTP {code} ")
+              or is_transient(_in_stream("http://x/v1", e))
+              != is_transient(B.refused("http://x/v1", code, b""))]
+
+    def raised(api, events):
+        try:
+            fold(api, events)
+        except Exception as e:  # noqa: BLE001
+            return str(e)[:8]
+    shapes_ = [raised("chat", [("", {"object": "error", "type": "server_error",
+                                     "message": "x"})]),
+               raised("chat", [("error", {"message": "upstream", "code": 503})]),
+               raised("chat", [("", {"error": "a string"})]),
+               raised("chat", [c({"content": "Hi"}), c(finish="error")]),
+               raised("messages", [start, ("error", {"type": "error", "error": {
+                   "type": "overloaded_error", "message": "x"}})]),
+               raised("chat", [("", "overloaded")]),
+               raised("messages", [start, ("", None)]),
+               raised("messages", [start, ("error", {"message": "busy", "code": 529})]),
+               raised("messages", [start, ("error", {"type": "invalid_request_error",
+                                                     "message": "x"})])]
+    check("an error a provider sends inside its stream is the refusal the same error is as "
+          "a status, retried alike: by the status it names, else by its kind (a rate limit, "
+          "an overload, a timeout, a server's own error), or its words; an error object at "
+          "the top, an error event whatever its data's type, an error as words, a value "
+          "not an object, finish_reason error, all refusals",
+          not unlike and shapes_ == ["HTTP 500", "HTTP 503", "HTTP 400", "HTTP 500",
+                                     "HTTP 529", "HTTP 529", "HTTP 400", "HTTP 529",
+                                     "HTTP 400"], (unlike, shapes_))
+
+    # What _Unhalted makes of a stream: one that ends before its answer is a
+    # dropped connection; an error event in words is a refusal; a whole
+    # answer (a provider that ignored "stream") is read as one; an astral
+    # character sent as two halves is put together before it is said, and a
+    # half left at the end said last.
+    class Told:
+        def __init__(self, events, whole=None, drop=False):
+            self.events, self.whole, self.drop = events, whole, drop
+
+        async def stream(self, url, payload, headers, on_event, timeout=120.0):
+            for name, data in self.events:
+                if on_event(name, data if isinstance(data, str) else json.dumps(data)):
+                    break
+            if self.drop:
+                raise ConnectionResetError("Connection reset: ReadError")
+            return self.whole
+
+        async def post(self, url, payload, headers, timeout=120.0):
+            return self.whole
+
+    def unhalted(api, events, whole=None, drop=False, stream=True):
+        inner = chat if api == "chat" else msgs_
+        pieces: list = []
+        try:
+            r = asyncio.run(_Unhalted(inner, B, Told(events, whole, drop), api).achat(
+                [Message(role="user", content="hi")], [],
+                on_delta=pieces.append if stream else None))
+            return r.content, pieces
+        except Exception as e:  # noqa: BLE001
+            return f"{type(e).__name__}: {e}"[:40], pieces
+    whole_answer = {"choices": [{"index": 0, "message": {"role": "assistant",
+                                                         "content": "whole"},
+                                 "finish_reason": "stop"}]}
+    cut_off = unhalted("chat", [c({"content": "Your order \ud83d"})])
+    worded = unhalted("messages", [start, ("error", "upstream overloaded, try later")])
+    was_whole = unhalted("chat", [], whole_answer)
+    err_whole = unhalted("chat", [], {"error": {"type": "overloaded_error"}})
+    halves = unhalted("chat", [c({"content": "Hi \ud83d"}), c({"content": "\ude00 x"}),
+                               c({"content": "bye \ud83d"}), c(finish="stop"),
+                               ("", "[DONE]"), c({"content": "after the end"})])
+    text_block = [("content_block_start", {"type": "content_block_start", "index": 0,
+                                           "content_block": {"type": "text", "text": "Hi"}}),
+                  ("content_block_stop", {"type": "content_block_stop", "index": 0})]
+    stop = ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                              "usage": {"output_tokens": 2}})
+    ends = {
+        "[DONE] alone": unhalted("chat", [c({"content": "Hi"}), ("", "[DONE]")]),
+        "a stop reason, no message_stop": unhalted("messages", [start] + text_block + [stop]),
+        "message_stop, no stop reason": unhalted("messages", [start] + text_block + [
+            ("message_stop", {"type": "message_stop"})]),
+        "dropped once whole": unhalted("chat", [c({"content": "Hi"}), c(finish="stop"),
+                                                ("", {"choices": [], "usage": usage})], drop=True),
+        "dropped before its usage": unhalted("chat", [c({"content": "Hi"}), c(finish="stop")],
+                                             drop=True),
+        "dropped once its stop said": unhalted("messages", [start] + text_block + [stop],
+                                               drop=True),
+        "a 200 error, not streamed": unhalted("chat", [], {"error": {"type": "overloaded_error"}},
+                                              stream=False),
+    }
+    check("a chat stream is an answer only once it says why it stopped ([DONE] alone is a "
+          "cut: a gateway sends it whatever happened); a message once it says why it stopped "
+          "or stops; a connection dropped once the answer and its usage were whole keeps the "
+          "answer, before them is retried; a 200 that is an error is its error, streamed or "
+          "not",
+          ends["[DONE] alone"][0].startswith("ConnectionResetError")
+          and ends["a stop reason, no message_stop"] == ("Hi", ["Hi"])
+          == ends["message_stop, no stop reason"] == ends["dropped once its stop said"]
+          and ends["dropped once whole"] == ("Hi", ["Hi"])
+          and ends["dropped before its usage"][0].startswith("ConnectionResetError")
+          and ends["a 200 error, not streamed"][0].startswith("RuntimeError: HTTP 529"), ends)
+    check("a stream that ends before its answer did is a dropped connection (retried), a half "
+          "it ended on not said; an error event in words a refusal, by its words; a whole "
+          "answer read as one; an astral character sent as two halves put together before it "
+          "is said, a half left at the end said last; nothing read after [DONE]",
+          cut_off[0].startswith("ConnectionResetError") and is_transient(
+              ConnectionResetError(cut_off[0].split(": ", 1)[1]))
+          and cut_off[1] == ["Your order "]
+          and worded[0].startswith("RuntimeError: HTTP 529")
+          and was_whole == ("whole", [])
+          and err_whole[0].startswith("RuntimeError: HTTP 529")
+          and [storable(x) for x in halves[1]] == ["Hi ", "\U0001f600 x", "bye ", "\ufffd"]
+          and storable(halves[0]) == "Hi \U0001f600 xbye \ufffd",
+          (cut_off, worded, was_whole, err_whole, halves))
+
+    # The transport itself, on a mock: what comes after the answer's end
+    # (the call's deadline, a dropped connection) loses nothing; a response
+    # that ends inside an event is a cut, retried; a media type is read in
+    # any case.
+    def mock_client(tail, ctype="text/event-stream"):
+        answer = [b'data: {"choices": [{"index": 0, "delta": {"content": "Hi"}, '
+                  b'"finish_reason": null}]}\n\n',
+                  b'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], '
+                  b'"usage": {"prompt_tokens": 3, "completion_tokens": 1}}\n\n']
+
+        async def body():
+            for part in answer[:1] if tail == "mid-event" else answer:
+                yield part
+            if tail == "deadline":
+                yield b"data: [DONE]\n\n"
+                await asyncio.sleep(1.0)
+            elif tail == "drop":
+                yield b"data: [DONE]\n\n"
+                raise httpx.ReadError("gone")
+            elif tail == "mid-event":
+                yield b'data: {"choices": [{"index": 0, "delta": {"cont'
+            else:
+                yield b"data: [DONE]\n\n"
+
+        def handle(_request):
+            return httpx.Response(200, headers={"content-type": ctype}, content=body())
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+    async def through(tail, ctype="text/event-stream", timeout=5.0):
+        t, said = Transport(), []
+        cl = mock_client(tail, ctype)
+        t._client = lambda: cl
+        stream_, t0 = t.stream, time.monotonic()
+        t.stream = lambda u, p, h, ev: stream_(u, p, h, ev, timeout=timeout)
+        try:
+            r = await _Unhalted(chat, B, t, "chat").achat([Message(role="user", content="hi")],
+                                                          [], on_delta=said.append)
+            out = (r.content, said)
+        except Exception as e:  # noqa: BLE001
+            out = (f"{type(e).__name__}: {e}"[:48], said)
+        finally:
+            await cl.aclose()
+        return out, round(time.monotonic() - t0, 2)
+    tails = {tail: asyncio.run(through(tail, timeout=0.15 if tail == "deadline" else 5.0))
+             for tail in ("deadline", "drop", "mid-event")}
+    tails["Text/Event-Stream"] = asyncio.run(through("", "Text/Event-Stream; charset=utf-8"))
+    check("what comes after a stream's answer -- the call's deadline, a dropped connection "
+          "-- loses nothing; a response that ends inside an event is a cut (retried), not "
+          "the provider's malformed answer; a media type in capitals is a stream",
+          tails["deadline"][0] == ("Hi", ["Hi"]) and tails["deadline"][1] < 0.5
+          and tails["drop"][0] == ("Hi", ["Hi"]) == tails["Text/Event-Stream"][0]
+          and tails["mid-event"][0][0].startswith("ConnectionResetError")
+          and is_transient(ConnectionResetError(tails["mid-event"][0][0].split(": ", 1)[1])),
+          tails)
+
+    # The backend decides: one that does not stream (the responses API, a
+    # harness backend) is called as before.
+    responses = _Unhalted(B.ResponsesBackend("m", base_url="http://x", api_key="k"), B, None,
+                          "responses")
+    check("the responses API is not streamed", responses.streams is False, responses.streams)
+
+    # A frame that cannot be emitted is never the provider's failure.
+    class Talker:
+        streams = True
+
+        async def achat(self, messages, tools, on_delta=None):
+            on_delta("hello")
+            return "answered"
+
+    def boom(_ev):
+        raise RuntimeError("the client's frame")
+    turn = SimpleNamespace(number=1, cid="cv", messages=[Message(role="user", content="hi")])
+    heard, quiet = _Heard(turn, boom, 1, time.monotonic()), logging.getLogger("pasar.runtime")
+    quiet.disabled = True                       # (it says so in the log: not news here)
+    try:
+        answered = asyncio.run(heard.attempt(Talker()))
+    except Exception as e:  # noqa: BLE001
+        answered = repr(e)
+    finally:
+        quiet.disabled = False
+    check("a streamed frame that cannot be emitted is not the provider's failure: the "
+          "call's answer stands", answered == "answered", answered)
+
+    # The mock: its first piece after half its latency, its last at about
+    # its latency, a one-piece answer done after all of it, the same pieces
+    # each time.
+    async def mock_pieces(agent, msgs__):
+        t0, out = time.monotonic(), []
+        await agent.achat(msgs__, [], on_delta=lambda p: out.append(
+            (round(time.monotonic() - t0, 3), p)))
+        return out, time.monotonic() - t0
+    msgs__ = [Message(role="system", content="customer U001"),
+              Message(role="user", content="hello")]
+    one, took1 = asyncio.run(mock_pieces(MockAgent(latency_ms=200), msgs__))
+    two, _ = asyncio.run(mock_pieces(MockAgent(latency_ms=200), msgs__))
+    short = MockAgent(latency_ms=200)
+    real = short.respond
+    short.respond = lambda m, t: dataclasses.replace(real(m, t), content="Hi")
+    single, took_single = asyncio.run(mock_pieces(short, msgs__))
+    check("the mock says its first piece after half its latency and its last at about its "
+          "latency, a one-piece answer done after all of it, the same pieces each time",
+          len(one) > 3 and 0.08 <= one[0][0] <= 0.14 and one[-1][0] >= 0.18 and took1 < 0.4
+          and [p for _t, p in one] == [p for _t, p in two]
+          and [p for _t, p in single] == ["Hi"] and 0.18 <= took_single < 0.4,
+          (one[:2], one[-1:], single, round(took1, 3)))
+
+    # The load test's reader (--stream): 200 only once turn.completed came;
+    # an error frame an error; the first text a model.delta's with text, or,
+    # from a server before v87, the model.call that carries content; a line
+    # that holds U+2028 raw still a line.
+    spec = importlib.util.spec_from_file_location(
+        "load_test", Path(__file__).resolve().parent.parent / "scripts" / "load_test.py")
+    lt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lt)
+
+    def frame(event, data):
+        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
+    done = frame("turn.completed", {"reply": "a\u2028b", "stop_reason": "replied",
+                                     "latency_ms": 5})
+    bodies = {
+        "v87": [frame("turn.started", {}), frame("model.delta", {"step": 1}),
+                frame("model.delta", {"step": 1, "text": "Hi"}),
+                frame("model.call", {"content": "Hi"}), done],
+        "v86": [frame("turn.started", {}), frame("model.call", {"step": 1}),
+                frame("model.call", {"step": 2, "content": "Hi"}), done],
+        "incomplete": [frame("turn.started", {}), frame("model.delta", {"text": "Hi"})],
+        "error": [frame("turn.started", {}), b"event: error\ndata: {}\n\n"],
+    }
+
+    def read(name):
+        def answer(_request):
+            def body():
+                for part in bodies[name]:
+                    time.sleep(0.03)
+                    yield part
+            return httpx.Response(200, content=body(),
+                                  headers={"content-type": "text/event-stream"})
+        with httpx.Client(transport=httpx.MockTransport(answer), base_url="http://x") as cl:
+            t0 = time.perf_counter()
+            got = lt.streamed_turn(cl, "cv", "hello", t0)
+            return got["status"], got["first_text"], got.get("body", {}).get("reply")
+    read_ = {name: read(name) for name in bodies}
+    check("the load test's reader counts a turn 200 only once turn.completed came, an error "
+          "frame an error; its first text a model.delta's with text, or a model.call's "
+          "content from a server before v87; a line holding U+2028 still one line",
+          read_["v87"][0] == 200 == read_["v86"][0] and read_["v87"][2] == "a\u2028b"
+          and 0.075 <= read_["v87"][1] < 0.3 and 0.075 <= read_["v86"][1] < 0.3
+          and read_["incomplete"][0] == "stream: incomplete"
+          and read_["error"][0] == "stream: error",
+          read_)
+
+    # A frame the load test cannot read is a failed turn, counted: the run
+    # fails, its worker does not die with it.
+    def garbled(*_a):
+        raise json.JSONDecodeError("Expecting value", "{", 1)
+    lt.streamed_turn, argv, out = garbled, sys.argv, os.path.join(TMP, "garbled.json")
+    sys.argv = ["load_test.py", "--database-url", f"sqlite:///{TMP}/garbled.sqlite",
+                "--turns", "4", "--concurrency", "1", "--stream", "--json", out]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = lt.main()
+    except SystemExit as e:
+        rc = e.code
+    finally:
+        sys.argv = argv
+    with open(out) as f:
+        counted = json.load(f).get("statuses")
+    check("a frame the load test cannot read fails its turn, counted, and the run fails",
+          rc not in (0, None) and counted == {"transport: JSONDecodeError": 4}, (rc, counted))
+
+
+def test_stream_frames():
+    """What a stream's frames are when the turn behind it does what a model
+    and a runtime rarely do on cue (v87): a turn whose text is still waiting
+    for its frame when it is cancelled, or fails, sends the text first; an
+    error frame carries U+2028, U+2029 and U+0085 escaped as every frame
+    does; each attempt's first text is sent at once, the next attempt's and
+    the next step's too. The turn is a stand-in that says what it is told."""
+    print("stream frames")
+    import asyncio
+    import pasarbench.service.app as A
+    from pasarbench.service import errors as E
+    engine, url = database("sqlite", "frames")
+    app = make_app(engine, url, models=("mock",))
+    told: list = []                     # what the next turn says and does
+
+    def frames(c, h, cid):
+        out, frame, rest, raw = [], {}, b"", []
+        t0 = time.monotonic()
+        with c.stream("POST", f"/v1/conversations/{cid}/messages?stream=true", headers=h,
+                      json={"content": "hi"}) as s_:
+            for chunk in s_.iter_bytes():
+                raw.append(chunk)
+                *lines, rest = (rest + chunk).split(b"\n")
+                for line in (x.decode() for x in lines):
+                    if line.startswith("event: "):
+                        frame["event"] = line[7:]
+                    elif line.startswith("data: "):
+                        out.append((time.monotonic() - t0, frame.get("event"),
+                                    json.loads(line[6:])))
+                        frame = {}
+        return out, b"".join(raw)
+
+    with client(app) as c:
+        h = tenant(c, "acme")
+
+        def opened():
+            return c.post("/v1/conversations", headers=h,
+                          json={"user_id": "U001", "model": "mock"}).json()["conversation_id"]
+        canned = c.post(f"/v1/conversations/{opened()}/messages", headers=h,
+                        json={"content": "hi"}).json()
+        rt = app.state.runtime
+        begin = rt.abegin_turn
+
+        async def stand_in(tenant_id, cid):
+            turn = await begin(tenant_id, cid)
+
+            class Saying:
+                async def arun(self, text, emit=None, keepalive=None):
+                    try:
+                        for op, *args in told:
+                            if op == "sleep":
+                                await asyncio.sleep(args[0])
+                            elif op == "delta":
+                                emit({"type": "model.delta", "turn": 1, "data": {
+                                    "step": args[0], "attempt": args[1], "text": args[2]}})
+                            elif op == "raise":
+                                raise args[0]
+                        return {**canned, "conversation_id": turn.cid}
+                    finally:
+                        turn.release()
+
+                def release(self):
+                    turn.release()
+            return Saying()
+        rt.abegin_turn = stand_in
+
+        def run(script, delta):
+            told[:] = script
+            was, A.DELTA_SECONDS = A.DELTA_SECONDS, delta
+            try:
+                return frames(c, h, opened())
+            finally:
+                A.DELTA_SECONDS = was
+
+        def texts(out):
+            return [d.get("text") for _t, e, d in out if e == "model.delta"]
+        try:
+            cancelled, _ = run([("delta", 1, 1, "one "), ("sleep", 0.01), ("delta", 1, 1, "two"),
+                                ("raise", asyncio.CancelledError())], 0.5)
+            seps = "bad x\u2028\u2029\x85y"
+            failed, raw = run([("delta", 1, 1, "one "), ("sleep", 0.01), ("delta", 1, 1, "two"),
+                               ("raise", E.BadRequest(seps))], 0.5)
+            attempts, _ = run([("delta", 1, 1, "a1 "), ("sleep", 0.02), ("delta", 1, 2, "a2 "),
+                               ("sleep", 0.02), ("delta", 2, 1, "s2 "), ("sleep", 0.3)], 0.2)
+        finally:
+            rt.abegin_turn = begin
+        late = [round(t - attempts[0][0], 3) for t, e, _d in attempts if e == "model.delta"]
+        check("a turn cancelled while its text waits for its frame sends that text before the "
+              "stream ends", "".join(texts(cancelled)) == "one two", cancelled)
+        check("a turn that fails while its text waits for its frame sends that text before "
+              "the error; the error frame carries U+2028, U+2029 and U+0085 escaped, as every "
+              "frame does",
+              "".join(texts(failed)) == "one two" and failed[-1:] and failed[-1][1] == "error"
+              and seps in json.dumps(failed[-1][2], ensure_ascii=False)
+              and not any(x in raw for x in (b"\xe2\x80\xa8", b"\xe2\x80\xa9", b"\xc2\x85")),
+              (failed, raw[-200:]))
+        check("each attempt's first text is sent at once -- the next attempt's and the next "
+              "step's too -- though the frame interval (here 0.2 s) has not passed",
+              texts(attempts) == ["a1 ", "a2 ", "s2 "] and len(late) == 3
+              and late[1] < 0.12 and late[2] < 0.15, (late, texts(attempts)))
+    engine.dispose()
+
 def test_bad_arguments(kind: str):
     """A model's arguments must never take a turn down (the review of v75):
     an amount of 1e400, a voucher of 0, a credit past what a column holds, a
@@ -4527,6 +5955,9 @@ def main() -> int:
         run(test_long_turns)
         run(test_waiting_turns)
         run(test_transport)
+        run(test_streamed_tokens, "sqlite")
+        run(test_stream_reading)
+        run(test_stream_frames)
         run(test_zero_usage_is_estimated)
         run(test_logs_hold_no_message)
         run(test_slices, "sqlite")
@@ -4545,6 +5976,7 @@ def main() -> int:
             run(test_one_statement_steps)
             run(test_kept)
             run(test_one_statement_writes)
+            run(test_streamed_tokens, "postgres")
             run(test_failures_keep_their_key, "postgres")
             run(test_shared_limits, "postgres")
             run(test_bad_arguments, "postgres")

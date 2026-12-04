@@ -45,7 +45,7 @@ import time
 import urllib.error
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..harness.types import Message, ModelResponse, ToolCall, Usage, approx_tokens
 
@@ -109,6 +109,15 @@ def solutions() -> dict[str, list]:
     return _SOLUTIONS
 
 
+# The mock's streamed pieces (v87): this many characters each, about a token
+# (approx_tokens counts four characters a token).
+CHUNK = 4
+
+# How long a stream is read on after its last event, or after the error it
+# sent (v87): long enough for the end of a response that ends at once, which
+# keeps its connection for the next call; no longer, for one held open.
+DRAIN_SECONDS = 0.25
+
 # urllib's own user agent, which every request of the benchmark's runs carried
 # unless its backend set one (a gateway's): the same here.
 URLLIB_AGENT = "Python-urllib/%d.%d" % sys.version_info[:2]
@@ -166,6 +175,76 @@ class Transport:
             raise refused(url, r.status_code, r.content)
         return json.loads(r.content.decode())
 
+    async def stream(self, url: str, payload: dict, headers: dict,
+                     on_event: Callable[[str, str], bool], timeout: float = 120.0) -> Any:
+        """post(), its answer read as Server-Sent Events as they come (v87):
+        each event's name and data to `on_event`, until it says the answer is
+        over (True). It fails as post() fails -- while it reads, too: a
+        connection dropped mid-answer is a connection reset, a read that
+        stalls a timeout -- and the whole call is held to `timeout`, not each
+        read: a provider that trickles is a timeout. What `on_event` raises (an
+        error the provider sent in the stream) is raised once the response has
+        ended, read on for DRAIN_SECONDS at most, as the rest of an answer is:
+        a response read to its end keeps its connection for the next call.
+
+        A 2xx answer that is not an event stream (a provider that ignored
+        "stream") is returned whole, as post() returns it."""
+        import anyio
+        import httpx
+
+        from ..harness.backends import refused, unsent
+        unsent(url)
+        body = json.dumps(payload).encode()
+        failed: BaseException | None = None
+        over = False                            # every event read: the rest is drained
+        try:
+            with anyio.fail_after(timeout):
+                # No timeout a read: fail_after holds the whole call to it.
+                async with self._client().stream(
+                        "POST", url, content=body, headers=headers,
+                        timeout=httpx.Timeout(timeout, read=None)) as r:
+                    if not 200 <= r.status_code < 300:
+                        raise refused(url, r.status_code, await r.aread())
+                    if "text/event-stream" not in r.headers.get("content-type", "").lower():
+                        return json.loads((await r.aread()).decode())
+                    events, chunks = _Events(), r.aiter_bytes()
+
+                    def told(got: list[tuple[str, str]], last: bool = False) -> bool:
+                        nonlocal failed
+                        for name, data in got:
+                            try:
+                                if on_event(name, data):
+                                    return True
+                            except ValueError as e:
+                                # The response ended inside its last event: cut, not malformed.
+                                failed = ConnectionResetError(
+                                    "Connection reset: the stream ended mid-event") if last else e
+                                return True
+                            except Exception as e:  # noqa: BLE001 -- raised once drained
+                                failed = e
+                                return True
+                        return False
+                    async for chunk in chunks:
+                        if told(events.feed(chunk)):
+                            break
+                    else:
+                        told(events.end(), last=True)
+                    over = True
+                    with anyio.move_on_after(DRAIN_SECONDS):
+                        async for _chunk in chunks:
+                            pass
+        except (TimeoutError, httpx.TimeoutException) as e:
+            if not over:
+                raise TimeoutError("timed out") from e
+        except httpx.ConnectError as e:
+            raise urllib.error.URLError(str(e) or type(e).__name__) from e
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as e:
+            if not over:
+                raise ConnectionResetError(f"Connection reset: {type(e).__name__}: {e}") from e
+        if failed is not None:
+            raise failed
+        return None
+
     async def aclose(self) -> None:
         """Close the clients of the running loop (at the server's shutdown)."""
         loop = asyncio.get_running_loop()
@@ -176,15 +255,265 @@ class Transport:
             await c.aclose()
 
 
-async def achat(backend: Any, messages: list[Message], tools: list[dict[str, Any]]
-                ) -> ModelResponse:
+class _Events:
+    """Server-Sent Events from the bytes of a response, as the specification
+    reads them (v87): lines end at CR, LF or CRLF and nowhere else -- not at
+    U+2028, U+2029 or U+0085, which JSON may hold raw and str.splitlines (and
+    httpx's iter_lines) would cut a line at -- a line ended by a CR is read at
+    once (an LF next is its CRLF's), a byte order mark first is dropped, a
+    comment is skipped, and an event whose data is blank is not one. An event
+    not ended by a blank line when the response ends is still an event
+    (end())."""
+
+    def __init__(self) -> None:
+        self.parts: list[bytes] = []        # a line not ended yet, as it came
+        self.first, self.cr = True, False   # (cr: the last byte read ended a line, a CR)
+        self.event, self.data = "", []
+
+    def feed(self, chunk: bytes) -> list[tuple[str, str]]:
+        if self.first:
+            head = b"".join(self.parts) + chunk
+            if len(head) < 3 and b"\xef\xbb\xbf".startswith(head):
+                self.parts = [head]
+                return []
+            self.first, self.parts = False, []
+            chunk = head[3:] if head.startswith(b"\xef\xbb\xbf") else head
+        if self.cr and chunk[:1] == b"\n":
+            chunk = chunk[1:]               # the LF of a CRLF whose CR was read
+        self.cr = False
+        if b"\n" not in chunk and b"\r" not in chunk:
+            if chunk:
+                self.parts.append(chunk)    # (a long line in many pieces: joined once)
+            return []
+        lines = (b"".join(self.parts) + chunk).splitlines(keepends=True)
+        self.parts = [lines.pop()] if not lines[-1].endswith((b"\n", b"\r")) else []
+        self.cr = chunk.endswith(b"\r")
+        out: list[tuple[str, str]] = []
+        for raw in lines:
+            self._line(raw.rstrip(b"\r\n").decode(errors="replace"), out)
+        return out
+
+    def end(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for raw in b"".join(self.parts).splitlines():
+            self._line(raw.decode(errors="replace"), out)
+        self.parts = []
+        self._line("", out)
+        return out
+
+    def _line(self, line: str, out: list[tuple[str, str]]) -> None:
+        if line == "":
+            data = "\n".join(self.data)
+            if data.strip():
+                out.append((self.event, data))
+            self.event, self.data = "", []
+        elif line.startswith("data:"):
+            self.data.append(line[6:] if line[5:6] == " " else line[5:])
+        elif line.startswith("event:"):
+            self.event = line[6:].strip()
+
+
+def _paired(text: str, held: list[str]) -> str:
+    """A piece of text with a high surrogate it ended on held back for the
+    next (held[0]): a provider that sends an astral character as two escaped
+    halves in two events has it put together, not sent as two halves."""
+    text = held[0] + text
+    held[0] = ""
+    if text and "\ud800" <= text[-1] <= "\udbff":
+        held[0], text = text[-1], text[:-1]
+    return text
+
+
+async def achat(backend: Any, messages: list[Message], tools: list[dict[str, Any]],
+                on_delta: Callable[[str], None] | None = None) -> ModelResponse:
     """A model call as a coroutine: the backend's own if it has one, else its
-    chat() in a worker thread (a backend written for the harness, or a test's)."""
+    chat() in a worker thread (a backend written for the harness, or a test's).
+    `on_delta` (v87): each piece of the answer's text as it comes, from a
+    backend that streams (`streams`); from any other, none."""
     own = getattr(backend, "achat", None)
     if own is not None:
+        if on_delta is not None and getattr(backend, "streams", False):
+            return await own(messages, tools, on_delta=on_delta)
         return await own(messages, tools)
     import anyio.to_thread
     return await anyio.to_thread.run_sync(backend.chat, messages, tools)
+
+
+def _status(x: Any) -> int | None:
+    """An HTTP status an error carries as its code (429, "503"), or None."""
+    if isinstance(x, str) and x.strip().isdigit():
+        x = int(x)
+    return x if type(x) is int and 400 <= x <= 599 else None
+
+
+def _in_stream(url: str, error: Any) -> RuntimeError:
+    """A provider's error sent inside a stream, after its 200: as the refusal
+    the same error would have been before it (backends.refused), so that the
+    gate retries what it retries -- the status the error names as its code,
+    or by its type and code (an error in words, by its words): overloaded
+    529, a rate limit 429, a timeout 504, a server's own error 500, anything
+    else 400."""
+    from ..harness.backends import refused
+    words = ""
+    if not isinstance(error, dict):
+        words, error = str(error), {"message": str(error)}
+    code = _status(error.get("code")) or _status(error.get("status"))
+    if code is None:
+        kind = f"{error.get('type') or ''} {error.get('code') or ''} {words}".lower()
+        code = (529 if "overload" in kind else
+                429 if any(k in kind for k in ("rate_limit", "ratelimit", "too_many")) else
+                504 if "timeout" in kind else
+                500 if any(k in kind for k in ("api_error", "server_error", "internal")) else 400)
+    return refused(url, code, json.dumps({"error": error}).encode())
+
+
+class _ChatStream:
+    """OpenAI's chat completions, streamed (v87): the answer as parse() reads
+    it whole -- its text, each tool call by its index (its id and name from
+    its first piece, its arguments joined; a piece with no index the open
+    call's, and one that names another id than its index's call another
+    call), why it stopped, the usage of its last chunk (asked for:
+    stream_options; or of its choice, as Moonshot sends it) -- and each piece
+    of text as it comes. Reasoning text is not the answer's, as parse() does
+    not read it. It is over at [DONE], and done only once its choice says why
+    it stopped: a stream that ends before that, [DONE] or not (a gateway may
+    send it whatever happened upstream), is a dropped connection, not an
+    answer."""
+
+    def __init__(self, url: str) -> None:
+        self.url, self.text, self.calls = url, [], {}
+        self.keys: dict = {}                # a piece's index: the call it goes to
+        self.finish = self.usage = self.model = self.last = None
+        self.done = self.over = False
+
+    @staticmethod
+    def payload(payload: dict) -> dict:
+        return {**payload, "stream": True, "stream_options": {"include_usage": True}}
+
+    def feed(self, _event: str, data: Any) -> str:
+        if not isinstance(data, dict):
+            raise _in_stream(self.url, data)
+        if data.get("error"):
+            raise _in_stream(self.url, data["error"])
+        if data.get("object") == "error" or _event == "error":
+            raise _in_stream(self.url, data)
+        self.model = data.get("model") or self.model
+        self.usage = data.get("usage") or self.usage
+        text = ""
+        for choice in data.get("choices") or ():
+            if choice.get("index", 0) != 0:
+                continue
+            self.usage = choice.get("usage") or self.usage
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                self.text.append(delta["content"])
+                text += delta["content"]
+            for tc in delta.get("tool_calls") or ():
+                i = tc.get("index")
+                key = self.last if i is None else self.keys.get(i, i)
+                held = self.calls.get(key) if key is not None else None
+                if key is None or held is not None and tc.get("id") and \
+                        held["id"] and held["id"] != tc["id"]:
+                    key = max(self.calls, default=-1) + 1       # another call
+                if i is not None:
+                    self.keys[i] = key
+                self.last = key
+                call = self.calls.setdefault(key, {
+                    "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if tc.get("id"):
+                    call["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name") and fn["name"] != call["function"]["name"]:
+                    call["function"]["name"] += fn["name"]
+                call["function"]["arguments"] += fn.get("arguments") or ""
+            if choice.get("finish_reason"):
+                if choice["finish_reason"] == "error":
+                    raise _in_stream(self.url, {"code": 500, "message": "finish_reason: error"})
+                self.finish, self.done = choice["finish_reason"], True
+        return text
+
+    def end(self) -> None:
+        self.over = True
+
+    def finished(self) -> bool:
+        """Done, and its usage in hand: nothing more is needed of it."""
+        return self.done and self.usage is not None
+
+    def whole(self) -> dict:
+        message: dict[str, Any] = {"role": "assistant", "content": "".join(self.text) or None}
+        if self.calls:
+            message["tool_calls"] = [self.calls[i] for i in sorted(self.calls)]
+        out: dict[str, Any] = {"model": self.model, "choices": [
+            {"index": 0, "message": message, "finish_reason": self.finish}]}
+        if self.usage is not None:
+            out["usage"] = self.usage
+        return out
+
+
+class _MessagesStream:
+    """Anthropic's messages, streamed (v87): the message message_start opens,
+    its blocks as their deltas build them -- text joined, a tool's input from
+    its JSON pieces (malformed: as the chat backend keeps malformed
+    arguments) -- and why it stopped and what it used, from message_delta.
+    Thinking is not the answer's, as parse() does not read it. It is over at
+    message_stop, and done once it says why it stopped: a stream that ends
+    before that is a dropped connection, not an answer."""
+
+    def __init__(self, url: str) -> None:
+        self.url, self.message, self.blocks, self.json = url, {}, {}, {}
+        self.done = self.over = False
+
+    @staticmethod
+    def payload(payload: dict) -> dict:
+        return {**payload, "stream": True}
+
+    def feed(self, event: str, data: Any) -> str:
+        if not isinstance(data, dict):
+            raise _in_stream(self.url, data)
+        kind = data.get("type") or event
+        if kind == "error" or event == "error":
+            raise _in_stream(self.url, data.get("error") or data)
+        if kind == "message_start":
+            self.message = dict(data.get("message") or {})
+        elif kind == "content_block_start":
+            block = self.blocks[data["index"]] = dict(data.get("content_block") or {})
+            if block.get("type") == "text":
+                return block.get("text") or ""
+        elif kind == "content_block_delta":
+            block, delta = self.blocks.setdefault(data["index"], {}), data.get("delta") or {}
+            if delta.get("type") == "text_delta":
+                block["text"] = block.get("text", "") + delta.get("text", "")
+                return delta.get("text", "")
+            if delta.get("type") == "input_json_delta":
+                self.json.setdefault(data["index"], []).append(delta.get("partial_json", ""))
+        elif kind == "content_block_stop" and data["index"] in self.json:
+            raw = "".join(self.json.pop(data["index"]))
+            try:
+                self.blocks[data["index"]]["input"] = json.loads(raw) if raw.strip() else {}
+            except json.JSONDecodeError:
+                self.blocks[data["index"]]["input"] = {"__malformed__": raw}
+        elif kind == "message_delta":
+            if (data.get("delta") or {}).get("stop_reason"):
+                self.message["stop_reason"] = data["delta"]["stop_reason"]
+                self.done = True
+            self.message["usage"] = {**(self.message.get("usage") or {}),
+                                     **{k: v for k, v in (data.get("usage") or {}).items()
+                                        if v is not None}}
+        elif kind == "message_stop":
+            self.done = self.over = True
+        return ""
+
+    def end(self) -> None:
+        self.over = True
+
+    def finished(self) -> bool:
+        return self.done
+
+    def whole(self) -> dict:
+        return {**self.message, "content": [self.blocks[i] for i in sorted(self.blocks)]}
+
+
+STREAMED = {"chat": _ChatStream, "messages": _MessagesStream}
 
 
 class Registry:
@@ -248,7 +577,7 @@ class Registry:
             inner = B.AnthropicBackend(base_url=spec.base_url, **common)
         else:
             inner = B.ResponsesBackend(base_url=spec.base_url, **common)
-        return _Unhalted(inner, B, self.transport)
+        return _Unhalted(inner, B, self.transport, spec.api)
 
 
 class _Unhalted:
@@ -258,21 +587,66 @@ class _Unhalted:
     sent by the service's Transport: the backend's own request, from a
     coroutine."""
 
-    def __init__(self, inner: Any, backends: Any, transport: Transport | None = None):
+    def __init__(self, inner: Any, backends: Any, transport: Transport | None = None,
+                 api: str = ""):
         self.inner, self._b = inner, backends
         self.transport = transport or Transport()
         self.name = inner.name
         self.model = inner.model
         self.reports_usage = inner.reports_usage
+        self.api = api
+        self.streams = api in STREAMED        # its text as it comes, when asked (v87)
 
     def chat(self, messages: list[Message], tools: list[dict[str, Any]]) -> ModelResponse:
         self._b._HALTED.pop(self._b._host(self.inner.base_url), None)
         return self.inner.chat(messages, tools)
 
-    async def achat(self, messages: list[Message], tools: list[dict[str, Any]]) -> ModelResponse:
+    async def achat(self, messages: list[Message], tools: list[dict[str, Any]],
+                    on_delta: Callable[[str], None] | None = None) -> ModelResponse:
+        """The backend's own request, sent -- and with `on_delta` (v87), that
+        request asking to be streamed, each piece of text as it comes, and the
+        pieces put back together as the whole answer was: the backend's own
+        parse() reads what a streamed answer was, as it reads a whole one."""
         self._b._HALTED.pop(self._b._host(self.inner.base_url), None)
         url, payload, headers = self.inner.request(messages, tools)
-        return self.inner.parse(await self.transport.post(url, payload, headers))
+        if on_delta is None or not self.streams:
+            return self.whole(url, await self.transport.post(url, payload, headers))
+        answer, held = STREAMED[self.api](url), [""]
+
+        def event(name: str, data: str) -> bool:
+            if data.strip() == "[DONE]":
+                answer.end()
+                return True
+            try:
+                got = json.loads(data)
+            except ValueError:
+                if name == "error":          # an error event, said in words
+                    raise _in_stream(url, data) from None
+                raise
+            text = _paired(answer.feed(name, got), held)
+            if text:
+                on_delta(text)
+            return answer.over
+        try:
+            whole = await self.transport.stream(url, answer.payload(payload), headers, event)
+        except ConnectionResetError:
+            if not answer.finished():
+                raise
+            whole = None                     # dropped after the answer was whole: kept
+        if whole is not None:                # not streamed after all: read as post() is
+            return self.whole(url, whole)
+        if not answer.done:
+            raise ConnectionResetError("Connection reset: the stream ended before its answer did")
+        if held[0]:
+            on_delta(held[0])
+        return self.inner.parse(answer.whole())
+
+    def whole(self, url: str, answer: Any) -> ModelResponse:
+        """A whole answer, as parse() reads it -- but an error a provider sent
+        with a 200 is its error (v87), as it is inside a stream."""
+        if isinstance(answer, dict) and answer.get("error"):
+            raise _in_stream(url, answer["error"])
+        return self.inner.parse(answer)
 
 
 def load_models_file(path: str) -> list[ModelSpec]:
@@ -445,12 +819,32 @@ class MockAgent:
                                                 "reason": "customer asked for a human agent"}))
         return calls, ""
 
-    async def achat(self, messages: list[Message], tools: list[dict[str, Any]]
-                    ) -> ModelResponse:
-        """chat(), its latency awaited: a turn waiting on the mock holds no thread."""
-        if self.latency_ms:
-            await asyncio.sleep(self._latency())
-        return self.respond(messages, tools)
+    streams = True                      # its text in pieces, when asked (v87)
+
+    async def achat(self, messages: list[Message], tools: list[dict[str, Any]],
+                    on_delta: Callable[[str], None] | None = None) -> ModelResponse:
+        """chat(), its latency awaited: a turn waiting on the mock holds no
+        thread. With `on_delta` (v87), its text in pieces of CHUNK characters
+        (about a token): the first after half its latency, the rest spread over
+        the other half, each at its time from the start (so a streamed answer
+        takes no longer than a whole one). What it says depends on neither."""
+        resp = self.respond(messages, tools)
+        latency = self._latency() if self.latency_ms else 0.0
+        if on_delta is None or not resp.content:
+            if latency:
+                await asyncio.sleep(latency)
+            return resp
+        pieces = [resp.content[i:i + CHUNK] for i in range(0, len(resp.content), CHUNK)]
+        loop = asyncio.get_running_loop()
+        start, head = loop.time(), latency / 2
+        gap = (latency - head) / (len(pieces) - 1) if len(pieces) > 1 else 0.0
+        for i, piece in enumerate(pieces):
+            if (wait := start + head + gap * i - loop.time()) > 0:
+                await asyncio.sleep(wait)
+            on_delta(piece)
+        if (wait := start + latency - loop.time()) > 0:
+            await asyncio.sleep(wait)
+        return resp
 
     def chat(self, messages: list[Message], tools: list[dict[str, Any]]) -> ModelResponse:
         if self.latency_ms:

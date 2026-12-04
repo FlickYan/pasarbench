@@ -31,13 +31,17 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
   slice read, `write_params`/`_left` (v86), `seed_tenant`.
 - `pasarbench/service/batched.py` — PostgreSQL one-statement writes
   (STEP, FINISH, RECORD, READ, WRITE, OPEN) as data-modifying CTEs.
+- `pasarbench/service/models.py` — the model registry and backends; the
+  provider's transport (`Transport.post`/`.stream`), the stream's reader
+  (`_Events`) and folds (`_ChatStream`, `_MessagesStream`), the mock (v87).
 - `pasarbench/service/config.py` — every `PASAR_*` setting.
 - `tests/test_service.py` — the service suite.
 - `scripts/load_test.py` — load test (`--statements`, `--db-latency-ms`,
-  `--root`, `--concurrency`, `--turns`).
+  `--root`, `--concurrency`, `--turns`; `--stream` and `--provider FIRST,EACH`
+  for streamed turns on a stand-in provider, v87).
 - `docs/SERVICE.md` — the service's design, its measurements by version, and
   the roadmap ("Not built yet, in the order they matter").
-- `docs/WHAT_FAILED.md` — numbered entries (latest: #75) of what went wrong and
+- `docs/WHAT_FAILED.md` — numbered entries (latest: #76) of what went wrong and
   how it was found and fixed.
 - `README.md` — status table, one row per area, with each version's line.
 
@@ -45,9 +49,9 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
 
 ```bash
 bash run_tests.sh                       # everything, as CI runs it
-python -m tests.test_service            # service suite: 160 checks on SQLite
+python -m tests.test_service            # service suite: 195 checks on SQLite
 PASAR_TEST_POSTGRES_URL=postgresql+psycopg://USER@HOST:PORT/DB \
-  python -m tests.test_service          # + 107 on PostgreSQL (the DB is wiped)
+  python -m tests.test_service          # + 128 on PostgreSQL (the DB is wiped)
 python scripts/load_test.py --database-url postgresql+psycopg://... \
   --turns 400 --concurrency 1 --statements --json out.json
 ```
@@ -67,7 +71,7 @@ path is long (macOS caps a socket path at 103 bytes) and connect over
 40 statements a turn instead of 15) and `pg_stat_statements.track_utility = on`;
 `CREATE EXTENSION pg_stat_statements` in the database the load test uses. On
 macOS the suite skips the profiler's checks (no per-thread CPU clocks) and
-SQLite shows 156 passed and 3 skipped; the load test reads the server's CPU with
+SQLite shows 195 passed and 3 skipped (v87); the load test reads the server's CPU with
 `ps` and the machine's with `host_statistics`. Numbers measured here are not
 comparable with the earlier 2-vCPU Linux ones: measure the previous version
 again beside the new one (`--root` on a `git archive` of its commit).
@@ -86,7 +90,9 @@ again beside the new one (`--root` on a `git archive` of its commit).
 6. An independent review (a separate agent, its own PostgreSQL cluster/port)
    tries to break it; fix everything it reproduces, then measure again if code
    changed. (v86 also put each new check's defect back into a copy of the code
-   and saw the check fail: 20 mutants, 20 caught.)
+   and saw the check fail: 20 mutants, 20 caught; v87 did so for the fixes'
+   checks too, in a second review round.) Workflow agents die when the Mac
+   sleeps: stop a running review (TaskStop) before it does, and resume it.
 7. Document it: a `### <name> (vNN)` section in SERVICE.md's Measured part, the
    intro bullet, the test table, the roadmap; a WHAT_FAILED entry if anything
    failed; the README status row.
@@ -128,29 +134,44 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   those.
 - Ask before pushing, deleting, or anything that can't be undone.
 
-## Where it stands (v86, delivered 2026-12-03)
+## Where it stands (v87, delivered 2026-12-04)
 
 - v84: one statement a step on PostgreSQL (30.8 statements a turn, from 60.7).
 - v85: fewer reads a turn: slice in one statement, a read tool call as its
   record alone, conversation history kept between turns, lease taken only if a
   turn may run. 14.6 statements and 0.6 transactions a turn (2-vCPU Linux).
-- v86: one statement a write: a call that writes runs with no transaction, its
-  ids drawn while her write_seq is the slice's, its change and record one
-  statement (`batched.WRITE`) gated on her write_seq and the lease, the slice it
-  leaves kept; store refusals and changes WRITE does not cover go to the
-  transaction (savepoint the rare path); a customer whose write lost on a fresh
-  slice is sent to the transaction for `CONTENDED_SECONDS` (1 s). Measured on
-  the Mac beside v85: 10.7 statements and 0.2 transactions a turn (v85 14.6,
-  0.7); server CPU 2.4 / 3.2 ms a turn at 1 / 16 clients (v85 2.7 / 3.5); with
-  the database 1.2 ms further off, p50 25 ms (v85 33); --hot as v85.
-- Tests: 107 PostgreSQL checks where v85 had 87; SQLite's unchanged. Run on the
-  Mac at v86: 263 passed, 0 failed, 2 skipped (both for the platform) with
-  PostgreSQL; `run_tests.sh` all green.
+- v86: one statement a write (`batched.WRITE`, gated on her write_seq and the
+  lease; the slice it leaves kept; contended customers to the transaction for
+  `CONTENDED_SECONDS`). On the Mac beside v85: 10.7 statements and 0.2
+  transactions a turn (v85 14.6, 0.7); server CPU 2.4 / 3.2 ms a turn at 1 /
+  16 clients (v85 2.7 / 3.5).
+- v87: tokens streamed from the provider, for SSE turns only (a turn not
+  streamed sends the byte-identical request). Chat completions and Anthropic
+  messages stream (not Responses); the stream is read from bytes as SSE
+  (`_Events`: CR/LF/CRLF only — U+2028 raw ends no line), folded back to the
+  whole answer for the backend's own `parse()`; an answer only once it says
+  why it stopped (`[DONE]` alone is a cut), else ConnectionResetError
+  (retried); in-stream errors mapped to the status they would be. Frames:
+  `model.delta {step, attempt, text}` (no id; an attempt's first at once, then
+  at most every `DELTA_SECONDS` 0.05), `model.retracted {step, attempt,
+  chars}`; model.call/error gain `streamed`, `first_token_ms`, `retracted`
+  (no extra statement); U+2028/2029/0085 escaped in every frame;
+  `storable()` pairs surrogate halves. Measured beside v86 on the Mac: first
+  text p50 1.01 s where it was 1.63 (stand-in 300,20), the turn unchanged;
+  server CPU +15 ms a turn at 1 client, +3.7 at 16; at 64 clients and a piece
+  every 5 ms one process does 69 turns/s where v86 did 115 (documented, not
+  fixed: roadmap item 7). Not streamed: unchanged.
+- Tests: SQLite 195 passed, 3 skipped; with PostgreSQL 323 passed, 0 failed,
+  2 skipped (both for the platform); pyflakes 42 (as v86). Review: two rounds,
+  each finding re-run by a verifier; mutants of the fixes all caught.
+- Not decided: httpcore imports a missing `sniffio` 4–7 times a provider call
+  (9–22 µs each, v86 too); adding the dependency is the user's call.
 
 ## Next
 
-v87 — **Tokens streamed from the provider** (roadmap item 1): events are per
-step today; the backends do not stream. Before starting, read the roadmap in
-`docs/SERVICE.md` again (it is the source of truth for the order), and the v86
-section's "What it does not do" (ids one statement each; WRITE planned every
-time: its generic plan is as good, PostgreSQL does not choose it).
+v88 — **The customer's own identity** (roadmap item 1): the storefront asserts
+which customer a conversation is for; a signed customer token would bind the
+two. Before starting, read the roadmap in `docs/SERVICE.md` again (it is the
+source of truth for the order), and the v87 section's "What it does not do"
+(reads not paced, deltas not kept or shared between processes, Responses not
+streamed).

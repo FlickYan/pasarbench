@@ -3120,6 +3120,133 @@ same, and the service matches it (only task T14 seeds such an id, REF9999).
 And one fixed that was older than v86: a test that ended every session of one
 name on the cluster, another run's among them, ends its own database's now.
 
+## 76. A stream read as a string splits its lines
+
+**What happened.** v87 reads a provider's answer as it streams, and its
+first form read the stream's lines with httpx's `aiter_lines`. That splits
+lines as Python's `str.splitlines` does: at CR and LF, and also at U+2028,
+U+2029 and U+0085, which JSON may hold raw inside a string and which many
+servers write raw (pydantic's, `json.dumps(ensure_ascii=False)`,
+`JSON.stringify`). Server-Sent Events end a line at CR, LF or CRLF and
+nowhere else. The independent review sent a reply holding one of them: the
+data line was cut in two, its JSON did not parse, and the error was not one
+the gate retries — the turn ended on the fallback reply, nothing was charged
+though the provider had answered, and five such turns opened the provider's
+breaker for every turn on it, streamed or not. The same answer sent whole
+replied. Every test passed: the test's stand-in provider escaped every
+character it wrote, as Python's `json.dumps` does by default, and so did the
+load test's.
+
+**Fix.** The stream is read as bytes and split at CR, LF and CRLF alone
+(`models._Events`), as the specification reads it: a byte order mark first
+dropped, comments skipped, an event with empty data none, a long line joined
+once however many pieces it came in. A test reads one stream at every size of
+piece from one byte to all of it — CRLF split in two, a character's bytes
+split, U+2028 raw — and the stand-in writes raw for the turns that check it.
+The service's own frames carry the three characters escaped, so that a client
+that splits as `str.splitlines` does — the load test's own `--stream` reader
+did — reads them too.
+
+**What else the review found**, each reproduced, each fixed and tested before
+release:
+
+- **A stream that ended cleanly mid-answer was the answer.** A proxy that ends
+  the response part-way, or a server that closes a response with no length:
+  the text so far was stored and charged as the reply, a tool call cut short
+  run with what had come. A chat completion is done when its choice says why
+  it stopped, a message at `message_stop` or a stop reason; before that, the
+  end of the stream is a dropped connection, retried.
+- **A 200 that was not a stream was an empty reply**: a gateway that ignores
+  `"stream": true` and answers whole, or answers an error with status 200.
+  An answer that is not `text/event-stream` is read as a whole one now, and
+  an error in it is the provider's error.
+- **An emoji sent as two escaped halves in two events** — a server that cuts
+  text by UTF-16 units — was two halves in Python: the client's stream died
+  writing the first, the step could not be stored (on either database), and
+  the call went uncharged. A half that ends a piece waits for the next, and
+  `store.storable` puts two halves together and makes a half alone U+FFFD, as
+  it makes NUL — which also closes the same hole in a whole answer, v86's too.
+- **An error inside a stream was retried less than the same error as a
+  status**: OpenAI's rate limit (`rate_limit_exceeded`), a numeric code,
+  LiteLLM's and vLLM's shapes were all a 400. The status an error names is
+  used now, else its kind; an error object at the top, an error event in
+  words and `finish_reason: "error"` are errors too.
+- **Shapes put back together wrongly**: tool-call pieces with no index merged
+  into one call, a name repeated in every piece doubled, usage in the choice
+  (Moonshot's shape) lost, usage fields of null in an Anthropic
+  `message_delta` crashing the turn, text in a block's start not said, a
+  later `message_delta` clearing why it stopped.
+- **The reader waited past `[DONE]`** for a response held open — to the call's
+  timeout, which then retried a complete answer. It stops at the answer's end
+  now, and reads on a quarter of a second at most for the response's own.
+- **An error sent inside a stream closed the connection**, so that under a
+  provider's overload every retry opened a new one (a TLS handshake each),
+  where the same error as a 529 kept it. The response is read to its end
+  before the error is raised.
+- **Frames out of their order**: the error frame went ahead of text that was
+  waiting for its frame, and the next step's first text waited out the frame
+  interval of the step before. A model.error said it was streamed when its
+  provider's breaker had kept the call from being made.
+- **Twelve gaps in the tests**: 41 mutants that left the whole suite
+  passing — Anthropic's errors ignored in its stream, the frames not run
+  together, text sent only at the end, a withdrawal ahead of its own text,
+  every backend streamed, reasoning said, every piece logged, first_token_ms
+  zero, a withdrawal counted in bytes, the mock's first piece late, the load
+  test's reader counting a turn without its end. Each has a check now.
+
+**The review of the fixes** — three agents putting each fix's defect back,
+two trying to break the fixes, each finding run again by a second — found
+more, each fixed and tested before release:
+
+- **`[DONE]` was taken for the answer's end.** A gateway may send it
+  whatever happened upstream (one-api does, after a scanner error): a reply
+  cut short was kept again. Only a reason to stop ends a chat completion now.
+- **A stream whose lines end in CR alone** — which the specification allows
+  — had each event read one piece late, and a response held open after its
+  last event waited out the call's timeout. A line ended by a CR is read at
+  once, and an LF after it taken for its CRLF's.
+- **A response that ended inside an event** was the provider's malformed
+  JSON, not retried, where ending one byte earlier was a dropped connection,
+  retried. It is a cut now, retried.
+- **A complete answer whose connection dropped before `[DONE]`** — its reason
+  to stop and its usage already read — was retried, and billed twice. It is
+  kept.
+- **An Anthropic error event whose data names its own type** was ignored; a
+  media type in capitals was not a stream; a 200 that is an error was the
+  provider's error in a streamed turn and a parse error in a whole one — it
+  is the provider's error in both now. The error frame and the replay of a
+  streamed turn under its key still carried U+2028 raw.
+- **The mock streamed its text 7–11% slower than it answered whole**, its
+  sleeps relative and each overshooting; it keeps its schedule from the
+  call's start now, as the load test's stand-in does. And the test's
+  stand-in provider was left running when a check raised mid-way.
+- **26 of 94 mutants survived** the new checks — a byte order mark before
+  data, a response's deadline or a dropped connection after its answer, an
+  error spelled `RateLimitError`, a cancelled turn's waiting text, the load
+  test's worker dying on a frame it could not read, among them. Two were
+  equivalent (no check can fail while the code stays as it is), and one
+  became so when `[DONE]` stopped ending an answer. One has no check: the
+  load test's stand-in sending on its schedule from the start, which no
+  timing the reviewer tried told apart from the old one, but for a stand-in
+  stopped mid-answer. Each of the others has a check now. The fixes of this
+  pass were put back one at a time too: 16 mutants, 16 caught.
+
+**What the review measured.** At 64 streamed turns at once on a provider
+that sends a piece every 5 ms, one process cannot read the streams on time:
+fewer turns a second than v86 and a slower first text in one run of five
+(SERVICE.md, v87, says how much now). Reading a stream costs CPU for every
+piece, where a whole answer is one read.
+
+**What else went wrong building it.** The load test's stand-in provider was a
+FastAPI app first; with `from __future__ import annotations` in the module,
+FastAPI took its handler's `request` for a query parameter and answered 422
+to every call — it is a Starlette route now. The first review run was lost
+when the machine slept: every reviewer's connection died with nothing
+returned, and it was run again. And the reader's rewrite for long lines (one
+join a line, not one a piece) first dropped a last line left after a lone CR;
+the test that reads the stream at every size of piece caught it before it
+was run anywhere else.
+
 ## What this list is for
 
 Two things.

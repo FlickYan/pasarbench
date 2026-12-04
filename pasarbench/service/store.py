@@ -114,12 +114,21 @@ class Conflict(StoreError):
 def storable(x: Any) -> Any:
     """x as a database keeps it, on either: a float that is not a number (inf,
     -inf, nan) as its name -- JSON has none, though 1e400 parses as one, and
-    PostgreSQL's JSONB refuses it -- and a NUL character as U+FFFD, which
-    PostgreSQL's text cannot hold at all (SQLite can, so no SQLite test saw it).
-    What the model sends is made storable before anything reads it
-    (runtime.py), so a call and its replay see the same arguments."""
+    PostgreSQL's JSONB refuses it -- a NUL character as U+FFFD, which
+    PostgreSQL's text cannot hold at all (SQLite can, so no SQLite test saw it),
+    and a surrogate UTF-8 cannot encode (v87): two halves of one character
+    as that character, a half alone as U+FFFD. What the model sends is made
+    storable before anything reads it (runtime.py), so a call and its replay
+    see the same arguments."""
     if isinstance(x, str):
-        return x.replace("\x00", "\ufffd") if "\x00" in x else x
+        if "\x00" in x:
+            x = x.replace("\x00", "\ufffd")
+        if not x.isascii():
+            try:
+                x.encode()                  # (fails on a surrogate alone)
+            except UnicodeEncodeError:
+                x = x.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+        return x
     if isinstance(x, float) and not math.isfinite(x):
         return repr(x)
     if isinstance(x, dict):

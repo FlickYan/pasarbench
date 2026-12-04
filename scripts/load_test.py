@@ -51,6 +51,17 @@ a process of its own, that holds what it is sent for half that each way, as
 a database in another rack or zone is further off; the round trip it adds is
 measured idle and sampled through the run, and its CPU is reported apart
 from the database's. (v84)
+
+    python scripts/load_test.py ... --stream --provider 300,20
+
+--provider runs the turns on a stand-in provider of the load test's own, a
+process speaking OpenAI's chat completions over HTTP and answering as the
+mock does: its first chunk after 300 ms, each next one -- about a token --
+20 ms later, streamed when the request asks for it and whole, after as long,
+when it does not. --stream asks for each turn as Server-Sent Events and
+reports when its first text arrived (first_text_ms): a model.delta, or, from
+a server that does not stream its model's tokens, the model.call that
+carries the reply. (v87)
 """
 
 from __future__ import annotations
@@ -402,6 +413,150 @@ def per_turn(rows: list[tuple[str, int]], turns: int) -> dict[str, Any]:
             "top": [[round(c / turns, 2), re.sub(r"\s+", " ", q)[:100]] for q, c in top]}
 
 
+CHUNK = 4               # a stand-in's characters a chunk: about a token (approx_tokens)
+
+
+def free_price(url: str) -> None:
+    """The stand-in's row of the price book, free: a conversation is never run
+    on a model the service cannot charge for (as scripts/limits_check.py's)."""
+    from sqlalchemy import select
+
+    from pasarbench.service import schema as S
+    from pasarbench.service.store import make_engine, transaction
+    engine = make_engine(url)
+    p = S.price_book
+    with transaction(engine, write=True) as conn:
+        if conn.execute(select(p.c.price_id).where(p.c.provider == "standin")).first() is None:
+            conn.execute(p.insert().values(
+                price_id="standin:standin-1:2026-01-01", provider="standin", model="standin-1",
+                input_microusd_per_mtok=0, cached_microusd_per_mtok=0,
+                output_microusd_per_mtok=0, effective_from="2026-01-01",
+                source="scripts/load_test.py: the stand-in provider, free"))
+    engine.dispose()
+
+
+def streamed_turn(c: Any, cid: str, text: str, t0: float) -> dict[str, Any]:
+    """One turn as Server-Sent Events (--stream): its status (200 once
+    turn.completed arrives), when its first text arrived -- a model.delta
+    (v87), or the model.call that carries the reply (before) -- and when it
+    was done. A line ends at LF, as the service ends it: not wherever
+    str.splitlines (httpx's iter_lines) would end one, at U+2028 too."""
+    out: dict[str, Any] = {"status": "stream: incomplete", "first_text": None}
+    with c.stream("POST", f"/v1/conversations/{cid}/messages?stream=true",
+                  json={"content": text}) as r:
+        if r.status_code != 200:
+            r.read()
+            return {**out, "status": r.status_code}
+        event, rest = None, b""
+        for chunk in r.iter_bytes():
+            *lines, rest = (rest + chunk).split(b"\n")
+            for raw in lines:
+                line = raw.decode().rstrip("\r")
+                if line.startswith("event: "):
+                    event = line[7:]
+                elif line.startswith("data: ") and event is not None:
+                    now = time.perf_counter() - t0
+                    if out["first_text"] is None and (
+                            (event == "model.delta" and '"text"' in line)
+                            or (event == "model.call" and '"content"' in line)):
+                        out["first_text"] = now
+                    elif event == "turn.completed":
+                        return {**out, "status": 200, "done": now,
+                                "body": json.loads(line[6:])}
+                    elif event == "error":
+                        return {**out, "status": "stream: error"}
+    return out
+
+
+def standin(port: int, first_ms: float, chunk_ms: float) -> None:
+    """A provider of its own (--provider): OpenAI's chat completions, answered
+    as the mock agent answers, the first chunk after `first_ms` and each next
+    one -- about a token -- `chunk_ms` later: streamed when the request asks
+    (`stream`), or whole, after as long, when it does not (each piece is sent
+    at its time from the start, so the stream is no longer for the sleeps'
+    overshoot). A tool call comes as its name, then its arguments in two
+    pieces. A process of its own; it runs until it is killed."""
+    import asyncio
+
+    import uvicorn
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse, StreamingResponse
+
+    from pasarbench.harness.types import Message, ToolCall
+    from pasarbench.service.models import MockAgent
+    agent = MockAgent()
+
+    def messages(wire: list[dict]) -> list[Message]:
+        out = []
+        for m in wire:
+            if m.get("role") == "tool":
+                out.append(Message(role="tool", content=m.get("content") or "",
+                                   tool_call_id=m.get("tool_call_id"), name=m.get("name")))
+                continue
+            out.append(Message(role=m["role"], content=m.get("content") or "", tool_calls=[
+                ToolCall(name=tc["function"]["name"], id=tc["id"],
+                         arguments=json.loads(tc["function"].get("arguments") or "{}"))
+                for tc in m.get("tool_calls") or []]))
+        return out
+
+    def deltas(content: str, calls: list) -> list[dict]:
+        out: list[dict] = [{"role": "assistant", "content": content[i:i + CHUNK]}
+                           for i in range(0, len(content), CHUNK)]
+        for j, tc in enumerate(calls):
+            args = json.dumps(tc.arguments)
+            out.append({"tool_calls": [{"index": j, "id": tc.id, "type": "function",
+                                        "function": {"name": tc.name, "arguments": ""}}]})
+            out += [{"tool_calls": [{"index": j, "function": {"arguments": part}}]}
+                    for part in (args[:len(args) // 2], args[len(args) // 2:])]
+        return out or [{"role": "assistant", "content": ""}]
+
+    async def health(_request: Any) -> Any:
+        return JSONResponse({"ok": True})
+
+    async def chat(request: Any) -> Any:
+        body = await request.json()
+        resp = agent.respond(messages(body.get("messages") or []), body.get("tools") or [])
+        pieces = deltas(resp.content or "", resp.tool_calls)
+        usage = {"prompt_tokens": resp.usage.prompt_tokens,
+                 "completion_tokens": resp.usage.completion_tokens}
+        finish = "tool_calls" if resp.tool_calls else "stop"
+        if not body.get("stream"):
+            await asyncio.sleep((first_ms + chunk_ms * (len(pieces) - 1)) / 1000)
+            msg: dict[str, Any] = {"role": "assistant", "content": resp.content or None}
+            if resp.tool_calls:
+                msg["tool_calls"] = [{"id": tc.id, "type": "function",
+                                      "function": {"name": tc.name,
+                                                   "arguments": json.dumps(tc.arguments)}}
+                                     for tc in resp.tool_calls]
+            return JSONResponse({"id": "standin", "object": "chat.completion",
+                                 "model": "standin-1", "usage": usage,
+                                 "choices": [{"index": 0, "message": msg,
+                                              "finish_reason": finish}]})
+
+        def chunk(choices: list, **more: Any) -> bytes:
+            return ("data: " + json.dumps({"id": "standin", "object": "chat.completion.chunk",
+                                           "model": "standin-1", "choices": choices, **more})
+                    + "\n\n").encode()
+
+        async def stream() -> Any:
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            for i, d in enumerate(pieces):
+                at = start + (first_ms + chunk_ms * i) / 1000
+                await asyncio.sleep(max(0.0, at - loop.time()))
+                yield chunk([{"index": 0, "delta": d, "finish_reason": None}])
+            yield chunk([{"index": 0, "delta": {}, "finish_reason": finish}])
+            if (body.get("stream_options") or {}).get("include_usage"):
+                yield chunk([], usage=usage)
+            yield b"data: [DONE]\n\n"
+        return StreamingResponse(stream(), media_type="text/event-stream")
+
+    app = Starlette()
+    app.add_route("/health", health, methods=["GET"])
+    app.add_route("/v1/chat/completions", chat, methods=["POST"])
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--database-url", required=True)
@@ -435,10 +590,22 @@ def main() -> int:
                     help="add this much to each of the server's round trips to its database "
                          "(a relay, a process of its own; a TCP URL)")
     ap.add_argument("--root", help="the source tree whose server to run (default: this one)")
+    ap.add_argument("--stream", action="store_true",
+                    help="each turn asked for as Server-Sent Events: the time to its first "
+                         "text is reported too (v87)")
+    ap.add_argument("--provider", metavar="FIRST_MS,CHUNK_MS",
+                    help="the turns' model a stand-in provider of the load test's own, over "
+                         "HTTP: its first chunk after FIRST_MS, each next one (about a token) "
+                         "CHUNK_MS later, streamed when asked (v87)")
     ap.add_argument("--relay", nargs=3, help=argparse.SUPPRESS)      # host port ms: the relay
+    ap.add_argument("--standin", nargs=3, help=argparse.SUPPRESS)    # port first chunk
     if "--relay" in sys.argv:
         host, port, ms = sys.argv[sys.argv.index("--relay") + 1:][:3]
         relay(host, int(port), float(ms))
+        return 0
+    if "--standin" in sys.argv:
+        port, first, every = sys.argv[sys.argv.index("--standin") + 1:][:3]
+        standin(int(port), float(first), float(every))
         return 0
     args = ap.parse_args()
 
@@ -464,6 +631,31 @@ def main() -> int:
     env["PYTHONPATH"] = os.pathsep.join([str(root), *filter(None, [env.get("PYTHONPATH")])])
     subprocess.run([py, "-m", "pasarbench.service", "migrate"], env=env, cwd=root, check=True,
                    stdout=subprocess.DEVNULL)
+    import tempfile
+    provider = None
+    if args.provider:
+        first, every = (float(x) for x in args.provider.split(","))
+        sport = free_port()
+        provider = subprocess.Popen([py, __file__, "--standin", str(sport), str(first),
+                                     str(every)], stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            try:
+                if httpx.get(f"http://127.0.0.1:{sport}/health", timeout=1).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.1)
+        else:
+            provider.kill()
+            raise SystemExit("the stand-in provider did not come up")
+        models = Path(tempfile.mkdtemp(prefix="pasar-load-")) / "models.json"
+        models.write_text(json.dumps([{
+            "name": "standin", "provider": "standin", "model": "standin-1", "api": "chat",
+            "base_url": f"http://127.0.0.1:{sport}/v1", "temperature": 0.0}]))
+        env.update(PASAR_MODELS_FILE=str(models), PASAR_MODELS="mock,standin",
+                   PASAR_DEFAULT_MODEL="standin")
+        free_price(args.database_url)
     relayer, rtt, relayed = None, None, None
     if args.db_latency_ms > 0:
         from sqlalchemy.engine import make_url
@@ -482,7 +674,6 @@ def main() -> int:
             relayer.kill()
             raise
         env["PASAR_DATABASE_URL"] = relayed
-    import tempfile
     errlog = tempfile.NamedTemporaryFile(prefix="pasar-load-", suffix=".log", delete=False)
     server = subprocess.Popen([py, "-m", "pasarbench.service", "serve", "--port", str(port),
                                "--workers", str(args.workers)],
@@ -520,6 +711,8 @@ def main() -> int:
 
         latencies: list[float] = []
         served: list[float] = []                # the turn's own time, as the server timed it
+        first_texts: list[float] = []           # --stream: when its first text arrived
+
         statuses: Counter = Counter()
         stops: Counter = Counter()
         lock = threading.Lock()
@@ -555,6 +748,24 @@ def main() -> int:
                             f"track {order} please",
                             f"I want a human agent for {order}, my digits are {digits}"][n % 4]
                     t0 = time.perf_counter()
+                    if args.stream:
+                        try:
+                            got = streamed_turn(c, cid, text, t0)
+                        except (httpx.HTTPError, ValueError) as e:
+                            with lock:
+                                statuses[f"transport: {type(e).__name__}"] += 1
+                            cid = None
+                            continue
+                        used += 1
+                        with lock:
+                            statuses[got["status"]] += 1
+                            if got["status"] == 200:
+                                latencies.append(got["done"])
+                                stops[got["body"]["stop_reason"]] += 1
+                                served.append(got["body"]["latency_ms"] / 1000)
+                                if got["first_text"] is not None:
+                                    first_texts.append(got["first_text"])
+                        continue
                     try:
                         resp = c.post(f"/v1/conversations/{cid}/messages",
                                       json={"content": text})
@@ -664,6 +875,9 @@ def main() -> int:
             "turns_per_s": round(statuses.get(200, 0) / wall, 1),
             "turn_ms": {f"p{p}": round(pct(latencies, p) * 1000, 1) for p in (50, 95, 99)},
             "turn_ms_mean": round(statistics.mean(latencies) * 1000, 1) if latencies else None,
+            "stream": args.stream, "provider": args.provider,
+            "first_text_ms": ({f"p{p}": round(pct(first_texts, p) * 1000, 1) for p in (50, 95, 99)}
+                              | {"turns": len(first_texts)} if args.stream else None),
             "server_turn_ms": {f"p{p}": round(pct(served, p) * 1000, 1) for p in (50, 95, 99)},
             "cpu_ms_per_turn": cpu_per_turn,
             "event_loop_lag": lag,
@@ -700,6 +914,9 @@ def main() -> int:
             server.wait(10)
         except subprocess.TimeoutExpired:
             server.kill()
+        if provider is not None:
+            provider.kill()
+            provider.wait()
         if relayer is not None:
             relayer.kill()
             relayer.wait()

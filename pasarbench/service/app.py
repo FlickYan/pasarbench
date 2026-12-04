@@ -70,6 +70,10 @@ CONVERSATION_ID = r"^cv_[0-9a-f]{24}$"
 KEY_ID = r"^key_[0-9a-f]{12}$"
 NAME = r"^[^\x00-\x1f]{1,64}$"          # an id a storefront names: no control characters
 READY_SECONDS = 2.0                     # /readyz answers within it (v83)
+DELTA_SECONDS = 0.05                    # a stream's model.delta frames at most this often (v87)
+# What JSON may hold raw but a reader that splits lines as str.splitlines does
+# (httpx's iter_lines, say) would cut a frame at: escaped in what is sent (v87).
+SEPARATORS = {0x2028: "\\u2028", 0x2029: "\\u2029", 0x85: "\\u0085"}
 
 
 def _no_nul(v: str) -> str:
@@ -485,7 +489,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         status, stored = got
         replayed = {"Idempotent-Replayed": "true"}
         if stream and status == 200:
-            return Response(f"event: turn.completed\ndata: {stored}\n\n",
+            data = stored if stored.isascii() else stored.translate(SEPARATORS)
+            return Response(f"event: turn.completed\ndata: {data}\n\n",
                             media_type="text/event-stream", headers=replayed)
         return Response(stored, status_code=status, headers=replayed,
                         media_type=PROBLEM if status >= 400 else "application/json")
@@ -686,8 +691,11 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         """The customer's message. The answer is the agent's reply when the
         turn is done -- or, with `stream=true` (or Accept: text/event-stream),
         Server-Sent Events as it runs: turn.started, model.call, tool.result
-        ..., turn.completed. A client that loses the stream loses nothing: the
-        turn runs to its end, and GET .../events?after= has every event."""
+        ..., turn.completed -- and, as the model says it, its text (v87:
+        model.delta, and model.retracted for an attempt that failed after it).
+        A client that loses the stream loses nothing the conversation keeps:
+        the turn runs to its end, GET .../events?after= has every event with
+        an id, and each step's text is its model.call's."""
         stream = stream or "text/event-stream" in request.headers.get("accept", "")
         thread = anyio.to_thread.run_sync
         if idempotency_key is not None:
@@ -728,17 +736,67 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         """The turn as a task of its own, started here -- not when the stream
         is first read, which a client gone before the response starts never
         does: the turn runs to its end, gives its lease and slot back and keeps
-        its answer under the key, whether or not anyone reads the stream."""
+        its answer under the key, whether or not anyone reads the stream.
+
+        The model's text comes as it is said (v87): model.delta frames, which
+        no row holds and so carry no id. An attempt's first is sent at once;
+        what it says next waits for DELTA_SECONDS after the frame before, or
+        for the client to read, running together into one frame -- and any
+        other event, the error and the end too, sends it first, so the order is
+        the order it was said in. None is queued once the client has gone."""
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        reading = [True]                # until the client goes
+        said: list[dict] = []           # deltas not written yet, in order
+        # The delta that may take more of what is said (not yet written, no
+        # other event queued since), the timer that queues it, when the last
+        # delta was queued, and whose it was (step, attempt).
+        state: dict[str, Any] = {"open": None, "timer": None, "last": -DELTA_SECONDS,
+                                 "whose": None}
+
+        def release() -> None:
+            state["timer"] = None
+            state["last"] = loop.time()
+            queue.put_nowait(("said", None))
+
+        def flush() -> None:
+            """A delta waiting on its timer, queued now: something else follows it."""
+            if state["timer"] is not None:
+                state["timer"].cancel()
+                release()
+            state["open"] = None
+
+        def emit(ev: dict) -> None:
+            if not reading[0]:
+                return
+            if ev["type"] == "model.delta":
+                open_, d = state["open"], ev["data"]
+                if open_ is not None and open_["data"]["step"] == d["step"] \
+                        and open_["data"]["attempt"] == d["attempt"]:
+                    open_["data"]["text"] += d["text"]
+                    return
+                flush()                            # another attempt's frame waits: it goes first
+                state["open"] = entry = {"type": ev["type"], "data": dict(d)}
+                said.append(entry)
+                whose, state["whose"] = state["whose"], (d["step"], d["attempt"])
+                wait = state["last"] + DELTA_SECONDS - loop.time()
+                if wait > 0 and whose == state["whose"]:
+                    state["timer"] = loop.call_later(wait, release)
+                else:                              # an attempt's first: at once
+                    release()
+                return
+            flush()
+            queue.put_nowait(("event", ev))
 
         async def work() -> None:
             try:
                 out = sent(TurnResult, await turn.arun(
-                    content, emit=lambda ev: queue.put_nowait(("event", ev)),
-                    keepalive=keepalive(tenant_id, key)))
+                    content, emit=emit, keepalive=keepalive(tenant_id, key)))
                 await kept(request, tenant_id, key, JSONResponse(out))
+                flush()
                 queue.put_nowait(("done", out))
             except asyncio.CancelledError:
+                flush()
                 queue.put_nowait(("done", None))
                 raise
             except BaseException as e:  # noqa: BLE001 -- told to the stream, and kept
@@ -749,6 +807,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                     else:
                         forget_later(request, tenant_id, key, turn)
                 finally:
+                    flush()
                     queue.put_nowait(("error", response.body.decode()))
 
         try:
@@ -760,16 +819,31 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         task.add_done_callback(streams.discard)
 
         async def events() -> AsyncIterator[bytes]:
-            while True:
-                kind, item = await queue.get()
-                if kind == "event":
-                    data = json.dumps(item["data"], ensure_ascii=False, default=str)
-                    yield f"id: {item['id']}\nevent: {item['type']}\ndata: {data}\n\n".encode()
-                elif kind == "error":
-                    yield f"event: error\ndata: {item}\n\n".encode()
-                    return
-                else:
-                    return
+            try:
+                while True:
+                    kind, item = await queue.get()
+                    if kind == "said":
+                        item = said.pop(0)
+                        if item is state["open"]:
+                            state["open"] = None    # written: what is said next is a new frame
+                    if kind in ("event", "said"):
+                        data = json.dumps(item["data"], ensure_ascii=False, default=str)
+                        if not data.isascii():
+                            data = data.translate(SEPARATORS)
+                        # An id is a row's: a frame no row holds has none (v87).
+                        head = f"id: {item['id']}\n" if "id" in item else ""
+                        yield f"{head}event: {item['type']}\ndata: {data}\n\n".encode()
+                    elif kind == "error":
+                        data = item if item.isascii() else item.translate(SEPARATORS)
+                        yield f"event: error\ndata: {data}\n\n".encode()
+                        return
+                    else:
+                        return
+            finally:
+                reading[0] = False      # gone, or done: nothing more is queued for it
+                if state["timer"] is not None:
+                    state["timer"].cancel()
+                said.clear()
 
         return StreamingResponse(events(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
