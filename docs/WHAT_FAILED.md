@@ -3336,6 +3336,118 @@ another test's. And measuring v87 beside v88 on one database failed at the
 first v87 run after a v88 one — v87's migrations do not know 0004 — so each
 run starts on an empty database.
 
+## 78. An erasure that left what it erased
+
+**What happened.** v89 erases what a customer said: a conversation's messages
+and events, its tool calls' and actions' arguments and errors, and the
+answers kept under its messages' Idempotency-Keys — which v89 tags with the
+conversation, so that the erasure finds them. Its first form found only those
+it had tagged. An answer kept before migration 0005 — the last day's, at the
+upgrade — or by a v88 process still serving during a rolling upgrade names no
+conversation: both independent reviews, one for privacy and one for
+correctness, erased a conversation and retried a message under its key, and
+were answered 200, `Idempotent-Replayed: true`, with the erased reply. The
+row outlived its expiry and every sweep; only the operator's `gc` removed it.
+Every test passed: their keys were all kept by v89. Two more places kept a
+customer's words: a call to a tool that does not exist is recorded under the
+name the model gave it, which can be anything the model wrote — "refund jane
+at 12 Jalan …" in the review — and the audit endpoint showed it after the
+erasure; and on SQLite a deleted row stays in the database file unless the
+build overwrites deleted content (this Mac's does; one without the option
+kept her words in the file).
+
+**Fix.** Migration 0005 tags the answers kept before it: a turn's answer, as
+the API sends it, begins `{"conversation_id":"cv_…","turn":`, and is tagged
+with that id; an opening's and an error's hold nothing she said and are left.
+A tool's name the model made up is erased with the call (`unknown`, as the
+metrics have it), and so is the call's id. SQLite overwrites what it deletes
+on every connection (`PRAGMA secure_delete`). What stays is documented: the
+answers a v88 process keeps during a rolling upgrade, until they expire and
+`gc` forgets them; PostgreSQL's dead rows until a vacuum, its WAL, replicas
+and backups; SQLite's write-ahead log until its pages are written over.
+
+**What else the reviews found**, each reproduced, fixed and tested before
+release:
+
+- **On SQLite, a reader picking up with `?after=` was never told.** An
+  event's id there is the table's rowid, and a freed one is given again: the
+  erasure deleted the conversation's events and then wrote
+  `conversation.erased`, which, when that conversation's events were the
+  newest in the table, took an id below the reader's. The event is written
+  first now, and the others deleted after it.
+- **A customer with more than 65,535 conversations could never be erased** on
+  PostgreSQL — a statement takes that many parameters, and the error psycopg
+  raises has no SQLSTATE, so the API answered 503, the database "not
+  answering", every time. Her conversations are erased a thousand ids a
+  statement, still in one transaction: 66,000 of a message each in 2.0 s.
+- **A sweep and a customer's erasure deadlocked** (each locks conversations in
+  its own order) in 7 of 60 rounds, and the sweep was not run again: every
+  tenant after that one waited for the next sweep, and the batches it had
+  erased went uncounted. A batch is run again on a deadlock now, and counted
+  as it commits.
+- **Closing a conversation as it was erased** wrote `conversation.closed`
+  after `conversation.erased`, and moved `closed_at`; a close writes only a
+  conversation still open now.
+- **The erasing process could keep the conversation after all**: an erasure
+  that landed between a turn's end and the turn putting its history in the
+  process's cache was followed by the put. The cache keeps out the last 4,096
+  conversations erased on its process.
+- **`PASAR_RETENTION_SWEEP_SECONDS=1e-6` was taken**: 7,241 sweeps a second,
+  each a write transaction on SQLite. Less than a second is refused.
+- **Two things said were not so**: that retention counts from a
+  conversation's last turn (closing it starts the count again: from its last
+  turn or its closing, now said), and that the sweep forgets expired
+  Idempotency-Keys (`gc` does; now said).
+
+**The reviews' second pass**, over the fixes, found one the first fix had
+made: the tagging ran in the transaction that added the columns, so their
+tables' locks were held while it read every answer kept. With 150,000 kept
+answers, 24 of 31 reads of conversations during the upgrade waited past a
+200 ms lock timeout; with 1,000,000, the correctness review's reads waited up
+to 9.8 s — past the 8 s a v88 process still serving gives a statement. The
+tagging is a statement of its own now, after the columns are committed: 0 of
+66 and 0 of 76 reads waited. It also found a tool dispatched under a name a
+later version retires turned `unknown` (kept now: a call that reached a tool
+keeps its name); a customer of 60,000 conversations and 1.2 million messages
+past what one request's transaction is given (`PASAR_DB_TIMEOUT`): the API
+answered 503 after 10 s, erased nothing, and the process refused others'
+requests for a second, as it does when the database does not answer — the
+CLI's `erase-customer` now takes as long as it takes, and the API's bound is
+documented; SQLite's write-ahead log keeping her words after the database
+file had none (documented, with the checkpoint that empties it); and three
+sentences that said less or more than is so. Its mutation pass made 34
+mutants of the fixes: 30 failed a check, three make no difference a check
+could see, and one — a chunk writing one `conversation.erased` fewer than it
+erased — has a check now.
+
+**The mutation review** made 103 mutants of the new code; 38 passed every
+check. 26 have a check now — among them a sweep's keyset written as an OR alone, which looked
+before where the last batch ended and, with a conversation a turn held, never
+ended; a sweep's look without `created_at < cutoff`, which read every one of a
+tenant's conversations when none was past its period (453 buffers where it
+reads 2); a failed call's error left; the first sweep an hour after starting;
+the customer's route and the sweeper not forgetting the history cache; a
+read-only erased conversation leaving its customer out of replay; `gc` not
+sweeping; and 0005's indexes built without CONCURRENTLY. One has none: an
+answer settled after the database lost it, kept without its conversation —
+it differs only if an erasure commits between two statements of the
+settling, which a test would have to hold open. The rest make no difference
+a check could see; one of them, the batch's LIMIT a bound parameter, is how
+the code is written now.
+
+**What else went wrong building it.** The plan test found the sweep's look
+read every one of a tenant's conversations not yet erased under a cached
+plan: written as `created_at > a OR (created_at = a AND id > b)`, PostgreSQL
+planned the OR as two bitmap scans and a sort of all they found. As a range
+of the index and a filter (`created_at >= a AND (created_at > a OR id > b)`)
+it reads the index in order and stops at the batch. A LIMIT written into the
+statement was added at the same time, on the belief that a cached plan's
+unknown LIMIT was the cause; the mutation review showed it plans the same as
+a parameter, and it is a parameter again. And the plan test's first data —
+every conversation one customer's — made the customer statements' plans look
+wrong where a storefront's many customers make them right: its tenants have
+2,000 customers each now.
+
 ## What this list is for
 
 Two things.

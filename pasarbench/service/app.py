@@ -8,6 +8,9 @@ customers the agent.
                                                turn runs (Idempotency-Key)
     GET  /v1/conversations[/{id}[/messages|/events|/tool-calls]]
     POST /v1/conversations/{id}/close
+    POST /v1/conversations/{id}/erase          what was said in it, erased (v89)
+    POST /v1/customers/{user_id}/erase         every conversation of hers, erased (v89)
+    GET|PUT /v1/retention                      how long what customers said is kept (v89)
     GET  /v1/usage                             the ledger, by model, day or conversation
     /v1/admin/...                              tenants, keys, replay, the outbox, a profile of
                                                the process (operator token)
@@ -52,10 +55,11 @@ from sqlalchemy import Engine, inspect, select, text, update
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
+from . import erasure
 from . import errors as E
 from . import schema as S
 from .auth import Idempotency, KeyCache, create_key, request_hash, revoke_key
-from .config import Settings, usd_to_picousd
+from .config import RETENTION_MAX_DAYS, Settings, usd_to_picousd
 from .costs import seed_prices, usage_report
 from .limits import Deployment
 from .observability import Metrics, configure_logging, watch_loop
@@ -95,6 +99,8 @@ def _no_nul(v: str) -> str:
 
 Text = Annotated[str, AfterValidator(_no_nul)]
 Cid = Annotated[str, Path(pattern=CONVERSATION_ID)]
+# A retention period: whole days, a JSON integer (not "30", 30.5 or true).
+Days = Annotated[int, Field(strict=True, ge=1, le=RETENTION_MAX_DAYS)]
 
 # What a customer's token is not shown (v88, the review): a failed provider's
 # own words -- they name its endpoint, and may quote what it was sent -- and
@@ -199,6 +205,8 @@ class Conversation(BaseModel):
     created_at: str | None
     updated_at: str | None
     closed_at: str | None
+    erased_at: str | None = Field(None, description="when what was said in it was erased "
+                                  "(v89): its messages, events and tool calls' arguments")
 
 
 class ConversationPage(BaseModel):
@@ -252,8 +260,10 @@ class AuditedToolCall(BaseModel):
     seq: int
     turn: int
     step: int
-    tool: str
-    args: Any
+    tool: str = Field(description="the tool's name; a name the model made up, for a call "
+                      "that reached no tool, reads 'unknown' once its conversation is "
+                      "erased (v89)")
+    args: Any = Field(description="null once its conversation is erased (v89)")
     ok: bool
     error: str | None
     is_write: bool
@@ -283,6 +293,10 @@ class NewTenant(BaseModel):
                         description="demo | task:<task_id> | synthetic:<n>")
     daily_budget_usd: Text | None = Field(None, max_length=32,
                                           description="a decimal string, e.g. \"25.00\"")
+    retention_days: Days | None = Field(None, description="how long what its customers say "
+                                        "is kept, in days from a conversation's last turn "
+                                        "or closing (v89); default: the deployment's "
+                                        "PASAR_RETENTION_DAYS")
 
 
 class TenantCreated(BaseModel):
@@ -302,6 +316,26 @@ class TokenKeyCreated(BaseModel):
     key_id: str
     token_key: str = Field(description="shown once, and kept nowhere: the storefront signs "
                            "its customers' tokens with it (HS256, kid: key_id)")
+
+
+class CustomerErased(BaseModel):
+    user_id: str
+    erased: list[str] = Field(description="her conversations erased now -- none if every "
+                              "one of hers already was")
+
+
+class Retention(BaseModel):
+    days: int | None = Field(description="the tenant's own period, in days from a "
+                             "conversation's last turn or closing; null: the deployment's")
+    deployment_days: int | None = Field(description="PASAR_RETENTION_DAYS; null: none")
+    effective_days: int | None = Field(description="what the next sweep applies; null: what "
+                                       "customers said is kept until it is erased")
+    sweep_seconds: float = Field(description="how often a process sweeps (each its own); 0: "
+                                 "the operator's `gc` command does")
+
+
+class SetRetention(BaseModel):
+    days: Days | None = Field(description="1 to 3650; null: the deployment's period")
 
 
 class OutboxAck(BaseModel):
@@ -415,9 +449,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             log.warning("price book not seeded: is the database migrated?")
         if deployment is not None:
             await anyio.to_thread.run_sync(deployment.start)
+        sweeper = erasure.Sweeper(engine, settings, runtime.histories.erased, metrics).start() \
+            if settings.retention_sweep_seconds > 0 else None
         lag = asyncio.get_running_loop().create_task(watch_loop(metrics))
         yield
         lag.cancel()
+        if sweeper is not None:
+            await anyio.to_thread.run_sync(sweeper.stop)
         # A streamed turn whose client has gone runs on as a task: finished
         # before the process goes, as long as a turn may run.
         if streams:
@@ -594,15 +632,16 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     IdemKey = Annotated[str | None, Header(alias="Idempotency-Key")]
 
     def idempotent(tenant_id: str, key: str | None, request: Request, body: BaseModel,
-                   stream: bool = False) -> Response | None:
+                   stream: bool = False, cid: str | None = None) -> Response | None:
         """The stored answer, if this key has one -- the bytes the first
         request was sent; a stream asked for again gets its last event -- or
-        None to run the request."""
+        None to run the request. `cid`: the conversation a message is for,
+        whose erasure takes the key and its answer with it (v89)."""
         if key is None:
             return None
         rh = request_hash(request.method, request.url.path, body.model_dump_json().encode())
-        request.state.idem_hash = rh
-        got = idem.begin(tenant_id, key, rh)
+        request.state.idem_hash, request.state.idem_cid = rh, cid
+        got = idem.begin(tenant_id, key, rh, cid)
         if isinstance(got, datetime):
             request.state.idem_held = got       # the hold, by its time (forget_later)
             return None
@@ -624,13 +663,14 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if key:
             status, body = response.status_code, response.body.decode()
             rh, held = request.state.idem_hash, getattr(request.state, "idem_held", None)
+            cid = getattr(request.state, "idem_cid", None)
             try:
-                idem.complete(tenant_id, key, status, body, rh, held)
+                idem.complete(tenant_id, key, status, body, rh, held, cid)
             except Exception as e:
                 if not unavailable(e):
                     raise
                 runtime.later(("answer", tenant_id, key), lambda conn: idem.complete_in(
-                    conn, tenant_id, key, status, body, rh, held))
+                    conn, tenant_id, key, status, body, rh, held, cid))
         return response
 
     def forget_later(request: Request, tenant_id: str, key: str | None,
@@ -649,6 +689,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if not key or held is None:
             return
         rh = getattr(request.state, "idem_hash", None)
+        cid = getattr(request.state, "idem_cid", None)
 
         def settle(conn: Any) -> None:
             done = None if turn is None else conn.execute(
@@ -659,7 +700,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                 idem.forget_in(conn, tenant_id, key, held)
             else:
                 body = JSONResponse(sent(TurnResult, to_her(who, done.payload))).body.decode()
-                idem.complete_in(conn, tenant_id, key, 200, body, rh, held)
+                idem.complete_in(conn, tenant_id, key, 200, body, rh, held, cid)
 
         runtime.later(("key", tenant_id, key), settle)
 
@@ -837,7 +878,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         thread = anyio.to_thread.run_sync
         tenant_id, idempotency_key = who.tenant_id, scoped(who, idempotency_key)
         if idempotency_key is not None:
-            stored = await thread(idempotent, tenant_id, idempotency_key, request, body, stream)
+            stored = await thread(idempotent, tenant_id, idempotency_key, request, body, stream,
+                                  cid)
             if stored is not None:
                 return stored
         try:
@@ -1000,6 +1042,57 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         with engine.connect() as conn:
             return usage_report(conn, tenant_id, group_by, day(since), day(until))
 
+    # --- erasure (v89) ------------------------------------------------------
+    @app.post("/v1/conversations/{cid}/erase", response_model=Conversation, tags=["erasure"],
+              responses=TOKEN_ERRORS)
+    def erase_conversation(cid: Cid, tenant_id: Tenant) -> Any:
+        """What was said in the conversation, erased (erasure.py): its
+        messages, its events (one, conversation.erased, is left), its tool
+        calls' arguments, errors and ids and a tool's name the model made up,
+        the answers kept for retries of its messages -- and it is closed. Its row,
+        its counts and its cost, and the ledger's and the audit log's rows,
+        stay, by id. The storefront's API key (a customer's token: 403); 409
+        while a turn runs in it. Asked again, the same answer."""
+        if erasure.erase_conversation(engine, tenant_id, cid):
+            runtime.histories.erased(cid)
+            metrics.conversations_erased.labels("request").inc()
+        return runtime.get_conversation(tenant_id, cid)
+
+    @app.post("/v1/customers/{user_id}/erase", response_model=CustomerErased,
+              tags=["erasure"], responses=TOKEN_ERRORS)
+    def erase_customer(user_id: Annotated[str, Path(pattern=NAME)], tenant_id: Tenant) -> Any:
+        """Every conversation of the customer's, erased as one is -- all or
+        none: 409 while a turn runs in one of them (try again after it), 404
+        for a customer the tenant does not have. Her rows in the commerce
+        world -- her account, her orders -- are not erased (erasure.py)."""
+        cids = erasure.erase_customer(engine, tenant_id, user_id)
+        for c in cids:
+            runtime.histories.erased(c)
+        if cids:
+            metrics.conversations_erased.labels("request").inc(len(cids))
+        return {"user_id": user_id, "erased": cids}
+
+    def retention_view(days: int | None) -> dict[str, Any]:
+        return {"days": days, "deployment_days": settings.retention_days,
+                "effective_days": days or settings.retention_days,
+                "sweep_seconds": settings.retention_sweep_seconds}
+
+    @app.get("/v1/retention", response_model=Retention, tags=["erasure"],
+             responses=TOKEN_ERRORS)
+    def get_retention(tenant_id: Tenant) -> Any:
+        """How long what the tenant's customers say is kept: a conversation's
+        text is erased this many days after its last turn or its closing."""
+        return retention_view(erasure.retention(engine, tenant_id)[1])
+
+    @app.put("/v1/retention", response_model=Retention, tags=["erasure"],
+             responses=TOKEN_ERRORS)
+    def put_retention(body: SetRetention, tenant_id: Tenant) -> Any:
+        """The tenant's own period, from the next sweep on (null: the
+        deployment's). A shorter one erases, at that sweep, every
+        conversation already past it."""
+        erasure.set_retention(engine, tenant_id, body.days)
+        return retention_view(body.days)
+
     # --- the operator -------------------------------------------------------
     Operator = Depends(operator)
 
@@ -1021,6 +1114,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             digest = seed_tenant(engine, body.tenant_id, body.name, body.world, budget)
         except ValueError as e:
             raise E.BadRequest(str(e)) from None
+        if body.retention_days is not None:
+            erasure.set_retention(engine, body.tenant_id, body.retention_days)
         key_id, secret = create_key(engine, body.tenant_id)
         return {"tenant_id": body.tenant_id, "world": body.world, "world_digest": digest,
                 "key_id": key_id, "api_key": secret}

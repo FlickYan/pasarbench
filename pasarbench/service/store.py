@@ -182,6 +182,9 @@ def make_engine(url: str, *, pool_size: int = 10, max_overflow: int = 20,
             cur.execute("PRAGMA journal_mode=WAL")
             cur.execute(f"PRAGMA busy_timeout={int(SQLITE_BUSY_SECONDS * 1000)}")
             cur.execute("PRAGMA synchronous=NORMAL")
+            # What is deleted is overwritten in the file (v89: an erasure is
+            # erased), whatever the build's default.
+            cur.execute("PRAGMA secure_delete=ON")
             cur.close()
 
         @event.listens_for(engine, "begin")

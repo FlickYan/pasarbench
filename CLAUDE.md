@@ -38,15 +38,23 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
   storefront signs, each key derived from `PASAR_TOKEN_SECRET` and its
   `token_keys` row (the database holds no key), `Tokens.verify` saying why it
   refuses; `create_token_key`/`revoke_token_key`.
+- `pasarbench/service/erasure.py` — retention and erasure (v89):
+  `erase_conversation`/`erase_customer` (one transaction, a thousand ids a
+  statement; `conversation.erased` written before the other events go),
+  `sweep` (fifty a transaction, a keyset through `ix_conversations_unerased`,
+  run again on a deadlock), `Sweeper` (each process's thread); migration 0005
+  (the columns, then the kept answers tagged in a statement of its own, the
+  partial indexes CONCURRENTLY).
 - `pasarbench/service/config.py` — every `PASAR_*` setting.
 - `tests/test_service.py` — the service suite.
 - `scripts/load_test.py` — load test (`--statements`, `--db-latency-ms`,
   `--root`, `--concurrency`, `--turns`; `--stream` and `--provider FIRST,EACH`
   for streamed turns on a stand-in provider, v87; `--customer-tokens`: each
-  worker's turns on its customer's own token, v88).
+  worker's turns on its customer's own token, v88; `--keys`: an
+  Idempotency-Key on every turn, v89).
 - `docs/SERVICE.md` — the service's design, its measurements by version, and
   the roadmap ("Not built yet, in the order they matter").
-- `docs/WHAT_FAILED.md` — numbered entries (latest: #77) of what went wrong and
+- `docs/WHAT_FAILED.md` — numbered entries (latest: #78) of what went wrong and
   how it was found and fixed.
 - `README.md` — status table, one row per area, with each version's line.
 
@@ -54,9 +62,9 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
 
 ```bash
 bash run_tests.sh                       # everything, as CI runs it
-python -m tests.test_service            # service suite: 260 checks on SQLite
+python -m tests.test_service            # service suite: 295 checks on SQLite
 PASAR_TEST_POSTGRES_URL=postgresql+psycopg://USER@HOST:PORT/DB \
-  python -m tests.test_service          # + 172 on PostgreSQL (the DB is wiped)
+  python -m tests.test_service          # + 219 on PostgreSQL (the DB is wiped)
 python scripts/load_test.py --database-url postgresql+psycopg://... \
   --turns 400 --concurrency 1 --statements --json out.json
 ```
@@ -76,7 +84,7 @@ path is long (macOS caps a socket path at 103 bytes) and connect over
 40 statements a turn instead of 15) and `pg_stat_statements.track_utility = on`;
 `CREATE EXTENSION pg_stat_statements` in the database the load test uses. On
 macOS the suite skips the profiler's checks (no per-thread CPU clocks) and
-SQLite shows 260 passed and 3 skipped (v88); the load test reads the server's CPU with
+SQLite shows 295 passed and 3 skipped (v89); the load test reads the server's CPU with
 `ps` and the machine's with `host_statistics`. Numbers measured here are not
 comparable with the earlier 2-vCPU Linux ones: measure the previous version
 again beside the new one (`--root` on a `git archive` of its commit).
@@ -131,6 +139,16 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   `conversation_to_her`): a field added to an answer, an event or a
   conversation is checked for operator words — a provider's error, an
   endpoint, a prompt — before her token can read it (#77).
+- An erasure leaves ids and numbers, never what she said: a column added
+  that can hold her words (a message, an argument, an error, a name the
+  model wrote, a kept answer) is added to `erasure.py`'s statements and to
+  `test_erasure`'s look for her marks; a key's answer names its conversation
+  (#78).
+- A keyset is written as a range and a filter, `created_at >= a AND
+  (created_at > a OR id > b)`: as an OR of two, PostgreSQL's generic plan
+  read every row the index holds (#78).
+- An erasure of many ids chunks them (`erasure.CHUNK`): PostgreSQL takes at
+  most 65,535 parameters a statement, and psycopg's error has no SQLSTATE.
 - Docs are written in the project's plain, measured voice: numbers measured,
   never estimated; what it does not do is stated too.
 
@@ -145,7 +163,7 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   those.
 - Ask before pushing, deleting, or anything that can't be undone.
 
-## Where it stands (v88, delivered 2026-12-04)
+## Where it stands (v89, delivered 2026-12-05)
 
 - v84: one statement a step on PostgreSQL (30.8 statements a turn, from 60.7).
 - v85: fewer reads a turn: slice in one statement, a read tool call as its
@@ -187,8 +205,30 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   Three reviews (correctness, security, mutation): 13 defects fixed, 42
   surviving mutants → 35 caught, 6 equivalent, 1 needing a test clock;
   WHAT_FAILED #77.
-- Tests: SQLite 260 passed, 3 skipped; with PostgreSQL 432 passed, 0
-  failed, 2 skipped (both for the platform); pyflakes 42 (as v87).
+- v89: retention and erasure (`erasure.py`, migration 0005). A storefront
+  erases a conversation (`POST /v1/conversations/{id}/erase`) or every one
+  of a customer's (`/v1/customers/{user_id}/erase`; all or none, 409 while
+  a turn holds one); a tenant's period (`PUT /v1/retention`, or
+  `PASAR_RETENTION_DAYS`) erases a conversation that many days after its
+  last turn or closing, each process sweeping every
+  `PASAR_RETENTION_SWEEP_SECONDS` (an hour; 0: `gc` does). Messages,
+  events (one `conversation.erased` left), tools' arguments, errors, call
+  ids, a made-up tool name (`unknown`) and the kept answers of its keys
+  (tagged with their conversation; 0005 tags those kept before it, in a
+  statement after the columns commit) go; ids, counts, cost and the ledger
+  stay; the commerce world stays (roadmap item 2). SQLite `secure_delete`
+  on. Replay leaves out a customer with an erased write. Measured beside
+  v88 on the Mac: a turn unchanged (10.7 / 10.8 statements, CPU 2.4 / 3.2
+  ms at 1 / 16 clients; with a key each turn 17.7 / 17.8); a sweep alone
+  1,097–1,373 conversations a second, not paced: beside one client's turns
+  it took a third of their rate while it ran (16 clients: a median 7.5%, on
+  a machine in use). A customer of 66,000 one-message conversations erased
+  in 2.0 s; the API's erasure is one transaction within `PASAR_DB_TIMEOUT`
+  (60,000 conversations with 1.2M messages was past it), the CLI's has no
+  bound. Three reviews in two passes (privacy, correctness, mutation);
+  WHAT_FAILED #78.
+- Tests: SQLite 295 passed, 3 skipped; with PostgreSQL 514 passed, 0
+  failed, 2 skipped (both for the platform); pyflakes 42 (as v88).
 - Not decided (the user's call): adding `cryptography` for keys of which the
   service keeps only the public half (Ed25519/ES256; its install was refused
   by the permission check in v88, so tokens are HS256 with derived keys);
@@ -197,9 +237,10 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
 
 ## Next
 
-v89 — **Retention and erasure** (roadmap item 1): a per-tenant retention
-period for what customers said, and an erase-a-customer path (the ledger and
-audit rows keep ids, not text). Before starting, read the roadmap in
-`docs/SERVICE.md` again (it is the source of truth for the order), and the
-v88 section's "What it does not do" (no limit a customer — roadmap item 2 —,
-no single-token revocation, HS256 shared keys).
+v90 — **A customer's own limits** (roadmap item 1): a rate and a budget a
+customer's token is held to (her conversations at once, her turns an hour),
+so that one customer cannot spend her storefront's rate or day's budget.
+Before starting, read the roadmap in `docs/SERVICE.md` again (it is the
+source of truth for the order), and v89's "What it does not do" (the
+commerce world not erased, a sweep not paced, the API's erasure bounded by
+one transaction — roadmap item 2).

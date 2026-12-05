@@ -110,6 +110,16 @@ What holds it together, and how each claim is checked:
   from are not shown her. A turn on her token runs as many statements as one
   on the storefront's key, and a token is verified in 6 µs
   ([below](#a-customers-own-token-v88)).
+- **What a customer said can be erased.** A storefront erases one
+  conversation, or every one of a customer's, all or none; a tenant's
+  period erases a conversation that many days after its last turn, each
+  process sweeping a batch at a time through an index of what is left. Her
+  messages, events, tools' arguments and errors and the answers kept for
+  retries go; ids, counts, cost and the ledger stay. A turn is never erased
+  under, and a kept answer never comes back. A turn costs what it did (10.7
+  statements); a sweep alone erased 1,097–1,373 conversations a second, and
+  takes from the turns beside it while it runs
+  ([below](#retention-and-erasure-v89)).
 
 An independent review of the service before release reported thirteen defects
 — a model's bad arguments could crash a turn, a key could be freed after its
@@ -155,11 +165,20 @@ it, her list a scan of her tenant's conversations, a lifetime check `nan`
 turned off, a migration that could not be run again — and 42 mutants its
 checks let pass, 35 of them caught now (six of the rest no check can tell
 from the code); writing one of those checks found the CLI taking the key as
-an argument after all. Each is fixed and tested before release (#77).
+an argument after all. Each is fixed and tested before release (#77). The
+reviews of v89's erasure, in two passes, reproduced answers kept before its
+migration that an erasure did not reach and a retry gave back, a tool's name
+the model made up kept, an erased conversation's event a reader on SQLite
+never saw, a customer of more than 65,535 conversations who could not be
+erased, a sweep that deadlocked with a customer's erasure and was not run
+again, and — made by a fix — a migration that held three tables while it
+tagged a day's answers; and mutants its checks let pass, 27 of which have a
+check now. Each is fixed and tested before release, or, where it is a bound,
+documented (#78).
 
 ```
 pip install -r requirements-service.txt      # the benchmark itself still needs nothing
-python -m tests.test_service                 # 260 checks on SQLite; PASAR_TEST_POSTGRES_URL, 172 more
+python -m tests.test_service                 # 295 checks on SQLite; PASAR_TEST_POSTGRES_URL, 219 more
 python scripts/service_sweep.py --self-test  # the real-model kit on a stand-in provider: no key
 ```
 
@@ -270,6 +289,19 @@ as the key is sent:
 T=eyJhbGciOiJIUzI1NiIs...
 curl -s localhost:8000/v1/conversations -H "Authorization: Bearer $T" \
      -H "Content-Type: application/json" -d '{}'            # hers: no user_id to give
+```
+
+**What customers said, erased** (v89). A tenant keeps its conversations' text
+for a period of its own (or the deployment's `PASAR_RETENTION_DAYS`) after
+their last turn, and erases a conversation, or every one of a customer's,
+when asked — with its key, not her token:
+
+```bash
+curl -s -X PUT localhost:8000/v1/retention "${J[@]}" -d '{"days": 90}'
+#  {"days": 90, "deployment_days": null, "effective_days": 90, "sweep_seconds": 3600.0}
+curl -s -X POST localhost:8000/v1/customers/U002/erase "${J[@]}"
+#  {"user_id": "U002", "erased": ["cv_2c8a...", ...]}       a turn running in one: 409, none
+python -m pasarbench.service erase-customer acme U002      # the same, from the shell
 ```
 
 ---
@@ -514,6 +546,12 @@ table below); a tampered row found.
   `escalation.created` ticket in the same transaction as the escalation (a relay
   reads `GET /v1/admin/outbox` and acknowledges); `usage_ledger` one row per
   model call.
+- **Retention and erasure** (v89, `erasure.py`): a conversation's text — its
+  messages, events, tool calls' arguments and errors, the answers kept for
+  retries — is erased when its storefront asks, or once its tenant's period
+  has passed since its last turn or its closing; its ids, counts, cost and
+  outcomes stay, and so does the ledger. The world's rows stay too: they are
+  what was done, not what was said ([below](#retention-and-erasure-v89)).
 - **SQLite** for one machine and the tests (WAL, foreign keys on, a write
   transaction takes the database's write lock at BEGIN); **PostgreSQL** for
   anything with more than one process.
@@ -609,6 +647,7 @@ runs it:
 | limits a deployment shares | 16 calls at once shared out 6, 5 and 5, and given back by a process that leaves at once and by one that dies within three heartbeats; a limit resized under waiting threads and coroutines, and shrunk below the slots in use; a tenant's bucket for two processes refusing the 4th request where each process's own admitted 6, remembering a refusal until the time it gave, draining a bucket spent under a slower rate at the new one, two processes with different rates on one bucket admitting no more than the looser allows, 24 clients on 4 processes at 3,000 a second admitting no more than the limit, a full bucket whose time is ahead saying how far, and on a database not migrated counting alone, as v81 did; a stop held on a heartbeat that never ends going within its timeout, and no row written after it; a breaker opening in one process held open in the other and adopted once; a call not sent, nor sent again, once its provider's breaker is open, and not counted the provider's failure; two servers on one database refusing a tenant's 3rd request whichever it reaches; `auto` sharing on PostgreSQL, and on SQLite for `serve --workers 2`; a malformed `PASAR_WORKERS` stopping `serve` alone; on PostgreSQL, with heartbeats 30 s apart, a join, a leave and an opening heard at once, a listener whose session is ended listening again with nothing logged outside the service's lines, and the tables UNLOGGED — on both databases |
 | tokens streamed (v87) | a streamed answer put back together is what the backend's `parse()` reads of the whole one, for chat completions and Anthropic's messages, the shapes providers send among them (tool calls with no index or two under one, names repeated or split, usage in the choice or null, reasoning and thinking left out); the stream read as Server-Sent Events are at every size of piece from one byte to all of it (CR, LF, CRLF and no other line end — U+2028 raw ends none —, a byte order mark, blank data, a byte not UTF-8); an error in a stream the refusal the same error is as a status, retried alike; a stream that ends before its answer says why it stopped (`[DONE]` or not, mid-event or not) a dropped connection, retried, and one dropped after its answer whole kept; a provider that answers whole read as whole; an astral character sent as two escaped halves said and kept as one; through the service: the first text read while the provider still held the rest, no id on a delta, the pieces together the step's `model.call` and the reply, a failed attempt withdrawn before the next — every character it sent first —, frames run together at most every interval and each attempt's first at once, a cancelled or failed turn's waiting text sent before its end, U+2028 escaped in every frame, nothing of it logged, a model that does not stream and a call never made said to be neither, `first_token_ms` and its histogram; the provider's connection kept across an error in its stream; the load test's reader; on both databases. Each fix's defect was put back and its check failed: 16 mutants, 16 caught |
 | a customer's own token (v88) | a token as a storefront's JWT library signs it taken, and 50 that are not each refused saying why — a signature cut short or of another tenant's key, `alg` none or HS512, `crit`, a kid that is not a string, a part spelled two ways, NaN, times before the epoch or past any, a lifetime past `PASAR_TOKEN_MAX_SECONDS` (at its default and at 600), half a surrogate pair, 4097 characters, each bound at its edge; a revoked key refused once its 30 s are out, a rotated secret, a row moved to another tenant or given another salt; the key derived as it always was (a known answer); her conversations alone — another customer's 404 read, posted to, streamed, closed, listed or paged past, no lease taken or event written —, opened for her on the model and market signed for; the ledger, the audit log and the system prompt 403; a failed provider's words and her model's `base_url` not shown her — in the answer, the stream, the events, the replay under her key, and the answer kept once the database lost it; her Idempotency-Keys apart from another customer's and the storefront's, the storefront's as v87's; her token held to the tenant's rate; only the operator makes or revokes a key; a database that does not answer a 503, not a refused token; one not migrated to 0004 refusing tokens and serving keys, asked once in 30 s; 0004 run again after it was cut off, and over an invalid index; her list by its index on a tenant among others (EXPLAIN); a turn on her token as many statements as on the key; the CLI, which takes no key as an argument; CORS from the origins named alone; the load test's `--customer-tokens`; on both databases. Each check was shown to fail with its defect put back: of 177 mutants, 42 passed the first checks; 35 are caught now, six no check can tell from the code as it is, and one (a warning every 30 s, not every minute) only a clock of the test's own could |
+| retention and erasure (v89) | a conversation erased by the storefront's key — her token 403, another tenant's 404 — and every one of a customer's, all or none (409 while a turn holds one; 66,000 of them in one transaction, past PostgreSQL's 65,535 parameters a statement); what she said in none of its rows — messages, events, tool calls' and actions' arguments, errors and ids, a tool's name the model made up, the answers kept under its keys — nor in SQLite's file; the ledger, the opening's key and the world's rows kept; a turn whose lease expired, erased under it, writing nothing after, nor its key's answer, nor an answer owed while the database did not answer; an answer kept as the erasure runs waiting for it (PostgreSQL) and keeping nothing; a reader past every event told, on SQLite too; a conversation closed as it is erased closed once; the history cache keeping out what its process erased; replay leaving out a customer with an erased write and running the rest; a period set by the API, the tenant's creation and the CLI, within its bounds; a sweep a batch at a time from where the last ended, past a conversation a turn holds, checking its last turn again, run again on a deadlock, counted as each batch commits; the sweeper's first sweep within a minute, and its failures counted and survived; its plans by index on a tenant among others, custom and generic, the tenant's erased years left behind (20 rows in 4 buffers of 20,000) and a tenant with none past its period read in 2; 0005 run again after it was cut off, tagging the answers kept before it in a statement of its own, its indexes partial and built CONCURRENTLY; the settings and the CLI; on both databases. Of 103 mutants of the new code, 38 passed the first checks: 26 have a check now, one would need an erasure held between two statements, the rest make no difference a check can see; of 34 mutants of the reviews' fixes, 30 failed a check, three make no difference, one has a check now |
 | a model call's transport | the same request through urllib and httpx side by side — the body byte for byte, the key, the content type, the user agent — the same answer, three calls over one connection kept alive; the same failures (a 503 and a 400 word for word, retried and not; a timeout, a refused connection); a redirect followed nowhere, the key never reaching the host it names |
 | the profiler | against threads whose CPU is known: a long call charged 0.392 s of its 0.400, short bursts between waits 0.165 of 0.166, a thread waiting throughout nothing, and the stacks' sum the process's CPU; the endpoint is the operator's, runs one at a time (409), ends on DELETE; the CLI's summary and folded stacks |
 | schema | migration to head equals `schema.py`, 0003's shared tables included; down and up again; 0002 on a database that has tenants: each gets its sequence after its counter, and down again the counter takes the last value back |
@@ -1931,6 +1970,196 @@ What it does not do:
 - **An API key's request with `"user_id": null`** is told the field is
   required (422), where v87 said it should be a string.
 
+### Retention and erasure (v89)
+
+Through v88 a conversation was kept for as long as the database was: every
+message a customer typed, every reply, every argument the agent gave a tool —
+an address she changed to, the reason she gave for a return — and the answers
+kept for retries, which repeat them. Nothing removed any of it, and no
+customer could ask for it to go.
+
+v89 erases what was said and keeps what was done (`erasure.py`):
+
+1. **Erasing a conversation** closes it and removes its text in one
+   transaction: its messages (the system prompt's too — its digest stays on
+   the conversation), its events (one `conversation.erased {why}` is left,
+   written before the others go, so that a reader picking up with `?after=`
+   is told), its tool calls' and actions' arguments and errors, the rows a
+   write changed, the calls' ids and a tool's name the model made up
+   (`unknown`), and the answers kept under its messages' Idempotency-Keys.
+   What stays is ids, numbers and outcomes: the conversation's row, its
+   turns, usage and cost; each tool call's tool, whether it ran and was
+   allowed, the writes it read and made and the ids it drew; and the
+   ledger's rows — what the tenant was charged does not change when a
+   customer is erased.
+2. **The storefront asks**, with its API key: `POST /v1/conversations/{id}/erase`,
+   or `POST /v1/customers/{user_id}/erase` for every conversation of hers —
+   all or none (66,000 conversations of a message each in 2.0 s). A customer's own
+   token is refused (403): the record of what the agent did for her is the
+   storefront's to keep or erase, not her client's. The CLI does the same
+   (`erase-conversation`, `erase-customer`).
+3. **A turn is never erased under.** A conversation a turn holds answers 409
+   (try again after it); one whose lease has expired — its process stopped —
+   is erased, and its lease cleared in the statement that checks: a turn that
+   asks for it after is refused (closed), and a turn still running somewhere
+   finds its lease gone at its next write and writes nothing more.
+4. **A kept answer cannot come back.** A message's key now names its
+   conversation (migration 0005, which tags those kept before it too): the
+   erasure deletes it, and an answer being kept as the erasure runs meets it
+   on the key's row — kept first, it is deleted; kept after, it finds the row
+   gone and the conversation erased (read `FOR SHARE`, which waits for an
+   erasure under way), and keeps nothing. The erasing process keeps the
+   conversation out of its history cache, even from a turn that ended just
+   before.
+5. **Retention**: a tenant's period (`PUT /v1/retention`, `retention_days`
+   when it is made, or the CLI's `retention`; otherwise the deployment's
+   `PASAR_RETENTION_DAYS`; unset, kept until erased) erases a conversation
+   that many days after its last turn or its closing. Each process sweeps for
+   them every `PASAR_RETENTION_SWEEP_SECONDS` (an hour; 0: the operator's
+   `gc` does), fifty a transaction, oldest first, through an index of the
+   conversations not yet erased — an erased one leaves it, so a sweep never
+   walks the years it has already erased — and passes over one a turn holds,
+   for the next sweep. Two processes sweeping at once erase each
+   conversation once; a batch that deadlocks with a customer's erasure is run
+   again.
+6. **Replay says what it can no longer run.** A customer one of whose writes
+   was erased has no arguments left to rebuild her world with: replay leaves
+   her out — none of her calls run, her rows compared on neither side — and
+   runs everyone else's; an erased read is not run, and leaves no one out.
+   The report counts both (`erased`).
+
+Measured on the same machine as v88 — an Apple M5, PostgreSQL 16.15 —
+2026-12-05, on the mock model: v88 and v89 alternating, every run from an
+empty database. Three runs each of 2,000 turns at one client and at sixteen,
+two with the database 1 ms further off (600 and 2,000 turns; the relay added
+0.99–1.20 ms a round trip), and three each with an Idempotency-Key on every
+turn (`--keys`, new in v89's load test: what 0005 adds to a turn, a key's
+conversation and its index entry); median, and the range:
+
+| PostgreSQL, one process | v88 | v89 |
+|---|---|---|
+| 1 client: turns a second | 198.5 (196.3–200.5) | 196.7 (195.7–203.8) |
+| … the server's CPU a turn (ms) | 2.4 (2.3–2.4) | 2.4 (2.3–2.4) |
+| … a turn, p50 / p95 / p99 (ms) | 4.6 / 6.4 / 7.0 | 4.6 / 6.5 / 7.5 |
+| 16 clients: turns a second | 395.1 (376.6–407.9) | 401.4 (389.5–402.9) |
+| … the server's CPU a turn (ms) | 3.3 (3.2–3.3) | 3.2 (3.2–3.3) |
+| … a turn, p50 / p95 / p99 (ms) | 36.9 / 48.3 / 59.4 | 36.4 / 48.0 / 56.0 |
+| further off, 1 client: turns a second | 33.8 (33.6–33.9) | 33.8 (33.7–33.9) |
+| … the server's CPU a turn (ms) | 7.75 (7.70–7.80) | 7.65 (7.50–7.80) |
+| … a turn, p50 / p95 / p99 (ms) | 25.6 / 39.1 / 45.5 | 25.6 / 39.0 / 47.0 |
+| further off, 16 clients: turns a second | 413.9 (411.5–416.2) | 418.9 (410.0–427.7) |
+| … the server's CPU a turn (ms) | 3.00 (3.00–3.00) | 2.95 (2.90–3.00) |
+| … a turn, p50 / p95 / p99 (ms) | 34.8 / 44.3 / 57.8 | 34.5 / 44.0 / 56.3 |
+| a key each turn, 1 client: turns a second | 166.8 (166.0–167.1) | 166.2 (162.7–168.9) |
+| … the server's CPU a turn (ms) | 2.8 (2.8–2.8) | 2.8 (2.8–2.8) |
+| … a turn, p50 / p95 / p99 (ms) | 5.6 / 7.6 / 8.3 | 5.6 / 7.6 / 8.2 |
+| a key each turn, 16 clients: turns a second | 307.7 (305.7–308.2) | 302.8 (286.6–306.6) |
+| … the server's CPU a turn (ms) | 4.4 (4.3–4.4) | 4.4 (4.3–4.7) |
+| … a turn, p50 / p95 / p99 (ms) | 48.5 / 60.7 / 68.3 | 49.6 / 61.8 / 69.4 |
+| a turn's statements, 1 and 16 clients (further off; a key each turn) | 10.7, 10.8 (11.1, 10.8; 17.7, 17.8) | 10.7, 10.8 (11.1, 10.8; 17.7, 17.8) |
+| conversations' updates that were HOT, 1 and 16 clients (further off) | 100.0%, 99.3% (94.5%, 88.4%) | 100.0%, 99.4% (94.5%, 88.5%) |
+
+The sweep, on a backlog: 6,000 turns' conversations made by the load test
+and aged sixty days, with 20,100 conversations, 1,260,220 messages,
+1,460,220 events, 420,060 tool calls and actions, and 200,000 kept answers
+— a tenant's first sweep after a 30-day period is set, every run from the
+same copy of it:
+
+| a sweep alone, 3 runs | |
+|---|---|
+| conversations erased a second | 1,126 (1,097–1,373) |
+
+| turns beside a process's own sweeper, alternating with none | 1 client (2 runs each) | 16 clients (5 rounds) |
+|---|---|---|
+| turns a second, without a sweep | 192.1 (187.6–196.5) | 283.1 (205.1–361.6) |
+| … with one under way | 128.8 (121.0–136.7) | 230.7 (197.5–325.2) |
+| the server's CPU a turn, the sweeper's own in it, without → with (ms) | 2.4 → 3.1 | 4.4 → 4.8 |
+| a turn's p50 / p99, without (ms) | 4.8 / 7.5 | 52.1 / 94.9 |
+| … with (ms) | 6.1 / 16.2 | 57.7 / 109.3 |
+
+After it, the backlog's tables held no message and no kept answer, one
+event a conversation (its `conversation.erased`), and every tool call and
+action row, without their arguments. At 16 clients the machine was not quiet
+— it was in use — and the runs vary more from round to round than with a
+sweep or without. Of seven alternating rounds, two are left out: in them
+other work took 80–86 ms of CPU a turn beside the run without a sweep (the
+load test's `rest`; 6.6–12.8 in the five kept). In the five, turns beside a
+sweep ran 1.2–28.8% slower than their round's without (median 7.5%), the
+sweep had erased 11,650–20,100 of the 20,100 by the run's end, and in one a
+turn's p99 was 944.7 ms, where its round without had 132.0.
+
+What it says:
+
+- **A turn costs what it did.** Nothing a turn runs is new but the key's
+  conversation, written in the INSERT it was: the same statements a turn
+  (10.7 and 10.8; 17.7 and 17.8 with a key each turn), the same CPU within
+  the runs' ranges, and as many of the conversations' updates HOT — the
+  index 0005 adds is on columns a turn does not change (`tenant_id`,
+  `created_at`; the row leaves it when `erased_at` is set, which a turn
+  does not do). The keys' completing UPDATE stays HOT as it was (87.3% and
+  59.9% of them, v88 88.7% and 58.6%): it does not change the column the
+  new index holds.
+- **A sweep costs turns while it runs, and it is not paced.** Alone, one
+  process erased 1,097–1,373 conversations a second — on average 63
+  messages, 73 events, 21 tool calls and as many actions, and 10 kept
+  answers each. Beside one client's turns, on a machine that is the
+  database's too, it took a third of their rate and doubled their p99 while
+  it ran; beside sixteen clients', a median 7.5% of their rate, on a machine
+  in use. In a deployment's steady state a sweep erases an hour's
+  conversations an hour; the first after a period is set erases the
+  tenant's backlog, batch after batch until it is done.
+- **A customer's erasure is one transaction**: 66,000 conversations of a
+  message each took 2.0 s (two runs); one of 60,000 with 1.2 million
+  messages, in the review, was more than a request is given (below).
+
+What it does not do:
+
+- **The commerce world is not erased**: her customer row (name, email,
+  phone), her orders and their addresses, and the reasons and messages tools
+  wrote there — a refund's reason, a message to a seller — which the outbox's
+  tickets copy. They are the storefront's records of what was done, which the
+  tools read and replay compares; erasing them is a change to her world, not
+  to a conversation (the roadmap's item 2).
+- **Replay thins with retention**: a customer drops out of it once a
+  conversation of hers with a write is erased — with a period, in time, most
+  of a tenant's customers. Replaying the rest from where an erased one left
+  her world needs that world kept, which it is not.
+- **What a provider was sent is the provider's**, and another process's
+  history cache keeps an erased conversation's messages until they are
+  evicted (`PASAR_HISTORY_CACHE_MB`) or it restarts — never shown, as the
+  conversation is closed.
+- **A rolling upgrade has a window**: the answers a v88 process keeps after
+  0005 has run name no conversation, and an erasure does not reach them.
+  They go when they expire and `gc` forgets them. Expired keys of every kind
+  are `gc`'s to forget, as before: a sweep does not (an hourly look on every
+  process through a table no index orders by expiry).
+- **Erased from the tables, not at once from the disk**: PostgreSQL keeps a
+  deleted row's bytes in the file at least until it vacuums the table — which,
+  compacting the page, may write over them, or leave them until a row takes
+  their place — and its WAL, a replica and a backup keep what they hold for
+  as long as they are kept. SQLite overwrites them as it deletes
+  (`secure_delete`, set on every connection), but its write-ahead log keeps
+  the pages it held until a checkpoint resets the log and later writes take
+  their place (`PRAGMA wal_checkpoint(TRUNCATE)` empties it at once; the
+  review found her words in it after 30 more turns).
+- **A sweep is not paced** (above): the first after a period is set, on a
+  tenant with months of conversations, runs batch after batch beside its
+  turns. Set the period when turns are few, or sweep with `gc` when it suits
+  (`PASAR_RETENTION_SWEEP_SECONDS=0`).
+- **A request erases what one transaction can in `PASAR_DB_TIMEOUT`**: a
+  customer of 60,000 conversations and 1.2 million messages was past it in
+  the review — 503 after 10 s, nothing erased, and for a second after, the
+  process refused others' requests, as it does when the database does not
+  answer. The CLI's `erase-customer` has no bound (the roadmap's item 2).
+- **Each tool call's result digest stays** (16 hex digits of a SHA-256): it is
+  what replay compared, and a guess at a short result could be checked
+  against it. So does the ledger's `served_model`, the model's name as its
+  provider reported it.
+- **The deployment's period is a default, not a cap**: a tenant may set a
+  longer one, up to ten years. Each process reads `PASAR_RETENTION_DAYS` from
+  its own environment — set it the same on all.
+- **A customer's own token cannot erase**, nor read or set the period.
+
 ### With a real model
 
 The load test runs the service's own mock agent, so that what it measures is
@@ -2030,6 +2259,8 @@ found [WHAT_FAILED #67](WHAT_FAILED.md).
 | `PASAR_CONVERSATION_MAX_STEPS` | 0 | model calls a conversation may make in all; 0 is no cap (the kit sets the benchmark's 30) |
 | `PASAR_LEASE_SECONDS` | 60 | renewed every third of it while a turn runs; a dead process frees its conversation within one |
 | `PASAR_IDEMPOTENCY_HOURS` | 24 | |
+| `PASAR_RETENTION_DAYS` | — | days a conversation's text is kept after its last turn or its closing, for a tenant that sets no period of its own (`PUT /v1/retention`); 1 to 3650; unset, kept until erased (v89). The same on every process |
+| `PASAR_RETENTION_SWEEP_SECONDS` | 3600 | how often each process sweeps for conversations past their tenant's period and erases them; 1 or more, or 0: none (`gc` does) |
 | `PASAR_STRICT_MONEY` | 1 | the platform's money guard |
 | `PASAR_KEEP_ALIVE_SECONDS` | 75 | how long `serve` keeps an idle connection: longer than a load balancer's usual 60, so the balancer closes first (v81) |
 | `PASAR_SLICE_CACHE` | 2000 | customers' slices kept per process, by the write each was read at; 0 where another system writes the world tables (Measured, v80) |
@@ -2040,7 +2271,10 @@ first, then a release that stops using a column, then one that drops it);
 `create-key` / `revoke-key` to rotate a tenant's key without downtime, and
 `create-token-key` / `revoke-token-key` its customers' token key (a new key
 first, the storefront signing with it, then the old one revoked); `gc`
-daily for expired Idempotency-Keys; `replay <tenant>` after a deploy that
+daily for expired Idempotency-Keys (and, with no process sweeping, for the
+conversations past their tenant's retention: v89); `erase-customer` when a
+storefront's customer asks to be forgotten and its backend cannot call the
+API; `replay <tenant>` after a deploy that
 touches the tools or the policy, and after anything touches the database by
 hand; the outbox relay acknowledges what it delivered. Back up PostgreSQL as
 usual; the world, the conversations and the ledger are all in it.
@@ -2119,16 +2353,24 @@ Built since this list was first written: ids without a tenant-wide lock
 without a thread (v81), one limit for the deployment (v82), a database that
 goes silent answered for (v83), one statement a step (v84), fewer reads
 a turn (v85), one statement a write (v86), tokens streamed from the
-provider (v87), and a customer's own token (v88; all above).
+provider (v87), a customer's own token (v88), and retention and erasure
+(v89; all above).
 
-1. **Retention and erasure.** Conversations hold what customers said; a
-   per-tenant retention period and an erase-a-customer path (the ledger and
-   audit rows keep ids, not text).
-2. **A customer's own limits.** A customer's token is held to her
+1. **A customer's own limits.** A customer's token is held to her
    storefront's rate and budgets (v88): one customer, from her own browser,
    can spend the requests a second of every customer of her storefront, or
    its day's budget. A rate and a budget a customer — her conversations at
    once, her turns an hour — would keep one from the rest.
+2. **Erasing a customer's world.** Erasure takes what was said and leaves
+   what was done (v89): her customer row, her orders' addresses, the reasons
+   tools wrote and the outbox's tickets stay, and replay leaves out a
+   customer one of whose writes was erased. Replacing her world's personal
+   fields with placeholders the tools and replay both accept, and replaying
+   from a snapshot of the world rather than its start, would let both go.
+   And a customer is erased in one transaction, which a request is given
+   `PASAR_DB_TIMEOUT` for: one of tens of thousands of conversations is the
+   CLI's (v89). Closing hers in one short transaction and erasing their text
+   after, a batch at a time, would take that bound off.
 3. **An outbox relay** that delivers tickets to a helpdesk with retries, rather
    than an endpoint a relay polls.
 4. **Prompt caching per conversation on providers that support a key**, and the

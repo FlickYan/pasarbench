@@ -77,6 +77,7 @@ from .store import (ToolOutcome, conversation_actions, result_digest, run_tool, 
 log = logging.getLogger("pasar.runtime")
 
 RELEASE_EVERY = 2.0     # seconds between tries to give back leases the database did not hear
+ERASED_KEPT = 4096       # conversations erased here a history cache keeps out (v89)
 
 TOOL_NAMES = list(DEFAULT_TOOLS)
 TOOL_SCHEMAS = schemas(TOOL_NAMES)
@@ -245,6 +246,10 @@ class Histories:
         self._size = 0
         self._lock = threading.Lock()
         self.hits = self.misses = 0
+        # Conversations erased on this process (v89), the latest ERASED_KEPT:
+        # a turn that ended before its conversation was erased and puts it
+        # here after puts it back no more.
+        self._erased: OrderedDict[str, None] = OrderedDict()
 
     def get(self, cid: str, counters: tuple[int, ...]
             ) -> tuple[tuple[Message, ...], tuple[Action, ...], int, int] | None:
@@ -269,8 +274,8 @@ class Histories:
             old = self._rows.pop(cid, None)
             if old is not None:
                 self._size -= old[4]
-            if self.budget <= 0 or size > self.budget // 8:     # none: or one is too big a share
-                return
+            if self.budget <= 0 or size > self.budget // 8 or cid in self._erased:
+                return                                    # none: or too big a share, or erased
             self._rows[cid] = (counters, tuple(messages), tuple(actions), next_seq, size)
             self._size += size
             while self._size > self.budget:
@@ -282,6 +287,16 @@ class Histories:
             old = self._rows.pop(cid, None)
             if old is not None:
                 self._size -= old[4]
+
+    def erased(self, cid: str) -> None:
+        """An erased conversation forgotten, and not kept again (v89)."""
+        with self._lock:
+            old = self._rows.pop(cid, None)
+            if old is not None:
+                self._size -= old[4]
+            self._erased[cid] = None
+            while len(self._erased) > ERASED_KEPT:
+                self._erased.popitem(last=False)
 
     @property
     def size(self) -> int:
@@ -314,7 +329,7 @@ def public_conversation(r: Any) -> dict[str, Any]:
         "last_stop": r.last_stop,
         "turn_in_progress": r.lease_owner is not None,
         "created_at": iso(r.created_at), "updated_at": iso(r.updated_at),
-        "closed_at": iso(r.closed_at),
+        "closed_at": iso(r.closed_at), "erased_at": iso(r.erased_at),
     }
 
 
@@ -620,9 +635,11 @@ class Runtime:
             if row.lease_owner is not None and row.lease_expires_at is not None \
                     and _aware(row.lease_expires_at) > now:
                 raise E.TurnInProgress("a turn is running; close the conversation after it")
-            if row.status == "open":
-                conn.execute(update(c).where(c.c.conversation_id == cid)
-                             .values(status="closed", closed_at=now, updated_at=now))
+            # Still open as it is written: an erasure (v89) may have closed
+            # it since it was read, and its event is the last.
+            if row.status == "open" and conn.execute(
+                    update(c).where(c.c.conversation_id == cid, c.c.status == "open")
+                    .values(status="closed", closed_at=now, updated_at=now)).rowcount == 1:
                 _event(conn, cid, row.turns, "conversation.closed", {})
         return self.get_conversation(tenant_id, cid, who)
 

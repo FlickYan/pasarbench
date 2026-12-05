@@ -27,13 +27,21 @@ import time
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Engine, delete, insert, select, update
+from sqlalchemy import Engine, bindparam, delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from . import errors as E
 from . import schema as S
 from .runtime import _aware, utcnow
 from .store import deadline, transaction
+
+
+# Whether a conversation is erased, read as a share lock: it waits for an
+# erasure under way to commit (or for one that has not begun: until this
+# transaction does).
+_Q_ERASED = (select(S.conversations.c.erased_at)
+             .where(S.conversations.c.conversation_id == bindparam("cid"))
+             .with_for_update(read=True))
 
 
 def hash_key(secret: str) -> str:
@@ -96,10 +104,13 @@ class Idempotency:
         self.ttl = timedelta(hours=ttl_hours)
         self.running = timedelta(seconds=running_seconds)
 
-    def begin(self, tenant_id: str, key: str, req_hash: str) -> tuple[int, str] | datetime:
+    def begin(self, tenant_id: str, key: str, req_hash: str,
+              conversation_id: str | None = None) -> tuple[int, str] | datetime:
         """A time: run the request -- the key is held for it, since then, and
         that time names the hold (forget, complete). (status, body): the
-        answer the first request with this key got, as it was sent."""
+        answer the first request with this key got, as it was sent.
+        `conversation_id`: the conversation a message is for (v89), whose
+        erasure deletes the key and the answer it keeps."""
         if not key or len(key) > 200:
             raise E.BadRequest("Idempotency-Key must be 1 to 200 characters")
         k = S.idempotency_keys
@@ -115,7 +126,8 @@ class Idempotency:
                     conn.execute(insert(k).values(tenant_id=tenant_id, key=key,
                                                   request_hash=req_hash, state="in_progress",
                                                   created_at=now,
-                                                  expires_at=now + self.running))
+                                                  expires_at=now + self.running,
+                                                  conversation_id=conversation_id))
                     return now
         except IntegrityError:
             # Another request with this key inserted it first, a moment ago.
@@ -136,20 +148,32 @@ class Idempotency:
                          .values(expires_at=utcnow() + self.running))
 
     def complete(self, tenant_id: str, key: str, status: int, body: str,
-                 req_hash: str, held: datetime | None = None) -> None:
+                 req_hash: str, held: datetime | None = None,
+                 conversation_id: str | None = None) -> None:
         """Keep the answer. The first answer stands; and an answer is kept even
         if its key's row is gone (expired and taken by a retry that was then
-        turned away): a retry must find it, not run the request again."""
+        turned away): a retry must find it, not run the request again -- unless
+        its conversation has been erased since (v89), which deleted the row:
+        the answer holds what was said in it."""
         try:
             with transaction(self.engine, write=True) as conn:
-                self.complete_in(conn, tenant_id, key, status, body, req_hash, held)
+                self.complete_in(conn, tenant_id, key, status, body, req_hash, held,
+                                 conversation_id)
         except IntegrityError:
             pass                        # another answer was kept first: it stands
 
     def complete_in(self, conn: Any, tenant_id: str, key: str, status: int, body: str,
-                    req_hash: str, held: datetime | None = None) -> None:
+                    req_hash: str, held: datetime | None = None,
+                    conversation_id: str | None = None) -> None:
         """complete(), in the caller's transaction; with `held`, over that
-        hold only -- a later request's under the same key is its own."""
+        hold only -- a later request's under the same key is its own.
+
+        An erasure of `conversation_id` (erasure.py) meets this on the key's
+        row: the UPDATE below waits for an erasure that deleted the row to
+        commit, and then finds no row; a row it updated first, the erasure
+        deletes once this commits. The row gone, the conversation is read
+        FOR SHARE -- which waits for an erasure under way -- and if it is
+        erased, nothing is kept."""
         k = S.idempotency_keys
         now = utcnow()
         values = dict(state="completed", status_code=status, response=body,
@@ -160,9 +184,14 @@ class Idempotency:
         if conn.execute(update(k).where(*mine).values(**values)).rowcount == 1:
             return
         if conn.execute(select(k.c.key).where(k.c.tenant_id == tenant_id,
-                                              k.c.key == key)).first() is None:
-            conn.execute(insert(k).values(tenant_id=tenant_id, key=key, request_hash=req_hash,
-                                          created_at=now, **values))
+                                              k.c.key == key)).first() is not None:
+            return
+        if conversation_id is not None and conn.execute(
+                _Q_ERASED, {"cid": conversation_id}).scalar() is not None:
+            return
+        conn.execute(insert(k).values(tenant_id=tenant_id, key=key, request_hash=req_hash,
+                                      created_at=now, conversation_id=conversation_id,
+                                      **values))
 
     def abandon(self, tenant_id: str, key: str, held: datetime | None = None) -> None:
         """Free the key of a request turned away before it wrote anything."""

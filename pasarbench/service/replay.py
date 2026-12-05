@@ -24,6 +24,14 @@ conversation's digests and tool_checks), the world builder changed (the
 starting world's digest says so first), a row was edited outside the service,
 or a write was made without the customer's lock -- which is how the tests show
 that it is load-bearing.
+
+An erased conversation (v89, erasure.py) has no arguments left to run its
+calls with. Its reads are not run; and a customer one of whose writes was
+erased is left out -- none of her calls is run, and her rows (hers, her
+orders', and theirs) are compared on neither side: her world from its start
+can no longer be rebuilt. The report counts both (erased). With a retention
+period, a tenant's customers drop out of replay as their first conversation
+with a write is erased.
 """
 
 from __future__ import annotations
@@ -74,8 +82,12 @@ def replay_tenant(engine: Engine, tenant_id: str) -> dict[str, Any]:
         tenant = conn.execute(select(S.tenants).where(S.tenants.c.tenant_id == tenant_id)).first()
         if tenant is None:
             raise StoreError(f"no tenant {tenant_id!r}")
-        strict = {r.conversation_id: bool(r.strict_money) for r in conn.execute(
-            select(c.c.conversation_id, c.c.strict_money).where(c.c.tenant_id == tenant_id))}
+        strict, erased = {}, set()
+        for r in conn.execute(select(c.c.conversation_id, c.c.strict_money, c.c.erased_at)
+                              .where(c.c.tenant_id == tenant_id)):
+            strict[r.conversation_id] = bool(r.strict_money)
+            if r.erased_at is not None:
+                erased.add(r.conversation_id)
         calls = conn.execute(select(tc).where(tc.c.tenant_id == tenant_id,
                                               tc.c.dispatched.is_(True))).all()
         logs: dict[str, list[tuple[int, Action]]] = defaultdict(list)
@@ -86,9 +98,18 @@ def replay_tenant(engine: Engine, tenant_id: str) -> dict[str, Any]:
                 denied=bool(r.denied))))
         live = tenant_world(conn, tenant_id)
 
-    report: dict[str, Any] = {"tenant_id": tenant_id, "world": tenant.world, "calls": len(calls),
-                              "writes": sum(1 for r in calls if r.customer_seq is not None),
-                              "identical": 0, "mismatches": []}
+    # Erased (v89): her calls not run, and her rows not compared, for a
+    # customer with an erased write; an erased read not run.
+    left_out = {r.user_id for r in calls
+                if r.conversation_id in erased and r.customer_seq is not None}
+    kept = [r for r in calls if r.user_id not in left_out and r.conversation_id not in erased]
+    report: dict[str, Any] = {"tenant_id": tenant_id, "world": tenant.world, "calls": len(kept),
+                              "writes": sum(1 for r in kept if r.customer_seq is not None),
+                              "identical": 0, "mismatches": [],
+                              "erased": {"conversations": len(erased),
+                                         "calls_not_run": len(calls) - len(kept),
+                                         "customers_left_out": len(left_out)}}
+    calls = kept
     with tempfile.TemporaryDirectory(prefix="pasar-replay-") as tmp:
         scratch = make_engine(f"sqlite:///{Path(tmp) / 'replay.db'}")
         try:
@@ -134,6 +155,8 @@ def replay_tenant(engine: Engine, tenant_id: str) -> dict[str, Any]:
                 rebuilt = tenant_world(conn, tenant_id)
         finally:
             scratch.dispose()
+    if left_out:
+        rebuilt, live = _without(rebuilt, live, left_out)
     diffs = world_differences(rebuilt, live)
     report["world_identical"] = not diffs
     report["world_differences"] = diffs
@@ -141,6 +164,22 @@ def replay_tenant(engine: Engine, tenant_id: str) -> dict[str, Any]:
                     and report["identical"] == report["calls"])
     report["seconds"] = round(time.monotonic() - t0, 3)
     return report
+
+
+def _without(a: dict[str, dict[str, dict[str, Any]]], b: dict[str, dict[str, dict[str, Any]]],
+             users: set[str]) -> tuple[dict, dict]:
+    """Both worlds without the rows of `users`: theirs, their orders, and every
+    row of those orders -- the only rows their calls write (store's
+    isolation_guard)."""
+    orders = {oid for w in (a, b) for oid, r in w.get("orders", {}).items()
+              if r.get("user_id") in users}
+
+    def mine(table: str, rid: str, r: dict[str, Any]) -> bool:
+        return ((table == "users" and rid in users) or r.get("user_id") in users
+                or (table != "store_credit_grants" and r.get("order_id") in orders))
+
+    return tuple({t: {rid: r for rid, r in rows.items() if not mine(t, rid, r)}
+                  for t, rows in w.items()} for w in (a, b))
 
 
 def starting_world_digest(world: str) -> str:

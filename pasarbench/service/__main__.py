@@ -1,7 +1,8 @@
 """
     python -m pasarbench.service migrate                 schema to the latest revision, prices
     python -m pasarbench.service create-tenant acme --name "Acme Mart" [--world demo]
-                                 [--daily-budget-usd 25]  a tenant, its world, its first key
+                                 [--daily-budget-usd 25] [--retention-days 90]
+                                 a tenant, its world, its first key
     python -m pasarbench.service create-key acme         another key (shown once)
     python -m pasarbench.service revoke-key key_...
     python -m pasarbench.service create-token-key acme   a key its storefront signs customers'
@@ -14,7 +15,13 @@
                                  N: PASAR_WORKERS, else 1 -- processes sharing the limits
     python -m pasarbench.service replay acme             re-run every tool call; exit 1 on a mismatch
     python -m pasarbench.service usage acme [--group-by model|day|conversation]
-    python -m pasarbench.service gc                      forget expired Idempotency-Keys
+    python -m pasarbench.service retention acme [DAYS|default]
+                                 how long what its customers say is kept (v89): shown,
+                                 or set (default: PASAR_RETENTION_DAYS)
+    python -m pasarbench.service erase-customer acme U002  every conversation of hers erased
+    python -m pasarbench.service erase-conversation acme cv_...
+    python -m pasarbench.service gc                      conversations past their tenant's
+                                 retention erased (v89), expired Idempotency-Keys forgotten
     python -m pasarbench.service nodes                   the processes serving on this database,
                                  which are counted, and the breakers open (v82)
     python -m pasarbench.service profile p.json [--turns N] [--folded p.folded]
@@ -57,7 +64,7 @@ def shared_on_sqlite(limits: str, url: str, workers: int) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from .config import Settings, usd_to_picousd
+    from .config import RETENTION_MAX_DAYS, Settings, usd_to_picousd
 
     ap = argparse.ArgumentParser(prog="python -m pasarbench.service",
                                  description="The PasarBench agent service.")
@@ -69,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--name", required=True)
     t.add_argument("--world", default="demo", help="demo | task:<task_id> | synthetic:<n>")
     t.add_argument("--daily-budget-usd")
+    t.add_argument("--retention-days", type=int, help="default: PASAR_RETENTION_DAYS")
     k = sub.add_parser("create-key")
     k.add_argument("tenant_id")
     r = sub.add_parser("revoke-key")
@@ -99,7 +107,18 @@ def main(argv: list[str] | None = None) -> int:
     u = sub.add_parser("usage")
     u.add_argument("tenant_id")
     u.add_argument("--group-by", default="model", choices=("model", "day", "conversation"))
-    sub.add_parser("gc", help="forget expired Idempotency-Keys")
+    rp = sub.add_parser("retention", help="how long what a tenant's customers say is kept "
+                                          "(v89): shown, or set")
+    rp.add_argument("tenant_id")
+    rp.add_argument("days", nargs="?", help="1 to 3650, or default (PASAR_RETENTION_DAYS)")
+    ec = sub.add_parser("erase-customer", help="every conversation of a customer's, erased")
+    ec.add_argument("tenant_id")
+    ec.add_argument("user_id")
+    ev = sub.add_parser("erase-conversation", help="a conversation's text, erased")
+    ev.add_argument("tenant_id")
+    ev.add_argument("conversation_id")
+    sub.add_parser("gc", help="erase conversations past their tenant's retention, forget "
+                              "expired Idempotency-Keys")
     sub.add_parser("nodes", help="the processes serving on this database, which are counted, "
                                  "and the breakers open (v82)")
     pr = sub.add_parser("profile", help="what a profile (GET /v1/admin/profile) adds up to")
@@ -183,8 +202,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"schema at head; price book: {added} rows added")
         elif args.cmd == "create-tenant":
             from .auth import create_key
+            from .erasure import set_retention
             budget = usd_to_picousd(args.daily_budget_usd) if args.daily_budget_usd else None
+            if args.retention_days is not None and not (
+                    1 <= args.retention_days <= RETENTION_MAX_DAYS):
+                print(f"error: --retention-days: 1 to {RETENTION_MAX_DAYS}", file=sys.stderr)
+                return 2
             digest = seed_tenant(engine, args.tenant_id, args.name, args.world, budget)
+            if args.retention_days is not None:
+                set_retention(engine, args.tenant_id, args.retention_days)
             key_id, secret = create_key(engine, args.tenant_id)
             print(f"tenant {args.tenant_id}: world {args.world} ({digest})")
             print(f"API key {key_id} -- shown once, keep it:\n{secret}")
@@ -220,8 +246,53 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{row['key']:<34} {row['calls']:>7} {row['prompt_tokens']:>11} "
                       f"{row['cached_tokens']:>11} {row['completion_tokens']:>9} "
                       f"{row['cache_hit_rate']:>6.1%} {row['cost_usd']:>12}")
+        elif args.cmd == "retention":
+            from .erasure import retention, set_retention
+            if args.days is None:
+                found, days = retention(engine, args.tenant_id)
+                if not found:
+                    print(f"error: no tenant {args.tenant_id!r}", file=sys.stderr)
+                    return 2
+                default = settings.retention_days
+                print(f"{args.tenant_id}: {days} days" if days is not None else
+                      f"{args.tenant_id}: the deployment's -- "
+                      + (f"{default} days" if default else "kept until erased"))
+                return 0
+            if args.days == "default":
+                days = None
+            elif (args.days.isascii() and args.days.isdigit()
+                  and 1 <= int(args.days) <= RETENTION_MAX_DAYS):
+                days = int(args.days)
+            else:
+                print(f"error: days: 1 to {RETENTION_MAX_DAYS}, or default", file=sys.stderr)
+                return 2
+            if not set_retention(engine, args.tenant_id, days):
+                print(f"error: no tenant {args.tenant_id!r}", file=sys.stderr)
+                return 2
+            print(f"{args.tenant_id}: " + (f"{days} days" if days else "the deployment's")
+                  + " -- from the next sweep")
+        elif args.cmd == "erase-customer":
+            from .erasure import erase_customer
+            from .store import deadline
+            # An operator's: as long as it takes -- a customer of tens of
+            # thousands of conversations is more than PASAR_DB_TIMEOUT
+            # allows the API's one transaction.
+            with deadline(None):
+                cids = erase_customer(engine, args.tenant_id, args.user_id)
+            print(f"{len(cids)} conversations erased" + (f": {', '.join(cids)}" if cids else ""))
+        elif args.cmd == "erase-conversation":
+            from .erasure import erase_conversation
+            from .store import deadline
+            with deadline(None):
+                erased_now = erase_conversation(engine, args.tenant_id, args.conversation_id)
+            print("erased" if erased_now else "already erased")
         elif args.cmd == "gc":
             from .auth import Idempotency
+            from .erasure import sweep
+            from .store import deadline
+            with deadline(None):                # an operator's: as long as it takes
+                erased = sweep(engine, settings.retention_days)
+            print(f"{erased} conversations erased past their tenant's retention")
             print(f"{Idempotency(engine, settings.idempotency_hours).purge()} expired keys removed")
         elif args.cmd == "nodes":
             from .limits import processes

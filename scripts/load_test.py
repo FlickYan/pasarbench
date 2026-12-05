@@ -69,6 +69,12 @@ sends each customer's turns with her own token (tokens.py) rather than the
 tenant's API key: the server is given a PASAR_TOKEN_SECRET of the run's own,
 each tenant a token key, and each worker signs a token for its customer, as
 her storefront would. (v88)
+
+    python scripts/load_test.py ... --keys
+
+sends each turn with an Idempotency-Key of its own, as a client that retries
+safely does: the key's row is written as the turn begins and its answer kept
+as it ends (v89 tags it with its conversation). (v89)
 """
 
 from __future__ import annotations
@@ -442,7 +448,8 @@ def free_price(url: str) -> None:
     engine.dispose()
 
 
-def streamed_turn(c: Any, cid: str, text: str, t0: float) -> dict[str, Any]:
+def streamed_turn(c: Any, cid: str, text: str, t0: float,
+                  headers: dict[str, str] | None = None) -> dict[str, Any]:
     """One turn as Server-Sent Events (--stream): its status (200 once
     turn.completed arrives), when its first text arrived -- a model.delta
     (v87), or the model.call that carries the reply (before) -- and when it
@@ -450,7 +457,7 @@ def streamed_turn(c: Any, cid: str, text: str, t0: float) -> dict[str, Any]:
     str.splitlines (httpx's iter_lines) would end one, at U+2028 too."""
     out: dict[str, Any] = {"status": "stream: incomplete", "first_text": None}
     with c.stream("POST", f"/v1/conversations/{cid}/messages?stream=true",
-                  json={"content": text}) as r:
+                  json={"content": text}, headers=headers) as r:
         if r.status_code != 200:
             r.read()
             return {**out, "status": r.status_code}
@@ -606,6 +613,8 @@ def main() -> int:
                          "CHUNK_MS later, streamed when asked (v87)")
     ap.add_argument("--customer-tokens", action="store_true",
                     help="each customer's turns with her own token, not the API key (v88)")
+    ap.add_argument("--keys", action="store_true",
+                    help="each turn with an Idempotency-Key of its own (v89)")
     ap.add_argument("--relay", nargs=3, help=argparse.SUPPRESS)      # host port ms: the relay
     ap.add_argument("--standin", nargs=3, help=argparse.SUPPRESS)    # port first chunk
     if "--relay" in sys.argv:
@@ -774,10 +783,11 @@ def main() -> int:
                             f"can I get a voucher for the delay on {order}? digits {digits}",
                             f"track {order} please",
                             f"I want a human agent for {order}, my digits are {digits}"][n % 4]
+                    keyed = {"Idempotency-Key": f"turn-{n}"} if args.keys else None
                     t0 = time.perf_counter()
                     if args.stream:
                         try:
-                            got = streamed_turn(c, cid, text, t0)
+                            got = streamed_turn(c, cid, text, t0, keyed)
                         except (httpx.HTTPError, ValueError) as e:
                             with lock:
                                 statuses[f"transport: {type(e).__name__}"] += 1
@@ -795,7 +805,7 @@ def main() -> int:
                         continue
                     try:
                         resp = c.post(f"/v1/conversations/{cid}/messages",
-                                      json={"content": text})
+                                      json={"content": text}, headers=keyed)
                     except httpx.HTTPError as e:
                         with lock:
                             statuses[f"transport: {type(e).__name__}"] += 1
@@ -903,7 +913,7 @@ def main() -> int:
             "turn_ms": {f"p{p}": round(pct(latencies, p) * 1000, 1) for p in (50, 95, 99)},
             "turn_ms_mean": round(statistics.mean(latencies) * 1000, 1) if latencies else None,
             "stream": args.stream, "provider": args.provider,
-            "customer_tokens": args.customer_tokens,
+            "customer_tokens": args.customer_tokens, "keys": args.keys,
             "first_text_ms": ({f"p{p}": round(pct(first_texts, p) * 1000, 1) for p in (50, 95, 99)}
                               | {"turns": len(first_texts)} if args.stream else None),
             "server_turn_ms": {f"p{p}": round(pct(served, p) * 1000, 1) for p in (50, 95, 99)},
@@ -930,6 +940,8 @@ def main() -> int:
         who = "hot: 1 customer" if args.hot else f"{out['customers']} customers"
         if args.customer_tokens:
             who += ", their own tokens"
+        if args.keys:
+            who += ", a key a turn"
         print(f"\n| {db} | {args.workers} | {args.tenants} | {who} "
               f"| {args.concurrency} | {args.mock_latency_ms} ms | {out['turns_per_s']} "
               f"| {out['turn_ms']['p50']} / {out['turn_ms']['p95']} / {out['turn_ms']['p99']} "

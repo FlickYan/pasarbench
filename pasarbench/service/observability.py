@@ -101,6 +101,14 @@ class Metrics:
         self.database_silent = Gauge("pasar_database_silent",
                                      "1 while the database has stopped answering and "
                                      "requests are refused at once", registry=r)
+        # What customers said, erased (v89, erasure.py).
+        self.conversations_erased = Counter("pasar_conversations_erased_total",
+                                            "Conversations whose text was erased, by why: "
+                                            "request (the storefront's) or retention",
+                                            ["why"], registry=r)
+        self.retention_sweeps = Counter("pasar_retention_sweeps_total",
+                                        "Retention sweeps this process ran, by how they "
+                                        "ended", ["outcome"], registry=r)
 
     # --- what the runtime reports -------------------------------------------
     def model_call(self, provider: str, model: str, seconds: float, prompt: int, cached: int,

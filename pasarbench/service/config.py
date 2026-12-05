@@ -77,6 +77,15 @@ registry (models.py), each from its own provider's variables only.
     PASAR_CORS_ORIGINS            the origins whose pages may call the API from a browser,
                                   comma-separated (a storefront's, for its customers'
                                   tokens: v88); unset, none
+    PASAR_RETENTION_DAYS          unset: what customers said is kept until it is erased;
+                                  N (1 to 3650): a conversation's text is erased N days
+                                  after its last turn or its closing, for every tenant
+                                  that sets no period of its own (v89, erasure.py); the
+                                  same on every process
+    PASAR_RETENTION_SWEEP_SECONDS 3600: how often each process looks for conversations past
+                                  their tenant's period, and erases them (1 or more);
+                                  0: never -- the `gc` command does it (and forgets
+                                  expired Idempotency-Keys, which a sweep does not)
     PASAR_LOG_LEVEL               INFO
 """
 
@@ -101,6 +110,21 @@ def check_token_secret(secret: str) -> None:
     """PASAR_TOKEN_SECRET, if set, is long enough to derive keys from (v88)."""
     if secret and len(secret) < TOKEN_SECRET_MIN:
         raise ValueError(f"PASAR_TOKEN_SECRET: {TOKEN_SECRET_MIN} characters at least")
+
+
+RETENTION_MAX_DAYS = 3650                  # ten years (v89)
+
+
+def retention_days(raw: str) -> int | None:
+    """PASAR_RETENTION_DAYS: unset or empty, none (kept until erased); else
+    whole days, checked by validate()."""
+    raw = raw.strip()
+    if not raw:
+        return None
+    if not re.fullmatch(r"[0-9]{1,9}", raw):
+        raise ValueError(f"PASAR_RETENTION_DAYS={raw!r}: a whole number of days, 1 to "
+                         f"{RETENTION_MAX_DAYS}, or unset")
+    return int(raw)
 
 
 def usd_to_picousd(usd: str) -> int:
@@ -145,6 +169,8 @@ class Settings:
     token_secret: str = field(default="", repr=False)
     token_max_seconds: float = 3600.0
     cors_origins: tuple[str, ...] = ()
+    retention_days: int | None = None
+    retention_sweep_seconds: float = 3600.0
     log_level: str = "INFO"
     extra: dict[str, str] = field(default_factory=dict)
 
@@ -190,6 +216,8 @@ class Settings:
             token_max_seconds=float(_env("PASAR_TOKEN_MAX_SECONDS", "3600")),
             cors_origins=tuple(o.strip() for o in _env("PASAR_CORS_ORIGINS", "").split(",")
                                if o.strip()),
+            retention_days=retention_days(_env("PASAR_RETENTION_DAYS", "")),
+            retention_sweep_seconds=float(_env("PASAR_RETENTION_SWEEP_SECONDS", "3600")),
             log_level=_env("PASAR_LOG_LEVEL", "INFO").upper(),
         )
         s.validate()
@@ -216,6 +244,16 @@ class Settings:
             if not re.fullmatch(r"https?://[^/\s*]+", origin):
                 raise ValueError(f"PASAR_CORS_ORIGINS: {origin!r} is not an origin "
                                  f"(https://host[:port], no path, not *)")
+        if self.retention_days is not None and not (
+                1 <= self.retention_days <= RETENTION_MAX_DAYS):
+            raise ValueError(f"PASAR_RETENTION_DAYS: a whole number of days, 1 to "
+                             f"{RETENTION_MAX_DAYS}, or unset")
+        if not (self.retention_sweep_seconds == 0 or 1 <= self.retention_sweep_seconds
+                < math.inf):
+            # Less than a second, and a sweep would follow a sweep: each a
+            # look through every tenant's conversations.
+            raise ValueError("PASAR_RETENTION_SWEEP_SECONDS: seconds between sweeps, 1 or more "
+                             "(0: no sweep)")
         for f in fields(self):
             v = getattr(self, f.name)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0:

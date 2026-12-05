@@ -59,6 +59,11 @@ services:
       # storefront's origins, whose pages may call the API from a browser.
       PASAR_TOKEN_SECRET: ${PASAR_TOKEN_SECRET:-}
       PASAR_CORS_ORIGINS: ${PASAR_CORS_ORIGINS:-}
+      # Retention (v89): days a conversation's text is kept after its last
+      # turn, for a tenant that sets none (unset: until erased), and how often
+      # each process sweeps (empty: hourly; 0: never, `gc` does).
+      PASAR_RETENTION_DAYS: ${PASAR_RETENTION_DAYS:-}
+      PASAR_RETENTION_SWEEP_SECONDS: ${PASAR_RETENTION_SWEEP_SECONDS:-}
       # Real models: each provider's key, from the shell, to that provider only.
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}

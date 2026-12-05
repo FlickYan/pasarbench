@@ -88,6 +88,9 @@ tenants = Table(
     # A spend cap a day, in picodollars; none when null (costs.py).
     Column("daily_budget_picousd", BigInteger),
     _now(),
+    # How long what its customers said is kept, in days from a conversation's
+    # last turn (v89, erasure.py); null: the deployment's PASAR_RETENTION_DAYS.
+    Column("retention_days", Integer),
 )
 
 api_keys = Table(
@@ -430,6 +433,10 @@ conversations = Table(
     _now(),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("closed_at", DateTime(timezone=True)),
+    # When what was said in it was erased (v89, erasure.py): its messages,
+    # its events, its tool calls' arguments -- the row, its counts and its
+    # cost stay, as do its ledger's and its audit log's rows, by id.
+    Column("erased_at", DateTime(timezone=True)),
     CheckConstraint("status IN ('open', 'closed')", name="status"),
     ForeignKeyConstraint(["tenant_id", "user_id"], ["customers.tenant_id", "customers.user_id"],
                          name="fk_conversations_user_id_customers"),
@@ -441,6 +448,13 @@ Index("ix_conversations_tenant_created", conversations.c.tenant_id, conversation
 # tenant (the review of v88).
 Index("ix_conversations_tenant_user", conversations.c.tenant_id, conversations.c.user_id,
       conversations.c.created_at)
+# The conversations a retention sweep looks through (v89): those not yet
+# erased, oldest first -- an erased one leaves the index, so a sweep never
+# walks the years it has already erased. No turn writes these columns: a
+# turn's update of its row stays HOT.
+Index("ix_conversations_unerased", conversations.c.tenant_id, conversations.c.created_at,
+      postgresql_where=conversations.c.erased_at.is_(None),
+      sqlite_where=conversations.c.erased_at.is_(None))
 
 # What the model sees, in order: the system prompt, her turns, its replies and
 # tool calls, the tool results.
@@ -554,9 +568,16 @@ idempotency_keys = Table(
     Column("response", Text),
     _now(),
     Column("expires_at", DateTime(timezone=True), nullable=False),
+    # The conversation a message's key is for (v89): its answer holds what
+    # was said, and goes when the conversation is erased. Null for a key
+    # that opened one, whose answer holds none, and for keys kept before 0005.
+    Column("conversation_id", String(32)),
     CheckConstraint("state IN ('in_progress', 'completed')", name="state"),
     _tenant_fk("idempotency_keys"),
 )
+Index("ix_idempotency_keys_conversation", idempotency_keys.c.conversation_id,
+      postgresql_where=idempotency_keys.c.conversation_id.isnot(None),
+      sqlite_where=idempotency_keys.c.conversation_id.isnot(None))
 
 # ---------------------------------------------------------------------------
 # Cost
