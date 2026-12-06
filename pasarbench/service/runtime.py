@@ -54,8 +54,10 @@ from typing import Any, Callable
 
 import anyio
 import anyio.to_thread
-from sqlalchemy import Connection, Engine, bindparam, func, or_, select, update
+from sqlalchemy import (Connection, Engine, Float, String, bindparam, func, literal,
+                        literal_column, or_, select, update)
 from sqlalchemy import insert as sql_insert
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
 from ..db import NOW, Action
@@ -68,6 +70,7 @@ from . import errors as E
 from . import schema as S
 from . import store as _store
 from .config import Settings
+from .limits import customer_bucket
 from .costs import Price
 from .models import ModelError, ModelSpec, Registry, achat
 from .resilience import CircuitOpen, Gates, Overloaded, Slots
@@ -149,6 +152,31 @@ _Q_LEASE_ADMIT = (update(_cv).where(
         _Q_SPENT.scalar_subquery() < _Q_DAILY.scalar_subquery()))
     .values(lease_owner=bindparam("owner"), lease_expires_at=bindparam("expires"))
     .returning(*_cv.c, _Q_DAILY.scalar_subquery().label("pasar_daily")))
+# A customer's turn on her own token (v90): the lease, and with it one of
+# her turns from her bucket (limits.py) -- the bucket's row written only if
+# the lease was had, and only while it has room; `pasar_took` 0 with a
+# lease had is a turn her bucket refused, whose lease is given back. On
+# PostgreSQL, with the deployment's limits: no statement more than the
+# storefront's turn. The bucket's arithmetic is limits.SharedRate's.
+_rl = S.rate_limits
+_RL_NOW = literal_column("CAST(extract(epoch FROM now()) AS double precision)", Float)
+_RL_HELD = func.greatest(_rl.c.level - func.greatest(_RL_NOW - _rl.c.at, 0)
+                         * bindparam("t_rate", type_=Float), 0)
+_LEASED = _Q_LEASE_ADMIT.cte("leased")
+_TOOK = (pg_insert(_rl).from_select(
+    ["bucket", "level", "at"],
+    select(bindparam("t_bucket", type_=String), literal(1.0, Float), _RL_NOW)
+    .select_from(_LEASED))
+    .on_conflict_do_update(index_elements=[_rl.c.bucket],
+                           set_={"level": _RL_HELD + 1, "at": func.greatest(_rl.c.at, _RL_NOW)},
+                           where=_RL_HELD <= bindparam("t_room", type_=Float))
+    .returning(_rl.c.bucket).cte("took"))
+# Her turn given back, taken in her lease's statement by a turn that then
+# did not run: its model withdrawn since the conversation opened (v90).
+_Q_GIVE_TURN = (update(_rl).where(_rl.c.bucket == bindparam("t_bucket"))
+                .values(level=func.greatest(_rl.c.level - 1, 0)))
+_Q_LEASE_TURN = select(_LEASED, select(func.count()).select_from(_TOOK).scalar_subquery()
+                       .label("pasar_took"))
 _Q_MESSAGES = select(_m).where(_m.c.conversation_id == bindparam("cid")).order_by(_m.c.seq)
 _HELD = (_cv.c.conversation_id == bindparam("cid")) & (_cv.c.lease_owner == bindparam("owner"))
 _Q_RENEW = update(_cv).where(_HELD).values(lease_expires_at=bindparam("expires"))
@@ -362,6 +390,9 @@ class Runtime:
         self.batched = engine.dialect.name == "postgresql"
         # Conversations as their last turn here left them (v85).
         self.histories = Histories(settings.history_cache_mb << 20)
+        # A customer's turns (v90): limits.SharedRate or resilience.TenantLimits,
+        # set by the app; None, no limit a customer's turns.
+        self.turns: Any = None
 
     def alone(self, stmt: Any, params: dict[str, Any]) -> Any:
         """One statement that stands alone, in autocommit -- no BEGIN and no
@@ -697,9 +728,17 @@ class Runtime:
         (v85), given back by a second if the turn is refused."""
         owner = f"{self.node}:{uuid.uuid4().hex[:8]}"
         try:
+            # A customer's turns, on her own token (v90): a refusal still
+            # running refuses with no statement, before the lease is asked for.
+            bucket = (customer_bucket("t", tenant_id, who)
+                      if who is not None and self.turns is not None else None)
+            if bucket is not None:
+                wait = self.turns.known(bucket)
+                if wait is not None:
+                    raise self._her_turns(wait)
             owed = self._owed(cid)
             if self.batched and not owed:
-                row, spec, daily = self._lease_alone(tenant_id, cid, owner, who)
+                row, spec, daily = self._lease_alone(tenant_id, cid, owner, who, bucket)
             else:
                 with transaction(self.engine, write=True) as conn:
                     for old in owed:
@@ -724,6 +763,8 @@ class Runtime:
                     with self._lock:
                         for old in owed:
                             self._unreleased.pop(("lease", cid, old), None)
+                if bucket is not None:
+                    self._her_turn(bucket, cid, owner, self.turns.take(bucket))
             turn = Turn(self, tenant_id, row, owner, spec, daily)
         except BaseException as e:
             self.admission.release()
@@ -736,18 +777,39 @@ class Runtime:
         self._admitted(+1)
         return turn
 
-    def _lease_alone(self, tenant_id: str, cid: str, owner: str,
-                     who: str | None = None) -> tuple[Any, ModelSpec, int | None]:
+    def _lease_alone(self, tenant_id: str, cid: str, owner: str, who: str | None = None,
+                     bucket: str | None = None) -> tuple[Any, ModelSpec, int | None]:
         """_lease()'s statement standing alone, in autocommit (v85): one round
         trip where a transaction was three, taken only if a turn may run
         (_Q_LEASE_ADMIT). No row: why, read after. A model withdrawn since
-        is found once the lease is had, and the lease given back."""
+        is found once the lease is had, and the lease given back. `bucket`:
+        a customer's turns (v90), taken in the same statement when its
+        limit asks the database (_Q_LEASE_TURN), else after the model is
+        found -- a turn whose model was withdrawn takes none, and one
+        taken with the lease is given back. A statement with her bucket
+        that fails, the database answering, is run without it, and her
+        turns counted in this process a while (rate_limits not written:
+        its privileges, a table dropped)."""
         s = self.settings
-        row = self.alone(_Q_LEASE_ADMIT, {
+        params = {
             "cid": cid, "tenant": tenant_id, "who": who, "owner": owner,
             "max_turns": s.max_turns,
             "max_cost": s.conversation_budget_picousd, "max_tokens": s.conversation_max_tokens,
-            "day_start": utcnow().replace(hour=0, minute=0, second=0, microsecond=0)})
+            "day_start": utcnow().replace(hour=0, minute=0, second=0, microsecond=0)}
+        together = bucket is not None and self.turns.asks()
+        row = None
+        if together:
+            try:
+                row = self.alone(_Q_LEASE_TURN, {**params, "t_bucket": bucket,
+                                                 "t_rate": float(self.turns.rate),
+                                                 "t_room": float(self.turns.room)})
+            except Exception as e:  # noqa: BLE001 -- her bucket not to be had: counted here
+                if unavailable(e):
+                    raise
+                self.turns.failed(e)
+                together = False
+        if not together:
+            row = self.alone(_Q_LEASE_ADMIT, params)
         if row is None:
             with self.engine.connect() as conn:
                 self._refused(conn, tenant_id, cid, why=True, who=who)
@@ -760,8 +822,42 @@ class Runtime:
                 if not unavailable(e):
                     raise
                 self.release_later(cid, owner)
+            if together and row.pasar_took:
+                try:
+                    self.alone(_Q_GIVE_TURN, {"t_bucket": bucket})
+                except Exception:  # noqa: BLE001 -- not given back: one of her turns spent
+                    pass
             raise refused
+        if bucket is not None:
+            self._her_turn(bucket, cid, owner,
+                           (None if row.pasar_took else self.turns.refusal(bucket))
+                           if together else self.turns.take(bucket))
         return row, spec, row.pasar_daily
+
+    def _her_turn(self, bucket: str, cid: str, owner: str, wait: float | None) -> None:
+        """A customer's turn her bucket refused (`wait`, not None) after its
+        lease was had: the lease given back, and 429."""
+        if wait is None:
+            return
+        try:
+            if self.batched:
+                self.alone(_Q_RELEASE, {"cid": cid, "owner": owner})
+            else:                               # SQLite: alone() is PostgreSQL's autocommit
+                with transaction(self.engine, write=True) as conn:
+                    conn.execute(_Q_RELEASE, {"cid": cid, "owner": owner})
+        except Exception as e:  # noqa: BLE001 -- the refusal is what the client hears
+            if not unavailable(e):
+                raise
+            self.release_later(cid, owner)
+        raise self._her_turns(wait)
+
+    def _her_turns(self, wait: float) -> E.RateLimited:
+        s = self.settings
+        if self.metrics:
+            self.metrics.rejections.labels("customer_turns").inc()
+        return E.RateLimited(f"more than {s.customer_turns_hour:g} turns an hour from one "
+                             f"customer, {s.customer_turns_burst} at once", retry_after=wait,
+                             scope="customer")
 
     def _refused(self, conn: Connection, tenant_id: str, cid: str, why: bool = False,
                  who: str | None = None) -> None:

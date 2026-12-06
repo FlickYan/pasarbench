@@ -14,6 +14,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
 PY="${PYTHON:-}"
+# The repo's own virtualenv first, when there is one: a python3.12 on PATH
+# without requirements-service.txt would skip the service's suite whole.
+if [ -z "$PY" ] && [ -x "$ROOT/.venv/bin/python" ]; then
+  PY="$ROOT/.venv/bin/python"
+fi
 if [ -z "$PY" ]; then
   for c in python3.12 python3.11 python3.10 python3 python; do
     command -v "$c" >/dev/null 2>&1 && PY="$c" && break

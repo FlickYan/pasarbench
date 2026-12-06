@@ -32,6 +32,15 @@ registry (models.py), each from its own provider's variables only.
                                   handler but a turn's
     PASAR_RATE / PASAR_BURST      10 requests a second a tenant, bursts of 40: the
                                   deployment's (PASAR_LIMITS)
+    PASAR_CUSTOMER_RATE / PASAR_CUSTOMER_BURST
+                                  2 requests a second a customer, on her own token,
+                                  bursts of 20 (v90, limits.py): taken before her
+                                  tenant's, which a request refused for her does not
+                                  touch; 0: none. A burst refills within an hour
+    PASAR_CUSTOMER_TURNS_HOUR / PASAR_CUSTOMER_TURNS_BURST
+                                  60 turns an hour a customer, on her own token, 5 at
+                                  once (v90): counted as a turn takes its lease; 0:
+                                  none. The burst is at most the hour's turns
     PASAR_LIMITS                  auto: deployment on PostgreSQL, and on SQLite for
                                   `serve --workers N`; else process.
                                   deployment: the processes that share the database share
@@ -113,6 +122,7 @@ def check_token_secret(secret: str) -> None:
 
 
 RETENTION_MAX_DAYS = 3650                  # ten years (v89)
+FORGET_SECONDS = 3600.0                    # a customer's bucket not written this long (v90)
 
 
 def retention_days(raw: str) -> int | None:
@@ -154,6 +164,10 @@ class Settings:
     threads: int = 64
     rate: float = 10.0
     burst: int = 40
+    customer_rate: float = 2.0
+    customer_burst: int = 20
+    customer_turns_hour: float = 60.0
+    customer_turns_burst: int = 5
     lease_seconds: float = 60.0
     idempotency_hours: float = 24.0
     pool_size: int = 10
@@ -200,6 +214,10 @@ class Settings:
             threads=int(_env("PASAR_THREADS", "64")),
             rate=float(_env("PASAR_RATE", "10")),
             burst=int(_env("PASAR_BURST", "40")),
+            customer_rate=float(_env("PASAR_CUSTOMER_RATE", "2")),
+            customer_burst=int(_env("PASAR_CUSTOMER_BURST", "20")),
+            customer_turns_hour=float(_env("PASAR_CUSTOMER_TURNS_HOUR", "60")),
+            customer_turns_burst=int(_env("PASAR_CUSTOMER_TURNS_BURST", "5")),
             lease_seconds=float(_env("PASAR_LEASE_SECONDS", "60")),
             idempotency_hours=float(_env("PASAR_IDEMPOTENCY_HOURS", "24")),
             pool_size=int(_env("PASAR_POOL_SIZE", "10")),
@@ -254,6 +272,19 @@ class Settings:
             # look through every tenant's conversations.
             raise ValueError("PASAR_RETENTION_SWEEP_SECONDS: seconds between sweeps, 1 or more "
                              "(0: no sweep)")
+        # A customer's buckets refill within FORGET_SECONDS, so that one not
+        # written for that long is forgotten (limits.py) as it would stand:
+        # empty -- one that refilled slower would be forgotten still holding.
+        if not (math.isfinite(self.customer_rate) and (
+                self.customer_rate == 0 or self.customer_burst >= 1 and
+                self.customer_burst <= self.customer_rate * FORGET_SECONDS)):
+            raise ValueError("PASAR_CUSTOMER_RATE / PASAR_CUSTOMER_BURST: a rate (0: none), "
+                             "and a burst of 1 or more that the rate refills within an hour")
+        if not (math.isfinite(self.customer_turns_hour) and (
+                self.customer_turns_hour == 0 or
+                1 <= self.customer_turns_burst <= self.customer_turns_hour)):
+            raise ValueError("PASAR_CUSTOMER_TURNS_HOUR / PASAR_CUSTOMER_TURNS_BURST: turns an "
+                             "hour (0: none), and a burst of 1 to as many")
         for f in fields(self):
             v = getattr(self, f.name)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0:

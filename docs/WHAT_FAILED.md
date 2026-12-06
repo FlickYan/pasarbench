@@ -3448,6 +3448,94 @@ every conversation one customer's — made the customer statements' plans look
 wrong where a storefront's many customers make them right: its tenants have
 2,000 customers each now.
 
+## 79. Each customer held to her own limit, and five of them to the storefront's
+
+**What happened.** v90 gives a customer, on her own token, a rate of her own
+(2 requests a second, 20 at once) taken before her storefront's (10 and 40),
+so that one customer could no longer spend the requests of the rest. It did
+that: one customer flooding as fast as she could got exactly her burst and
+her rate, and nobody else was refused. The abuse review then flooded from
+five accounts at once — a storefront that lets anyone sign up gives anyone
+five — and 10 / 2 = 5 customers at their own limit are the storefront's
+whole rate: over 15 s the storefront's own backend, reading 4 times a
+second on its API key, had 29 of its 60 requests refused, and another
+customer 12 of her 15. Every test passed: each test had one customer
+flooding. The 429 a token was given said the storefront's rate besides
+(`"more than 10 requests a second"`, `"scope": "tenant"`), which is what
+working out the five takes.
+
+**Fix.** The tenant's bucket keeps a quarter of its burst for its key: a
+token is admitted by it only while that much more would still go in, and
+the key may take all of it. Under a flood the bucket stands a quarter below
+full, so the key's requests, sent below the tenant's rate, are never
+refused for the customers' — they take what the key leaves. A token the
+tenant refuses is told so without the storefront's rate, and that refusal
+is remembered apart from the key's, which it would otherwise have refused
+too. Rerun after the fix, five accounts and ten: the key 60 of 60 in both
+modes. The other customer is still refused with the five (0–3 of 15
+answered): any limit a customer shares with her storefront's other
+customers is one enough accounts take; telling a person from her accounts
+is the storefront's, and the documentation says so.
+
+**What else the reviews found**, each reproduced, fixed and tested before
+release:
+
+- **A refused turn kept its conversation locked** (both reviews). On
+  PostgreSQL her turn's bucket is taken in her lease's statement; when it
+  refuses, how long she must wait is read after it — and a read that failed
+  (a connection lost between the two) raised psycopg's own error, which the
+  service does not take for the database failing to answer: 500, the lease
+  neither given back nor owed, and the storefront's key told for 60 s that a
+  turn was running. The read's failure is answered as a refusal now — 429,
+  the lease given back — and counted, the process counting alone a while.
+- **A missing `rate_limits` failed every turn on a token** (both reviews):
+  the request's bucket fell back to the process, as since v82, but the turn's
+  bucket, inside the lease's statement, failed the statement — 500, three of
+  three. A lease statement that fails for her bucket, the database
+  answering, is run again without it, her turns counted in the process.
+- **A turn whose model was withdrawn spent one of her turns** on PostgreSQL —
+  taken with the lease, before the model was looked up — and none on SQLite,
+  whose transaction looked first. Her turn is taken after the model is
+  found, and, taken in the lease's statement, given back with the lease.
+- **A tenant whose burst is 0** — which refuses its own key every request —
+  let its customers' tokens through: the token's statement had no such case.
+- **A process's buckets past 10,000 names** were looked over whole for each
+  new name while none had refilled — 5.2–6.0 ms a new customer at 10,000 to
+  12,000 — and a bucket could be forgotten under a take on another thread.
+  A look now waits until twice as many are held as the last one kept, and a
+  bucket is taken under the lock; the remembered refusals the same.
+- **A token refused because the key's refusal was remembered** was told the
+  key's wait, not its own: 1,000 s where it needed 3,000 (the reserve's
+  refill besides), so that it came back and was refused again (mutation
+  review).
+
+**The mutation review** made 114 mutants of the new code and its fixes; 40
+passed every check. 37 have a check now — among them a digest of the user's
+id alone, which put two storefronts' customers of the same long id in one
+bucket; her wait computed at the tenant's rate; a lease statement that timed
+out run again without her bucket, two timeouts before its 503; the heartbeat
+forgetting after half an hour; `PASAR_CUSTOMER_TURNS_HOUR=inf` taken. Three
+make no difference a check could see. Of the checks it proposed, those that
+asked for a `Retry-After` to the second would have failed on a busy machine
+— a wait shrinks by a second each second, whatever the rate — and one timed
+a statement timeout against a bound 0.3 s from the next; each now checks a
+few seconds' margin, or counts the statements run, and each mutant it was
+written for still fails it.
+
+**What else went wrong building it.** The first test of the turns' bucket
+found a refused turn's lease kept on SQLite: it was given back through the
+autocommit path, which is PostgreSQL's. When the fixes' defects were put
+back into copies of the code to see their checks fail, every one passed: the
+runner used to run a test alone (written in v89) imports the repository,
+whatever directory it is run from, so each had been tested against code with
+no mutant in it. Run on the copies, each failed; the mutation review, told to
+use the runner as it was, had rewritten its paths first. And v89's 66,000-conversation
+erasure check ran under the 10 s a request is given: on a machine busy with
+three reviews, one of its statements outlasted it (7.4 s for the whole, on
+the rerun, where it took 2.0 quiet) and all three reviews' first runs of the
+suite, and one of this version's, failed in it. It runs with no bound now,
+as the CLI's erasure does; the check is that every conversation is erased.
+
 ## What this list is for
 
 Two things.

@@ -18,3 +18,6 @@ psycopg-binary==3.3.6
 prometheus-client==0.26.0
 # the tests' client, and scripts/load_test.py
 httpx==0.28.1
+# httpcore looks for it on every lock it takes, and an import that fails is
+# looked for again each time: 4-7 times a provider call (v90)
+sniffio==1.3.1

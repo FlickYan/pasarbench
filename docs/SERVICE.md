@@ -120,6 +120,15 @@ What holds it together, and how each claim is checked:
   statements); a sweep alone erased 1,097–1,373 conversations a second, and
   takes from the turns beside it while it runs
   ([below](#retention-and-erasure-v89)).
+- **One customer is not every customer.** On her own token a customer has
+  limits of her own — 2 requests a second, 60 turns an hour — taken before
+  her storefront's, and the storefront's key keeps a quarter of its burst
+  that no token takes. One customer flooding the API was answered 1,137
+  times in v89 and the storefront's own clients refused a third of their
+  requests; in v90 she was answered 43 times and they never; flooding it
+  with turns, she ran 402 of them where she now runs 5. A turn costs the
+  statements it did; her refusals still cost the server about 1 ms of CPU
+  each ([below](#a-customers-own-limits-v90)).
 
 An independent review of the service before release reported thirteen defects
 — a model's bad arguments could crash a turn, a key could be freed after its
@@ -174,11 +183,20 @@ erased, a sweep that deadlocked with a customer's erasure and was not run
 again, and — made by a fix — a migration that held three tables while it
 tagged a day's answers; and mutants its checks let pass, 27 of which have a
 check now. Each is fixed and tested before release, or, where it is a bound,
-documented (#78).
+documented (#78). The reviews of v90's customer limits reproduced five
+accounts flooding at their own limits taking the whole of their
+storefront's rate — its own backend's requests refused with the rest —
+and the storefront's rate told to a customer's token; a refused turn's
+conversation held locked for a minute when the read of her wait failed;
+a missing `rate_limits` failing every turn on a token; a turn whose model
+was withdrawn spending one of hers, on PostgreSQL alone; a tenant's burst
+of 0 refusing its key and letting its customers through; and 40 mutants
+its checks let pass, 37 of them caught now. Each is fixed and tested
+before release (#79).
 
 ```
 pip install -r requirements-service.txt      # the benchmark itself still needs nothing
-python -m tests.test_service                 # 295 checks on SQLite; PASAR_TEST_POSTGRES_URL, 219 more
+python -m tests.test_service                 # 325 checks on SQLite; PASAR_TEST_POSTGRES_URL, 247 more
 python scripts/service_sweep.py --self-test  # the real-model kit on a stand-in provider: no key
 ```
 
@@ -313,7 +331,7 @@ POST /v1/conversations/{id}/messages
   │  Bearer key ─▶ tenant           (SHA-256 lookup, cached 30 s)        401
   │     or her token ─▶ tenant, her (HS256; its key derived, cached 30 s:  401
   │        v88) — another customer's conversation not found               404
-  │  token bucket, per tenant                                             429 Retry-After
+  │  token buckets: hers (v90), then the tenant's                         429 Retry-After
   │  Idempotency-Key: seen? ─▶ the stored answer, byte for byte           (replayed)
   ▼
 Runtime.abegin_turn
@@ -321,6 +339,7 @@ Runtime.abegin_turn
   │  the lease: UPDATE ... WHERE (free or expired) AND open RETURNING *   409
   │     (on PostgreSQL one statement alone, given back if refused: v85)
   │  budgets, on the row the lease returned: the conversation's, the day  429
+  │  her turns' bucket, on her token: with the lease, or it given back    429
   ▼
 Turn.arun ── txn: answer what a crash left unanswered; her message ───────▶ event turn.started
   │            (each txn in a worker thread; between them the turn holds none)
@@ -472,7 +491,9 @@ table below); a tampered row found.
   `PASAR_PROVIDER_CONCURRENCY` calls in flight — the deployment's, each process
   taking its share (v82) — and a turn waits up to 30 s for a slot, then ends
   with a fallback reply, `provider_unavailable`. Per tenant, a bucket every
-  process shares (429). A provider that fails five times in a row is not
+  process shares (429); per customer, on her own token, a bucket of her
+  requests and one of her turns, and the tenant's bucket keeps a quarter of
+  its burst for its key (v90). A provider that fails five times in a row is not
   called for 30 s, from any process (circuit breaker); transient errors are
   retried with full jitter, three tries, and no call is sent while its
   provider's breaker is open.
@@ -578,7 +599,8 @@ table below); a tampered row found.
   `idempotency-key-reused`, `database-unavailable`, ... — so a client branches
   on the type, never the wording; 429 and 503 carry `Retry-After` wherever
   waiting helps (not a conversation that has spent its budget: it needs a new
-  one).
+  one), and a rate's 429 says whose limit it is, `"scope": "customer"` or
+  `"tenant"` (v90).
 - **Idempotency-Key** on the two POSTs that create things; replayed answers
   carry `Idempotent-Replayed: true` and the first answer's bytes (kept as text:
   JSONB would reorder their keys), a retried stream its last event. Freed only
@@ -648,6 +670,7 @@ runs it:
 | tokens streamed (v87) | a streamed answer put back together is what the backend's `parse()` reads of the whole one, for chat completions and Anthropic's messages, the shapes providers send among them (tool calls with no index or two under one, names repeated or split, usage in the choice or null, reasoning and thinking left out); the stream read as Server-Sent Events are at every size of piece from one byte to all of it (CR, LF, CRLF and no other line end — U+2028 raw ends none —, a byte order mark, blank data, a byte not UTF-8); an error in a stream the refusal the same error is as a status, retried alike; a stream that ends before its answer says why it stopped (`[DONE]` or not, mid-event or not) a dropped connection, retried, and one dropped after its answer whole kept; a provider that answers whole read as whole; an astral character sent as two escaped halves said and kept as one; through the service: the first text read while the provider still held the rest, no id on a delta, the pieces together the step's `model.call` and the reply, a failed attempt withdrawn before the next — every character it sent first —, frames run together at most every interval and each attempt's first at once, a cancelled or failed turn's waiting text sent before its end, U+2028 escaped in every frame, nothing of it logged, a model that does not stream and a call never made said to be neither, `first_token_ms` and its histogram; the provider's connection kept across an error in its stream; the load test's reader; on both databases. Each fix's defect was put back and its check failed: 16 mutants, 16 caught |
 | a customer's own token (v88) | a token as a storefront's JWT library signs it taken, and 50 that are not each refused saying why — a signature cut short or of another tenant's key, `alg` none or HS512, `crit`, a kid that is not a string, a part spelled two ways, NaN, times before the epoch or past any, a lifetime past `PASAR_TOKEN_MAX_SECONDS` (at its default and at 600), half a surrogate pair, 4097 characters, each bound at its edge; a revoked key refused once its 30 s are out, a rotated secret, a row moved to another tenant or given another salt; the key derived as it always was (a known answer); her conversations alone — another customer's 404 read, posted to, streamed, closed, listed or paged past, no lease taken or event written —, opened for her on the model and market signed for; the ledger, the audit log and the system prompt 403; a failed provider's words and her model's `base_url` not shown her — in the answer, the stream, the events, the replay under her key, and the answer kept once the database lost it; her Idempotency-Keys apart from another customer's and the storefront's, the storefront's as v87's; her token held to the tenant's rate; only the operator makes or revokes a key; a database that does not answer a 503, not a refused token; one not migrated to 0004 refusing tokens and serving keys, asked once in 30 s; 0004 run again after it was cut off, and over an invalid index; her list by its index on a tenant among others (EXPLAIN); a turn on her token as many statements as on the key; the CLI, which takes no key as an argument; CORS from the origins named alone; the load test's `--customer-tokens`; on both databases. Each check was shown to fail with its defect put back: of 177 mutants, 42 passed the first checks; 35 are caught now, six no check can tell from the code as it is, and one (a warning every 30 s, not every minute) only a clock of the test's own could |
 | retention and erasure (v89) | a conversation erased by the storefront's key — her token 403, another tenant's 404 — and every one of a customer's, all or none (409 while a turn holds one; 66,000 of them in one transaction, past PostgreSQL's 65,535 parameters a statement); what she said in none of its rows — messages, events, tool calls' and actions' arguments, errors and ids, a tool's name the model made up, the answers kept under its keys — nor in SQLite's file; the ledger, the opening's key and the world's rows kept; a turn whose lease expired, erased under it, writing nothing after, nor its key's answer, nor an answer owed while the database did not answer; an answer kept as the erasure runs waiting for it (PostgreSQL) and keeping nothing; a reader past every event told, on SQLite too; a conversation closed as it is erased closed once; the history cache keeping out what its process erased; replay leaving out a customer with an erased write and running the rest; a period set by the API, the tenant's creation and the CLI, within its bounds; a sweep a batch at a time from where the last ended, past a conversation a turn holds, checking its last turn again, run again on a deadlock, counted as each batch commits; the sweeper's first sweep within a minute, and its failures counted and survived; its plans by index on a tenant among others, custom and generic, the tenant's erased years left behind (20 rows in 4 buffers of 20,000) and a tenant with none past its period read in 2; 0005 run again after it was cut off, tagging the answers kept before it in a statement of its own, its indexes partial and built CONCURRENTLY; the settings and the CLI; on both databases. Of 103 mutants of the new code, 38 passed the first checks: 26 have a check now, one would need an erasure held between two statements, the rest make no difference a check can see; of 34 mutants of the reviews' fixes, 30 failed a check, three make no difference, one has a check now |
+| a customer's own limits (v90) | her bucket's names apart — by kind, tenant and customer, a digest past 128 characters of the pair and the boundary between them, every pair of ids of up to 64 characters within 128 —; the settings' bounds (NaN, infinity, a burst not refilled within an hour, more turns at once than an hour's) and their variables; on both databases and both kinds of limit, her bucket taken before the tenant's — her 3rd request refused for her (`scope: customer`), told her rate's wait, taking nothing of the tenant's — and refilled as far as its time moved back, a time ahead waited out; the tenant's bucket keeping a quarter of its burst for its key — customers' tokens 6 of 8, the key the other 2, a token told the storefront's wait and not its rate, the key's refusal remembered told to a token with its reserve's refill (3,000 s, not 1,000) — and a burst of 0 refusing tokens too; her turns, 2 at once, the 3rd 429 told a minute, its lease given back and the key's turn run in it at once, asked again refused with no statement, streamed refused before its stream; a turn on a closed conversation or whose model was withdrawn not counted — given back with the lease on PostgreSQL, one turn and not two —; another customer's turns her own, the key's held to none; her rate or turns at 0, none; on PostgreSQL her turn in her lease's statement, a token's turn as many statements as the key's, two servers sharing her buckets, the read of her wait failing (429, the lease given back, counted), `rate_limits` renamed away (her turns served, counted in the process), a lease statement past its timeout not run again without her bucket; the heartbeat forgetting her buckets an hour unwritten and no sooner; a process's buckets forgotten once refilled, looked over once each time they double. Of 114 mutants of the new code, 40 passed the first checks: 37 are caught now, three make no difference a check could see; each fix's defect put back fails its check |
 | a model call's transport | the same request through urllib and httpx side by side — the body byte for byte, the key, the content type, the user agent — the same answer, three calls over one connection kept alive; the same failures (a 503 and a 400 word for word, retried and not; a timeout, a refused connection); a redirect followed nowhere, the key never reaching the host it names |
 | the profiler | against threads whose CPU is known: a long call charged 0.392 s of its 0.400, short bursts between waits 0.165 of 0.166, a thread waiting throughout nothing, and the stacks' sum the process's CPU; the endpoint is the operator's, runs one at a time (409), ends on DELETE; the CLI's summary and folded stacks |
 | schema | migration to head equals `schema.py`, 0003's shared tables included; down and up again; 0002 on a database that has tenants: each gets its sequence after its counter, and down again the counter takes the last value back |
@@ -1953,7 +1976,7 @@ What it does not do:
 - **Her requests count against her storefront's rate and budgets**: one
   customer can spend the tenant's requests a second, or open conversation
   after conversation until the day's budget is spent. There is no limit a
-  customer (the roadmap's item 2).
+  customer (v90 gives her [her own](#a-customers-own-limits-v90)).
 - **A token is good until it ends**, an hour at most: there is no revoking one
   token, only its key and every token signed with it.
 - **The key is shared**: the storefront signs with a key the service can
@@ -2119,7 +2142,7 @@ What it does not do:
   wrote there — a refund's reason, a message to a seller — which the outbox's
   tickets copy. They are the storefront's records of what was done, which the
   tools read and replay compares; erasing them is a change to her world, not
-  to a conversation (the roadmap's item 2).
+  to a conversation (the roadmap's item 1).
 - **Replay thins with retention**: a customer drops out of it once a
   conversation of hers with a write is erased — with a period, in time, most
   of a tenant's customers. Replaying the rest from where an erased one left
@@ -2150,7 +2173,7 @@ What it does not do:
   customer of 60,000 conversations and 1.2 million messages was past it in
   the review — 503 after 10 s, nothing erased, and for a second after, the
   process refused others' requests, as it does when the database does not
-  answer. The CLI's `erase-customer` has no bound (the roadmap's item 2).
+  answer. The CLI's `erase-customer` has no bound (the roadmap's item 1).
 - **Each tool call's result digest stays** (16 hex digits of a SHA-256): it is
   what replay compared, and a guess at a short result could be checked
   against it. So does the ledger's `served_model`, the model's name as its
@@ -2159,6 +2182,181 @@ What it does not do:
   longer one, up to ten years. Each process reads `PASAR_RETENTION_DAYS` from
   its own environment — set it the same on all.
 - **A customer's own token cannot erase**, nor read or set the period.
+
+### A customer's own limits (v90)
+
+Through v89 a customer's own token (v88) counted against her storefront's
+limits alone: its requests a second, shared by every customer of the
+storefront and by the storefront's own backend. One customer, from her own
+browser — a script, a stuck retry loop, a tab left polling — could spend
+the requests of all the others and of the storefront itself, and run turn
+after turn in as many conversations as she opened.
+
+v90 gives her limits of her own, on her token alone (`limits.py`); the
+storefront's API key is held to none of them:
+
+1. **Her requests**: `PASAR_CUSTOMER_RATE` a second, `PASAR_CUSTOMER_BURST` at
+   once (2 and 20). A bucket of hers, the deployment's as the tenant's is
+   (v82) — in `rate_limits` — or the process's own where the tenant's is. It
+   is taken first: a request refused for her (429, `"scope": "customer"`)
+   takes nothing of the tenant's. On PostgreSQL one statement takes both —
+   hers, then the tenant's only if hers admitted it: no statement more than
+   v89's.
+2. **The storefront's key comes first.** A token is admitted by the tenant's
+   bucket only while a quarter of its burst would still go in (10 of 40 at
+   the defaults); the key may take it all. So the storefront's own requests,
+   sent below its rate, are never refused because of its customers' — they
+   take what the key leaves — and a token the tenant refuses is told so
+   (`"scope": "tenant"`) without the storefront's rate.
+3. **Her turns**: `PASAR_CUSTOMER_TURNS_HOUR` an hour, `PASAR_CUSTOMER_TURNS_BURST`
+   at once (60 and 5): a bucket of turns, taken as a turn takes its
+   conversation's lease — on PostgreSQL in the lease's own statement, written
+   only if the lease was had. A turn refused for anything else (the
+   conversation closed, a turn running in it, a budget, its model withdrawn)
+   is not counted. One her bucket refuses gives its lease back at once and is
+   answered 429, `"scope": "customer"`, with how long until a turn is hers
+   again (a minute, at 60 an hour); asked again before then, it is refused
+   with no statement and no lease asked for. A streamed turn is refused
+   before its stream, as a problem.
+4. **Her buckets are kept apart and forgotten.** A bucket's name is `\x1e`,
+   its kind and both ids — no tenant's begins with `\x1e` — or, past
+   `rate_limits`' 128 characters, a digest of the pair: no migration. A
+   bucket not written for an hour has refilled (a burst that would not, the
+   settings refuse) and a heartbeat deletes it; a process counting alone
+   forgets the refilled ones once it holds 10,000, and looks again once it
+   holds twice as many as it kept.
+5. **A database that cannot be asked** — `rate_limits` not written, a read
+   that fails — leaves her limits to the process a while, as the tenant's
+   (v82): her turn is served, or refused with its lease given back, never
+   left holding it.
+
+Measured on the same machine as v89 — an Apple M5, PostgreSQL 16.15 —
+2026-12-06, on the mock model: v89 and v90 alternating, every run from an
+empty database. The machine was not quiet: a training job of its owner's
+ran throughout, and a turn cost the server about five times the CPU it did
+in v89's measurements (12.0 ms at one client where it was 2.4), and runs
+vary more than they did; each pair of runs saw the same machine. Three runs
+each of 2,000 turns at one client and seven at sixteen (where three left the
+medians to which phase of the job a run fell in), two with the database 1 ms
+further off (600 and 2,000 turns), and three each with every turn on its
+customer's own token (`--customer-tokens`: her two buckets taken in the
+statements her request and her lease run); median, and the range:
+
+| PostgreSQL, one process | v89 | v90 |
+|---|---|---|
+| 1 client: turns a second | 45.3 (43.3–47.4) | 48.4 (47.8–48.9) |
+| … the server's CPU a turn (ms) | 12.8 (12.3–13.5) | 12.0 (11.9–12.1) |
+| … a turn, p50 / p95 / p99 (ms) | 20.2 / 30.3 / 38.1 | 19.2 / 27.5 / 32.6 |
+| 16 clients: turns a second | 73.9 (72.1–160.2) | 75.3 (72.6–138.2) |
+| … the server's CPU a turn (ms) | 14.8 (7.6–15.2) | 14.7 (8.7–15.0) |
+| … a turn, p50 / p95 / p99 (ms) | 198.2 / 266.3 / 327.5 | 194.3 / 271.2 / 316.4 |
+| further off, 1 client: turns a second | 36.9 (36.2–37.5) | 36.7 (36.4–37.0) |
+| … the server's CPU a turn (ms) | 4.95 (4.70–5.20) | 4.90 (4.80–5.00) |
+| … a turn, p50 / p95 / p99 (ms) | 23.9 / 31.5 / 36.0 | 23.9 / 31.7 / 35.4 |
+| further off, 16 clients: turns a second | 146.3 (140.7–152.0) | 143.6 (139.9–147.3) |
+| … the server's CPU a turn (ms) | 8.0 (7.7–8.3) | 8.1 (7.9–8.3) |
+| … a turn, p50 / p95 / p99 (ms) | 99.1 / 136.0 / 161.6 | 101.9 / 136.0 / 154.1 |
+| her own token, 1 client: turns a second | 94.1 (45.5–123.3) | 95.9 (46.7–113.6) |
+| … the server's CPU a turn (ms) | 5.8 (4.3–12.9) | 5.6 (4.7–12.4) |
+| her own token, 16 clients: turns a second | 77.4 (75.8–78.1) | 77.4 (74.9–77.5) |
+| … the server's CPU a turn (ms) | 14.5 (14.4–14.8) | 14.5 (14.5–14.9) |
+| a turn's statements, 1 and 16 clients (further off; her own token) | 10.7, 10.8 (11.05, 10.9; 10.7, 10.8) | 10.7, 10.8 (11.1, 10.9; 10.7, 10.8) |
+| conversations' updates that were HOT, 1 and 16 clients | 99.6%, 99.3% | 99.6%, 99.3% |
+
+One customer flooding, beside the storefront's own traffic: a tenant held
+to 150 requests a second, bursts of 300; 8 clients on its API key running
+600 turns on a model of 20 ms; and one customer on her own token, 4 threads
+sending as fast as they could for as long as the clients ran — listing her
+conversations, or running turns, a conversation after another — with the
+server's own customer limits (2 a second, 20 at once; 60 turns an hour, 5
+at once) and 8 provider calls at once. Three runs each, alternating; two
+with no flood:
+
+| the key's 600 turns, and the customer flooding | v89 | v90 |
+|---|---|---|
+| no flood: the key's turns a second | 75.2 (74.9–75.4) | 75.9 (75.5–76.3) |
+| … the server's CPU for the run (s) | 6.8 (6.8–6.8) | 6.6 (6.5–6.7) |
+| her reads: the key's turns answered | 398 (384–415) | 600 (600–600) |
+| … refused (429, the tenant's) | 202 (185–216) | 0 |
+| … the key's turns a second | 45.9 (45.8–45.9) | 51.2 (48.2–52.7) |
+| … her requests answered, and refused | 1,137 (1,106–1,178), 327 (320–343) | 43 (42–44), 6,076 (5,921–6,077) |
+| … her requests a second | 167.9 (166.2–173.3) | 522.3 (478.7–537.7) |
+| … the server's CPU for the run (s) | 10.0 (9.6–10.3) | 12.5 (12.1–12.9) |
+| her turns: the key's turns answered | 600 (600–600) | 600 (600–600) |
+| … the key's turns a second | 54.9 (53.4–55.8) | 51.2 (49.0–52.4) |
+| … her turns run | 402 (391–405), in 12 conversations | 5, in 4 |
+| … her requests refused | 0 | 5,177 (5,131–5,279) |
+| … the server's CPU for the run (s) | 10.1 (10.0–10.5) | 12.1 (12.1–12.7) |
+
+`sniffio`, now in the requirements (below), measured apart: httpcore's look
+for the async library it runs under, 20,000 times in a loop, took
+40.9–42.7 µs a look without it and 0.45–0.68 µs with it, three runs each — a
+provider call makes 4–7.
+
+What it says:
+
+- **A turn costs what it did.** The same statements a turn, 10.7 and 10.8
+  — on her own token too, her two buckets taken in the statements her
+  request and her lease run anyway — and the same CPU within the runs'
+  ranges; the conversations' updates as HOT.
+- **One customer no longer takes the others' requests or turns.** Reading as
+  fast as she could, she was answered 1,137 times in v89 and the
+  storefront's own clients were refused a third of their requests; in v90
+  she was answered her burst and her rate — 43 — and they nothing. Running
+  turns, she ran 402 of them beside the storefront's 600 in v89, each a
+  model call of the storefront's; in v90, 5.
+- **Her refusals still cost the server.** A refused request is answered
+  without a statement — her refusal remembered — but it is read, its token
+  verified and its 429 written: about 1 ms of the server's CPU each here,
+  where a turn cost 11. At 500 refused requests a second her flood took a
+  third of the others' turns' rate (76 a second to 51); in v89, answered,
+  she took about as much, and their requests besides. A refused client
+  sends faster than an answered one: what keeps her flood from the server
+  is a limit in front of it (below).
+
+What it does not do:
+
+- **Many accounts are many customers.** Her limits are a customer's: a
+  storefront that gives accounts to anyone gives anyone as many limits.
+  `PASAR_RATE / PASAR_CUSTOMER_RATE` accounts sending as fast as they may —
+  5 at the defaults — take everything the key leaves, and the other
+  customers are refused with them (in the review: 5 or 10 accounts
+  flooding, the key 60 of 60 requests answered, another customer 0–3 of 15).
+  Telling a person from her accounts — her address, a device — is the
+  storefront's.
+- **Her turns at once are not counted.** A bucket bounds what she begins —
+  five at once, then one a minute — not what runs: with turns of t seconds,
+  at most 5 + t/60 of hers run at once. Counting her live leases in the
+  lease's statement would read every conversation of hers on every turn, or
+  index a column each turn changes twice (the lease), which would end the
+  HOT updates a turn's row gets.
+- **Turns, not money.** A turn costs at most what is left of its
+  conversation's budget (`PASAR_CONVERSATION_BUDGET_USD`, $0.50), and she
+  can open conversation after conversation: 60 turns an hour can cost the
+  storefront $30 of its day's budget. A budget of hers in money would read
+  her ledger, or write a counter of hers, on every turn (the roadmap's item
+  7).
+- **One setting for the deployment**, as the tenant's rate is, not a
+  storefront's own; the key's quarter is fixed. `PASAR_CUSTOMER_RATE=0`
+  turns her requests' limit off and the key's quarter with it: tokens are
+  held to the tenant's rate as in v89.
+- **A request refused still costs the server** its reading, its
+  authentication and its answer — about 1 ms of CPU each in the flood
+  above, where a turn cost 11. A body is read and parsed before the caller
+  is known, with no cap on its size (as since v75: 19 MiB read, then 401, in
+  76 ms, in the review; the roadmap's item 8). A limit in front of the
+  service (a proxy, a CDN) is what keeps a flood from reaching it.
+- **Opening a conversation is a request**, no more: 2 a second is 7,200 of
+  them an hour, each a row.
+- **A turn whose lease's answer is lost**, or whose request is cancelled once
+  it holds the lease, has been counted, as its lease was taken.
+
+Beside it, two things the routine needed. `sniffio` is in the service's
+requirements: httpcore looks for it on every lock it takes, and an import
+that fails is looked for again each time (measured above). And
+`run_tests.sh` runs the repository's own `.venv` when there is one: a
+`python3.12` on the path without the service's requirements had skipped its
+suite whole, and said so only in a line of the output.
 
 ### With a real model
 
@@ -2250,7 +2448,9 @@ found [WHAT_FAILED #67](WHAT_FAILED.md).
 | `PASAR_MODELS_FILE` | — | more models (`deploy/models.example.json`) |
 | `PASAR_MAX_CONCURRENT_TURNS` / `PASAR_THREADS` | 256 / 64 | turns at once, per process — a turn waiting on its model holds no thread (v81) — and the worker threads that run its transactions and every other handler |
 | `PASAR_PROVIDER_CONCURRENCY` | 16 | model calls in flight per provider, for the deployment: each process takes its share (v82) |
-| `PASAR_RATE` / `PASAR_BURST` | 10 / 40 | requests a second per tenant, and at once, for the deployment |
+| `PASAR_RATE` / `PASAR_BURST` | 10 / 40 | requests a second per tenant, and at once, for the deployment; its customers' tokens leave a quarter of the burst to its key (v90) |
+| `PASAR_CUSTOMER_RATE` / `PASAR_CUSTOMER_BURST` | 2 / 20 | requests a second, and at once, of one customer on her own token, before the tenant's (v90); 0: none, and the key's quarter with it. A burst the rate refills within an hour |
+| `PASAR_CUSTOMER_TURNS_HOUR` / `PASAR_CUSTOMER_TURNS_BURST` | 60 / 5 | turns an hour, and at once, of one customer on her own token (v90); 0: none. At most as many at once as an hour's |
 | `PASAR_LIMITS` | `auto` | `deployment` on PostgreSQL, and on SQLite for `serve --workers N`; else `process`: each limit a process's own, as before v82 — N processes allow N times each |
 | `PASAR_HEARTBEAT_SECONDS` | 5 | how often a process says it is serving; one silent for three is not counted |
 | `PASAR_DB_TIMEOUT` | 10 | the longest anything waits on PostgreSQL: a statement is ended by the server at 80% of it, a connection lent is shut down past it, a new one is given 5 s; then 503, and until the database answers again every request is refused at once but for one a second that tries it (v83). Not an operator's work — making a tenant (`create-tenant`, `POST /v1/admin/tenants`), `replay`, `gc` — which takes as long as it takes |
@@ -2353,15 +2553,10 @@ Built since this list was first written: ids without a tenant-wide lock
 without a thread (v81), one limit for the deployment (v82), a database that
 goes silent answered for (v83), one statement a step (v84), fewer reads
 a turn (v85), one statement a write (v86), tokens streamed from the
-provider (v87), a customer's own token (v88), and retention and erasure
-(v89; all above).
+provider (v87), a customer's own token (v88), retention and erasure
+(v89), and a customer's own limits (v90; all above).
 
-1. **A customer's own limits.** A customer's token is held to her
-   storefront's rate and budgets (v88): one customer, from her own browser,
-   can spend the requests a second of every customer of her storefront, or
-   its day's budget. A rate and a budget a customer — her conversations at
-   once, her turns an hour — would keep one from the rest.
-2. **Erasing a customer's world.** Erasure takes what was said and leaves
+1. **Erasing a customer's world.** Erasure takes what was said and leaves
    what was done (v89): her customer row, her orders' addresses, the reasons
    tools wrote and the outbox's tickets stay, and replay leaves out a
    customer one of whose writes was erased. Replacing her world's personal
@@ -2371,23 +2566,36 @@ provider (v87), a customer's own token (v88), and retention and erasure
    `PASAR_DB_TIMEOUT` for: one of tens of thousands of conversations is the
    CLI's (v89). Closing hers in one short transaction and erasing their text
    after, a batch at a time, would take that bound off.
-3. **An outbox relay** that delivers tickets to a helpdesk with retries, rather
+2. **An outbox relay** that delivers tickets to a helpdesk with retries, rather
    than an endpoint a relay polls.
-4. **Prompt caching per conversation on providers that support a key**, and the
+3. **Prompt caching per conversation on providers that support a key**, and the
    policy's preload/JIT choice per tenant — both measured in the benchmark,
    neither wired here.
-5. **Prices by the hour.** DeepSeek's page has a peak and an off-peak rate
+4. **Prices by the hour.** DeepSeek's page has a peak and an off-peak rate
    (RUNBOOK 1y ran at the second); the price book holds one rate a model and a
    date, the peak, so a conversation run off-peak is charged above its bill.
    1z's figures are at the peak rate, whatever hour they ran in.
-6. **A share that follows the load.** A process's share of a provider's
+5. **A share that follows the load.** A process's share of a provider's
    limit is fixed by how many processes there are, not by their turns (v82):
    with clients spread unevenly, one process's turns wait for slots another
    leaves idle. Slots leased from the database and renewed with the heartbeat
    would let a busy process borrow them, at a statement a lease.
-7. **A stream read in fewer pieces.** A streamed call reads every piece its
+6. **A stream read in fewer pieces.** A streamed call reads every piece its
    provider sends as it comes (v87): at 64 streams of a piece every 5 ms, one
    process answered 69 turns a second where it answered 115 not streaming.
    Reading a stream once a frame interval after its first text, or streaming
    only so many calls at once, would read fewer times; each costs a step up
    to that interval, or some customers their early text.
+7. **A customer's budget in money.** Her limits count requests and turns
+   (v90): 60 turns an hour, each up to a conversation's $0.50, can cost her
+   storefront $30 of its day. Her spend, kept as the tenant's day is, would
+   bound it — at a read of her ledger, or a counter of hers, a turn.
+8. **A request's body bounded before it is read.** A request's body is read
+   and parsed before its caller is known, and has no cap: 19 MiB were read
+   before a 401 (v90's review). A cap, and authentication before the body,
+   would make a refusal cost what its headers cost.
+9. **Tokens the service could not sign.** A customer's token is HS256 with a
+   key the service derives (v88): whoever holds `PASAR_TOKEN_SECRET` can sign
+   any customer's. Ed25519 or ES256, the storefront keeping the private half,
+   would leave the service only the public one — at a dependency
+   (`cryptography`) the service does not have.

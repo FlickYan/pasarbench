@@ -104,7 +104,11 @@ def make_app(engine, url, **settings):
     # No retention sweep unless a test asks: one would count among the
     # statements tests count.
     base = dict(database_url=url, admin_token="op-token", log_level="WARNING", rate=1000.0,
-                burst=1000, retention_sweep_seconds=0)
+                burst=1000, retention_sweep_seconds=0,
+                # A customer's own limits (v90) out of the way of what the
+                # older checks count; test_customer_limits sets its own.
+                customer_rate=1000.0, customer_burst=1000, customer_turns_hour=100000.0,
+                customer_turns_burst=1000)
     base.update(settings)
     return create_app(Settings(**base), engine)
 
@@ -1686,7 +1690,9 @@ def test_one_statement_steps():
 
     d = postgresql.psycopg.dialect()
     clashes = {}
-    for name, stmt in B.ALL.items():
+    from pasarbench.service import runtime as R
+    for name, stmt in {**B.ALL, "LEASE_TURN": R._Q_LEASE_TURN,
+                       "GIVE_TURN": R._Q_GIVE_TURN}.items():
         keys = sorted({b.key for b in stmt.compile(dialect=d).binds.values()})
         extra = {b.key for b in stmt.compile(dialect=d, column_keys=keys).binds.values()}
         if extra - set(keys):
@@ -5505,7 +5511,13 @@ def test_erasure_plans():
                           "platform, created_at) SELECT conversation_id, 1, 1, 'user', 'x', "
                           "false, now() FROM conversations WHERE conversation_id LIKE 'cv_fc%'"))
     t0 = time.monotonic()
-    hers = ER.erase_customer(engine, "acme", "C00001")
+    # As the CLI erases a customer: an operator's, with no deadline. What
+    # is checked is that all are erased past a statement's parameters; on
+    # a machine that is busy, one of these statements outlasted the
+    # request's 10 s (the API's bound, documented).
+    from pasarbench.service.store import deadline as _no_bound
+    with _no_bound(None):
+        hers = ER.erase_customer(engine, "acme", "C00001")
     took = time.monotonic() - t0
     with engine.connect() as conn:
         left_ = conn.execute(ER._Q_HERS_LEFT, {"tenant": "acme", "user": "C00001"}).scalar()
@@ -5519,6 +5531,803 @@ def test_erasure_plans():
           f"with its conversation.erased",
           len(hers) >= many and left_ == 0 and said_ == 0 and marks_ == many,
           (len(hers), left_, said_, marks_))
+    engine.dispose()
+
+
+def test_customer_limits(kind: str = "sqlite"):
+    """A customer's own limits (v90, limits.py): on her own token, her
+    requests a second and her turns an hour are hers -- her bucket taken
+    before her tenant's, which a request refused for her does not touch --
+    a turn her bucket refuses gives its lease back, and the storefront's key
+    is held to none of it; on PostgreSQL in the statements a request and a
+    turn run anyway."""
+    print(f"customer limits [{kind}]")
+    from contextlib import contextmanager
+    from sqlalchemy import event, insert, select, text
+    from pasarbench.service import limits as L
+    from pasarbench.service import schema as S
+    from pasarbench.service import tokens as T
+    from pasarbench.service.config import Settings
+    from pasarbench.service.resilience import TenantLimits, TokenBucket
+    from pasarbench.service.store import make_engine
+    engine, url = database(kind, "customer_limits")
+    secret = "a deployment's secret, " + "y" * 20
+    say = {"content": "Where is O1002? last digits 4567"}
+
+    def bearer(token):
+        return {"Authorization": f"Bearer {token}"}
+
+    def keys(c, tid):
+        k = c.post(f"/v1/admin/tenants/{tid}/token-keys", headers=OP).json()
+        return lambda user: bearer(T.customer_token(k["token_key"], k["key_id"], user, 600))
+
+    def statements():
+        ran: list[str] = []
+
+        def count(conn, cursor, statement, *a):
+            ran.append(statement)
+        return ran, count
+
+    if kind == "sqlite":
+        # Her buckets' names, the settings' bounds and the buckets kept in a
+        # process: once, apart from a database.
+        plain = L.customer_bucket("r", "acme", "U002")
+        long_a = L.customer_bucket("r", "t" * 64, "u" * 64)
+        long_b = L.customer_bucket("r", "t" * 64, "u" * 63 + "v")
+        check("her buckets: \\x1e, the kind and both ids, apart from every tenant's (none "
+              "begins with \\x1e) and from each other's kind; past rate_limits' 128 "
+              "characters a digest of the pair, no plain name's shape",
+              plain == "\x1er\x1facme\x1fU002" and L.customer_bucket("t", "acme", "U002")
+              != plain and len(long_a) <= 128 and long_a != long_b
+              and long_a.startswith("\x1er#") and "\x1f" not in long_a
+              and L.customer_bucket("t", "t" * 64, "u" * 64) != long_a,
+              (plain, long_a, long_b))
+        sizes = {len(L.customer_bucket(k, "t" * a, "u" * b))
+                 for k in "rt" for a in range(56, 65) for b in range(56, 65)}
+        check("her buckets' names: every pair of ids up to 64 characters fits rate_limits' "
+              "128; a digest is of the tenant and the user both, the boundary between them "
+              "kept",
+              max(sizes) <= 128
+              and L.customer_bucket("r", "s" * 64, "u" * 64) != long_a
+              and L.customer_bucket("r", "t" * 64, "u" * 63)
+              != L.customer_bucket("r", "t" * 63, "t" + "u" * 63), max(sizes))
+
+        def refused(**kw):
+            try:
+                Settings(**kw).validate()
+            except ValueError:
+                return True
+            return False
+        bad = [dict(customer_rate=-1.0), dict(customer_rate=float("nan")),
+               dict(customer_rate=float("inf")), dict(customer_rate=1.0, customer_burst=0),
+               dict(customer_rate=0.001, customer_burst=10),
+               dict(customer_turns_hour=10.0, customer_turns_burst=11),
+               dict(customer_turns_hour=60.0, customer_turns_burst=0),
+               dict(customer_turns_hour=0.5, customer_turns_burst=1),
+               dict(customer_turns_hour=float("nan")),
+               dict(customer_turns_hour=float("inf"))]
+        good = [dict(), dict(customer_rate=0.0, customer_burst=0),
+                dict(customer_turns_hour=0.0, customer_turns_burst=0),
+                dict(customer_rate=0.01, customer_burst=36),
+                dict(customer_turns_hour=5.0, customer_turns_burst=5)]
+        d = Settings()
+        check("her limits' settings: 2 requests a second, bursts of 20, 60 turns an hour, 5 "
+              "at once by default; 0 turns either off; refused: a rate not a finite number "
+              "or below 0, a burst under 1, one its rate does not refill within an hour, "
+              "more turns at once than an hour's",
+              (d.customer_rate, d.customer_burst, d.customer_turns_hour,
+               d.customer_turns_burst) == (2.0, 20, 60.0, 5)
+              and all(refused(**b) for b in bad) and not any(refused(**g) for g in good),
+              ([refused(**b) for b in bad], [refused(**g) for g in good]))
+        names = ("PASAR_CUSTOMER_RATE", "PASAR_CUSTOMER_BURST", "PASAR_CUSTOMER_TURNS_HOUR",
+                 "PASAR_CUSTOMER_TURNS_BURST")
+        saved = {n: os.environ.pop(n, None) for n in names}
+        try:
+            unset = Settings.from_env()
+            os.environ.update(dict(zip(names, ("3", "30", "120", "7"))))
+            given = Settings.from_env()
+        finally:
+            for n, v in saved.items():
+                os.environ.pop(n, None)
+                if v is not None:
+                    os.environ[n] = v
+
+        def four(s):
+            return (s.customer_rate, s.customer_burst, s.customer_turns_hour,
+                    s.customer_turns_burst)
+        check("her limits from the environment: PASAR_CUSTOMER_RATE, _BURST, _TURNS_HOUR "
+              "and _TURNS_BURST each read, and unset each its default",
+              four(unset) == (2.0, 20, 60.0, 5) and four(given) == (3.0, 30, 120.0, 7),
+              (four(unset), four(given)))
+
+        local = L.LocalRate(1000.0, 1000, 0.001, 2)
+        got = [local.take_hers("her", "t") for _ in range(3)]
+        tenant_only = L.LocalRate(0.001, 1, 1000.0, 1000)
+        got2 = [tenant_only.take_hers("her2", "t2") for _ in range(2)]
+        check("in a process alone: her bucket first, then the tenant's -- refused for her "
+              "(customer) after her burst; refused by the tenant's (tenant) with hers to "
+              "spare",
+              got[:2] == [None, None] and got[2][0] == "customer" and got[2][1] > 0
+              and got2[0] is None and got2[1][0] == "tenant", (got, got2))
+
+        clock = [0.0]
+        tl = TenantLimits(1.0, 2)
+        tl.KEPT = 3
+        for name in ("a", "b", "c"):
+            tl._buckets[name] = TokenBucket(1.0, 2, clock=lambda: clock[0])
+        tl._buckets["b"].take()
+        tl._buckets["b"].take()
+        peek = tl.known("b")
+        tl.take("d")
+        check("a process's buckets: one refilled is forgotten once more than KEPT names "
+              "are held, one still spending kept; a refused one's wait read without taking",
+              set(tl._buckets) == {"b", "d"} and peek == 1.0 and tl.known("b") == 1.0
+              and tl.known("nobody") is None, (sorted(tl._buckets), peek))
+        slow = TenantLimits(0.001, 2)           # a bucket taken from refills in 1,000 s
+        slow.KEPT = 3
+        looks = [0]
+        forget = slow._forget_full
+
+        def looked():
+            looks[0] += 1
+            forget()
+        slow._forget_full = looked
+        for name in "abcdef":
+            slow.take(name)
+        check("…every one still spending, all kept, and not looked at again for each new "
+              "name: the next look once twice as many are held",
+              looks[0] == 1 and len(slow._buckets) == 6, (looks, sorted(slow._buckets)))
+
+        clock[0] = 100.0
+        one = TenantLimits(1.0, 1)
+        one._buckets["x"] = TokenBucket(1.0, 1, clock=lambda: clock[0])
+        one._buckets["x"].take()                # empty at 100
+        clock[0] = 100.25
+        partial = one.known("x")
+        clock[0] = 105.0
+        whole = one.known("x")                  # refilled, never taken since
+        stale = TenantLimits(1.0, 2)
+        stale.KEPT = 1
+        stale._buckets["gone"] = TokenBucket(1.0, 2, clock=lambda: clock[0])
+        stale._buckets["gone"].take()
+        stale._buckets["gone"].take()           # empty at 105
+        clock[0] = 110.0                        # refilled since, never taken since
+        stale.take("new")
+        check("a process's bucket read without taking: a quarter refilled, three quarters of "
+              "a second to wait; refilled to a burst of 1, nothing to wait; a bucket that "
+              "refilled since it was last taken is forgotten past KEPT names",
+              partial == 0.75 and whole is None and set(stale._buckets) == {"new"},
+              (partial, whole, sorted(stale._buckets)))
+        looks = [0]
+
+        class Counted(TenantLimits):
+            def _forget_full(self):
+                looks[0] += 1
+                super()._forget_full()
+        spending = Counted(1e-9, 2)             # never refills: every bucket kept
+        spending.KEPT = 2
+        for i in range(10):
+            spending.take(f"s{i}")
+        spent_looks, looks[0] = looks[0], 0
+        refilling = Counted(1e9, 2)             # refilled at once: every bucket forgotten
+        refilling.KEPT = 2
+        for i in range(10):
+            time.sleep(0.001)                   # a clock's tick at least between takes
+            refilling.take(f"r{i}")
+        check("past KEPT names, a look a name and not a look a take: with every bucket still "
+              "spending, looks at 2, 4 and 8 names -- 3 for 10 names; with every bucket "
+              "refilled, a look each time KEPT is reached again, never more than KEPT kept",
+              spent_looks == 3 and len(spending._buckets) == 10
+              and len(refilling._buckets) <= 2 and looks[0] == 4,
+              (spent_looks, len(spending._buckets), len(refilling._buckets), looks[0]))
+
+        missing = make_engine(sqlite_url("customer_limits_bare"))
+        bare = L.SharedRate(missing, 1000.0, 1000, her_rate=0.001, her_burst=2)
+        fell = [bare.take_hers("\x1er\x1fx\x1fy", "x") for _ in range(3)]
+        bare_turns = L.SharedRate(missing, 1.0, 2, part="turns")
+        bare_turns.take("\x1et\x1fx\x1fy")
+        check("a database that cannot be asked (no rate_limits): her bucket and the "
+              "tenant's this process's own a while, hers still taken first, the failure "
+              "counted -- her turns' as turns",
+              fell[:2] == [None, None] and fell[2][0] == "customer"
+              and bare.errors["rate"] == 1 and dict(bare_turns.errors) == {"turns": 1},
+              (fell, dict(bare.errors), dict(bare_turns.errors)))
+        missing.dispose()
+
+    # Her bucket and the tenant's as SharedRate takes them on this database:
+    # each refusal's wait from its own bucket's rate and room, a refusal by
+    # the tenant's from take_hers' own statement, her bucket's time moved
+    # back refilling it by as much and no more, a time ahead of now waited
+    # out, and two refusals remembered told as hers.
+    def at_back(bucket, seconds, level=None):
+        with engine.begin() as conn:
+            now = float(conn.execute(text(f"SELECT {L._clock(engine)}")).scalar())
+            if level is None:
+                conn.execute(text("UPDATE rate_limits SET at = at - :s WHERE bucket = :b"),
+                             {"s": seconds, "b": bucket})
+            else:
+                conn.execute(insert(S.rate_limits), [{"bucket": bucket, "level": level,
+                                                      "at": now - seconds}])
+    hb = L.customer_bucket("r", "sr", "U9")
+    sr = L.SharedRate(engine, 1000.0, 1000, her_rate=0.2, her_burst=2)
+    first = [sr.take_hers(hb, "sr") for _ in range(3)]
+    at_back(hb, 5.0)                            # one request's worth
+    sr._refused.clear()
+    later = [sr.take_hers(hb, "sr") for _ in range(2)]
+    st = L.SharedRate(engine, 0.5, 2, her_rate=1000.0, her_burst=1000)
+    by_tenant = [st.take_hers(L.customer_bucket("r", "st", f"U{i}"), "st") for i in range(3)]
+    ahead_b = L.customer_bucket("r", "ahead", "U1")
+    at_back(ahead_b, -10.0, level=1.0)          # her time 10 s ahead, one held of 2
+    ah = L.SharedRate(engine, 1000.0, 1000, her_rate=0.2, her_burst=2)
+    ahead = [ah.take_hers(ahead_b, "ahead") for _ in range(2)]
+    both = L.SharedRate(engine, 1.0, 2, her_rate=1.0, her_burst=2)
+    t0 = time.monotonic()
+    both._refused.update({"\x1er\x1fboth\x1fU1": t0 + 30.0, "both": t0 + 10.0})
+    told_both = both.take_hers("\x1er\x1fboth\x1fU1", "both")
+    one_t = L.SharedRate(engine, 1e6, 1, her_rate=0.2, her_burst=2)
+    tenant_of_one = []
+    for _ in range(3):
+        time.sleep(0.005)                       # the tenant's burst of 1 refilled
+        tenant_of_one.append(one_t.take_hers(L.customer_bucket("r", "one", "U9"), "one"))
+
+    def refusal(got, scope, low, high):
+        # A wait shrinks a second for each that passes: low, a busy machine's.
+        return got is not None and got[0] == scope and low - 2.0 < got[1] <= high
+    check(f"[{kind}] her bucket in SharedRate: 2 at once at 0.2 a second, the 3rd refused "
+          f"for her, told 5 s (her rate's, not the tenant's 1000); moved back 5 s, one more "
+          f"and no more; the tenant's bucket refusing in take_hers' own statement, scope "
+          f"tenant, told its own 2 s; her time 10 s ahead with one held, one more admitted "
+          f"and the next told 15 s; refusals remembered for both told as hers",
+          first[:2] == [None, None] and refusal(first[2], "customer", 4.0, 5.0)
+          and later[0] is None and refusal(later[1], "customer", 4.0, 5.0)
+          and by_tenant[:2] == [None, None] and refusal(by_tenant[2], "tenant", 1.5, 2.0)
+          and ahead[0] is None and refusal(ahead[1], "customer", 14.0, 15.0)
+          and refusal(told_both, "customer", 29.0, 30.0)
+          and tenant_of_one[:2] == [None, None]
+          and refusal(tenant_of_one[2], "customer", 4.0, 5.0),
+          (first, later, by_tenant, ahead, told_both, tenant_of_one))
+
+    for mode in ("process", "deployment"):
+        # Her requests: hers, then the tenant's.
+        app = make_app(engine, url, token_secret=secret, limits=mode, rate=0.2, burst=6,
+                       customer_rate=0.2, customer_burst=2)
+        with client(app) as c:
+            tid = f"rate-{mode}"
+            h = tenant(c, tid)
+            token = keys(c, tid)
+            her, other = token("U002"), token("U003")
+            mine = [c.get("/v1/conversations", headers=her) for _ in range(5)]
+            key = [c.get("/v1/conversations", headers=h) for _ in range(5)]
+            theirs = c.get("/v1/conversations", headers=other)
+            view = c.get("/v1/admin/nodes", headers=OP).json()
+            counted = c.get("/metrics").text
+        codes = [r.status_code for r in mine]
+        told = mine[2].json() if codes[2] == 429 else {}
+        check(f"[{kind}, {mode}] her requests: 2 at once, then refused for her -- 429, "
+              f"scope customer, told when to come back -- and those refused took nothing of "
+              f"the tenant's: its key had the 4 its burst of 6 still held, then 429 scope "
+              f"tenant; another customer, her own bucket full, refused by the tenant's",
+              codes == [200, 200, 429, 429, 429]
+              and told.get("scope") == "customer" and "from one customer" in told["detail"]
+              and 2 <= int(mine[2].headers["retry-after"]) <= 5
+              and [r.status_code for r in key] == [200, 200, 200, 200, 429]
+              and key[4].json().get("scope") == "tenant"
+              and theirs.status_code == 429 and theirs.json().get("scope") == "tenant"
+              and "a second" not in theirs.json()["detail"]
+              and "a second" in key[4].json()["detail"]
+              and 'reason="customer_rate_limited"' in counted
+              and view["customer_rate"] == {"per_second": 0.2, "burst": 2,
+                                            "shared": mode == "deployment"},
+              (codes, [r.status_code for r in key], theirs.status_code, told,
+               view.get("customer_rate")))
+
+        # No limits of hers: her rate 0, her turns 0 -- neither counted.
+        app = make_app(engine, url, token_secret=secret, limits=mode, customer_rate=0.0,
+                       customer_burst=0, customer_turns_hour=0.0, customer_turns_burst=0)
+        with client(app) as c:
+            tid = f"none-{mode}"
+            tenant(c, tid)
+            her = keys(c, tid)("U002")
+            free = [c.get("/v1/conversations", headers=her).status_code for _ in range(5)]
+            for _ in range(3):
+                made = c.post("/v1/conversations", headers=her, json={})
+                free.append(made.status_code)
+                if made.status_code == 201:
+                    x = made.json()["conversation_id"]
+                    free.append(c.post(f"/v1/conversations/{x}/messages", headers=her,
+                                       json=say).status_code)
+        check(f"[{kind}, {mode}] her rate 0 and her turns 0: no limit of hers -- her requests "
+              f"and turns all run", free == [200] * 5 + [201, 200] * 3, free)
+
+        # Her turns: as each takes its lease.
+        app = make_app(engine, url, token_secret=secret, limits=mode,
+                       customer_turns_hour=60.0, customer_turns_burst=2)
+        with client(app) as c:
+            tid = f"turns-{mode}"
+            h = tenant(c, tid)
+            token = keys(c, tid)
+            her, other = token("U002"), token("U003")
+            cids = [c.post("/v1/conversations", headers=her, json={}).json()["conversation_id"]
+                    for _ in range(4)]
+            c.post(f"/v1/conversations/{cids[3]}/close", headers=h)
+            on_closed = c.post(f"/v1/conversations/{cids[3]}/messages", headers=her, json=say)
+            ran = [c.post(f"/v1/conversations/{x}/messages", headers=her, json=say)
+                   for x in cids[:2]]
+            seen, count = statements()
+            event.listen(engine, "before_cursor_execute", count)
+            try:
+                third = c.post(f"/v1/conversations/{cids[2]}/messages", headers=her, json=say)
+                first_seen = list(seen)
+                seen.clear()
+                again = c.post(f"/v1/conversations/{cids[2]}/messages", headers=her, json=say)
+            finally:
+                event.remove(engine, "before_cursor_execute", count)
+            with engine.connect() as conn:
+                held = conn.execute(select(S.conversations.c.lease_owner).where(
+                    S.conversations.c.conversation_id == cids[2])).scalar()
+            streamed = c.post(f"/v1/conversations/{cids[2]}/messages?stream=true",
+                              headers=her, json=say)
+            by_key = c.post(f"/v1/conversations/{cids[2]}/messages", headers=h, json=say)
+            ocid = c.post("/v1/conversations", headers=other, json={}).json()["conversation_id"]
+            theirs = c.post(f"/v1/conversations/{ocid}/messages", headers=other, json=say)
+            # Her bucket moved back two turns' worth: two run, the third is
+            # refused; then half a turn's: refused, told 30 s, and told so
+            # again; her time 10 s ahead with one held: one more, the next
+            # told 70 s. The storefront's key runs turns whatever hers holds.
+            hers_t = L.customer_bucket("t", tid, "U002")
+
+            def back(seconds, level=None):
+                if mode == "deployment":
+                    if level is None:
+                        at_back(hers_t, seconds)
+                    else:
+                        with engine.begin() as conn:
+                            conn.execute(S.rate_limits.delete().where(
+                                S.rate_limits.c.bucket == hers_t))
+                        at_back(hers_t, seconds, level)
+                    app.state.deployment.turns._refused.clear()
+                else:
+                    app.state.runtime.turns._buckets[hers_t].at -= seconds
+            fresh = [c.post("/v1/conversations", headers=her, json={}).json()["conversation_id"]
+                     for _ in range(6)]
+            back(120.0)
+            refill = [c.post(f"/v1/conversations/{x}/messages", headers=her, json=say)
+                      for x in fresh[:3]]
+            back(30.0)
+            half = [c.post(f"/v1/conversations/{fresh[3]}/messages", headers=her, json=say)
+                    for _ in range(2)]
+            ahead_t = []
+            if mode == "deployment":
+                back(-10.0, level=1.0)
+                ahead_t = [c.post(f"/v1/conversations/{x}/messages", headers=her, json=say)
+                           for x in fresh[4:6]]
+            keyed = []
+            for _ in range(3):
+                x = c.post("/v1/conversations", headers=h,
+                           json={"user_id": "U002"}).json()["conversation_id"]
+                keyed.append(c.post(f"/v1/conversations/{x}/messages", headers=h,
+                                    json=say).status_code)
+            counted = c.get("/metrics").text
+            view = c.get("/v1/admin/nodes", headers=OP).json()
+        check(f"[{kind}, {mode}] her turns' bucket refilled two turns' worth: two run, the "
+              f"third refused; half a turn's: refused, told 30 s, and asked again told so "
+              f"again; her time ahead with one held: one more, the next told 70 s; the "
+              f"storefront's key held to none of it",
+              [r.status_code for r in refill] == [200, 200, 429]
+              and [r.status_code for r in half] == [429, 429]
+              and all(27 <= int(r.headers.get("retry-after", 0)) <= 30 for r in half)
+              and (mode != "deployment" or (
+                  [r.status_code for r in ahead_t] == [200, 429]
+                  and 67 <= int(ahead_t[1].headers.get("retry-after", 0)) <= 70))
+              and keyed == [200, 200, 200],
+              ([r.status_code for r in refill], [(r.status_code, r.headers.get("retry-after"))
+                                                 for r in half + ahead_t], keyed))
+        told = third.json() if third.status_code == 429 else {}
+        wait = int(third.headers.get("retry-after", "0"))
+        check(f"[{kind}, {mode}] her turns, 2 at once and 60 an hour: two run, the third "
+              f"429 scope customer, told to come back in a minute; a turn refused because "
+              f"its conversation was closed (409) not counted",
+              on_closed.status_code == 409 and [r.status_code for r in ran] == [200, 200]
+              and third.status_code == 429 and told.get("scope") == "customer"
+              and "turns an hour from one customer" in told["detail"]
+              and 55 <= wait <= 60 and 'reason="customer_turns"' in counted
+              and view["customer_turns"] == {"an_hour": 60.0, "burst": 2,
+                                             "shared": mode == "deployment"},
+              (on_closed.status_code, [r.status_code for r in ran], third.status_code, told,
+               wait))
+        check(f"[{kind}, {mode}] the turn her bucket refused gave its lease back -- the "
+              f"storefront's key runs a turn in that conversation at once -- and asked again, "
+              f"refused with no lease asked for; streamed, refused before the stream as a "
+              f"problem; another customer's turns are her own",
+              held is None and by_key.status_code == 200 and again.status_code == 429
+              and not any("UPDATE conversations" in q for q in seen)
+              and streamed.status_code == 429
+              and streamed.headers["content-type"].startswith("application/problem+json")
+              and theirs.status_code == 200,
+              (held, by_key.status_code, again.status_code, seen, streamed.status_code,
+               theirs.status_code))
+        if kind == "postgres" and mode == "deployment":
+            check("[postgres] her turn taken in her lease's statement: one statement, the "
+                  "lease and her bucket, and the lease given back by a second",
+                  sum("took AS" in q for q in first_seen) == 1
+                  and sum("UPDATE conversations SET lease_owner=" in q
+                          and "took AS" not in q for q in first_seen) == 1,
+                  first_seen)
+
+        # A turn refused for its model -- withdrawn since the conversation
+        # opened (400) -- spends none of her turns, on every path: taken
+        # after the model is found, or, taken in her lease's statement,
+        # given back with the lease.
+        from pasarbench.service.models import ModelError
+        app = make_app(engine, url, token_secret=secret, limits=mode,
+                       customer_turns_hour=60.0, customer_turns_burst=2)
+        with client(app) as c:
+            tid = f"withdrawn-{mode}"
+            tenant(c, tid)
+            her = keys(c, tid)("U002")
+            cids = [c.post("/v1/conversations", headers=her, json={}).json()["conversation_id"]
+                    for _ in range(4)]
+            reg = app.state.runtime.registry
+            real = reg.resolve
+
+            def withdrawn(name):
+                raise ModelError(f"model {name!r} is not offered here")
+            reg.resolve = withdrawn
+            try:
+                gone = [c.post(f"/v1/conversations/{x}/messages", headers=her, json=say)
+                        .status_code for x in cids[:2]]
+            finally:
+                reg.resolve = real
+            back = [c.post(f"/v1/conversations/{x}/messages", headers=her, json=say)
+                    .status_code for x in cids[2:]]
+            with engine.connect() as conn:
+                leases = conn.execute(select(S.conversations.c.lease_owner).where(
+                    S.conversations.c.conversation_id.in_(cids[:2]))).scalars().all()
+        check(f"[{kind}, {mode}] a turn refused for its model, withdrawn since its "
+              f"conversation opened (400), spends none of her turns -- her next two run -- "
+              f"and gives its lease back",
+              gone == [400, 400] and back == [200, 200] and leases == [None, None],
+              (gone, back, leases))
+        if kind == "postgres" and mode == "deployment":
+            # Given back in her lease's statement: one turn, not two, and
+            # none when her bucket had refused it.
+            app = make_app(engine, url, token_secret=secret, limits=mode,
+                           customer_turns_hour=60.0, customer_turns_burst=2)
+            with client(app) as c:
+                tid = "give-back"
+                tenant(c, tid)
+                her = keys(c, tid)("U002")
+                cids = [c.post("/v1/conversations", headers=her, json={}).json()[
+                    "conversation_id"] for _ in range(5)]
+                reg = app.state.runtime.registry
+                real = reg.resolve
+
+                def turn(x, gone_=False):
+                    reg.resolve = withdrawn if gone_ else real
+                    try:
+                        return c.post(f"/v1/conversations/{x}/messages", headers=her,
+                                      json=say).status_code
+                    finally:
+                        reg.resolve = real
+                steps = [turn(cids[0]), turn(cids[1], True), turn(cids[2]),
+                         turn(cids[3], True), turn(cids[4])]
+            check("[postgres, deployment] a turn given back gives back one: one run, one "
+                  "withdrawn (400), one run, then -- her bucket full -- one withdrawn (400) "
+                  "gives back none, and her next is refused",
+                  steps == [200, 400, 200, 400, 429], steps)
+
+        # The tenant's bucket keeps a quarter of its burst for its key: a
+        # token is refused while that much more would not still go in, and
+        # the key then takes it -- the storefront's requests not refused for
+        # its customers', whatever they send.
+        app = make_app(engine, url, token_secret=secret, limits=mode, rate=0.001, burst=8)
+        with client(app) as c:
+            tid = f"kept-{mode}"
+            h = tenant(c, tid)
+            token = keys(c, tid)
+            tokens = [c.get("/v1/conversations", headers=token(f"U{i:03d}")) for i in range(7)]
+            again = c.get("/v1/conversations", headers=token("U001"))
+            key = [c.get("/v1/conversations", headers=h) for _ in range(3)]
+            view = c.get("/v1/admin/nodes", headers=OP).json()
+        check(f"[{kind}, {mode}] a tenant's burst of 8 keeps 2 for its key: its customers' "
+              f"tokens take 6, the 7th refused (scope tenant, not told the storefront's "
+              f"rate), and the key, its own refusal not remembered for theirs, takes the 2",
+              [r.status_code for r in tokens] == [200] * 6 + [429]
+              and tokens[6].json().get("scope") == "tenant"
+              and "a second" not in tokens[6].json()["detail"]
+              and again.status_code == 429
+              and [r.status_code for r in key] == [200, 200, 429]
+              and view["tenant_rate"]["kept_for_key"] == 2,
+              ([r.status_code for r in tokens], again.status_code,
+               [r.status_code for r in key], tokens[6].text[:160], view.get("tenant_rate")))
+
+        # A token the tenant's bucket refuses is told when one would go in
+        # -- 1,000 s at 0.001 a second, past the key's reserve -- and a
+        # refusal remembered, its tokens' or its key's, refuses a token with
+        # no statement.
+        app = make_app(engine, url, token_secret=secret, limits=mode, rate=0.001, burst=8)
+        with client(app) as c:
+            tid = f"told-{mode}"
+            h = tenant(c, tid)
+            token = keys(c, tid)
+            toks = [c.get("/v1/conversations", headers=token(f"U{i:03d}")) for i in range(7)]
+            lim = app.state.deployment.rate if mode == "deployment" else None
+            asked = [0]
+            if lim is not None:
+                name = "_pg_take_hers" if lim._pg else "_sqlite_take_hers"
+                real_take = getattr(lim, name)
+
+                def counted_take(*a, **kw):
+                    asked[0] += 1
+                    return real_take(*a, **kw)
+                setattr(lim, name, counted_take)
+            again_ = c.get("/v1/conversations", headers=token("U100"))
+            keyed_ = [c.get("/v1/conversations", headers=h) for _ in range(3)]
+            if lim is not None:                 # the key's refusal alone remembered
+                lim._refused.pop(L.TOKENS + tid, None)
+            after_ = c.get("/v1/conversations", headers=token("U101"))
+        check(f"[{kind}, {mode}] a token the tenant's bucket refuses told 1,000 s; a refusal "
+              f"remembered -- the tokens' or the key's -- refuses a token with no statement, "
+              f"the key's told it as the key's wait and its reserve's refill (3,000 s)",
+              [r.status_code for r in toks] == [200] * 6 + [429]
+              and 997 <= int(toks[6].headers.get("retry-after", 0)) <= 1000
+              and [r.status_code for r in keyed_] == [200, 200, 429]
+              and again_.status_code == 429 and after_.status_code == 429 and asked[0] == 0
+              and 2997 <= int(after_.headers.get("retry-after", 0)) <= 3000,
+              ([r.status_code for r in toks], toks[6].headers.get("retry-after"),
+               [r.status_code for r in keyed_], again_.status_code, after_.status_code,
+               after_.headers.get("retry-after"), asked))
+
+        # A tenant whose burst is 0 refuses every request: hers too.
+        app = make_app(engine, url, token_secret=secret, limits=mode, rate=1.0, burst=0)
+        with client(app) as c:
+            tid = f"shut-{mode}"
+            h = tenant(c, tid)
+            her = keys(c, tid)("U002")
+            shut = [c.get("/v1/conversations", headers=hh) for hh in (h, her)]
+        check(f"[{kind}, {mode}] a tenant's burst of 0 refuses her token's requests as it "
+              f"does its key's, scope tenant",
+              [r.status_code for r in shut] == [429, 429]
+              and all(r.json().get("scope") == "tenant" for r in shut),
+              [(r.status_code, r.text[:120]) for r in shut])
+
+        if mode == "deployment":
+            # Her buckets forgotten an hour after they were last written,
+            # as they would stand: refilled. A tenant's are kept.
+            dep = app.state.deployment
+            with engine.begin() as conn:
+                now = float(conn.execute(text(f"SELECT {L._clock(engine)}")).scalar())
+                rl = S.rate_limits
+                conn.execute(rl.delete())
+                conn.execute(insert(rl), [
+                    {"bucket": "\x1er\x1fold\x1fU1", "level": 3.0, "at": now - 4000},
+                    {"bucket": "\x1et\x1fold\x1fU1", "level": 1.0, "at": now - 3700},
+                    {"bucket": "\x1er\x1fnew\x1fU1", "level": 3.0, "at": now - 100},
+                    {"bucket": "\x1et\x1fmid\x1fU1", "level": 1.0, "at": now - 3000},
+                    {"bucket": "an-old-tenant", "level": 3.0, "at": now - 4000}])
+            dep._syncs = 60                     # the next is the 61st: it forgets
+            dep._stop.clear()
+            dep.sync()
+            with engine.connect() as conn:
+                left = sorted(conn.execute(select(S.rate_limits.c.bucket)).scalars())
+            check(f"[{kind}] a heartbeat forgets her buckets not written for an hour, keeps "
+                  f"one written since, and every tenant's",
+                  left == ["\x1er\x1fnew\x1fU1", "\x1et\x1fmid\x1fU1", "an-old-tenant"],
+                  left)
+
+    if kind == "postgres":
+        # Her limits ride in the statements a request and a turn run: a turn
+        # on her token, its request's limits counted too, as many statements
+        # as the storefront's key's.
+        from pasarbench.service.limits import SharedRate
+        real_raw = SharedRate._raw
+        raw = [0]
+
+        @contextmanager
+        def counting(self):
+            with real_raw(self) as conn:
+                class Counted:
+                    def execute(self_, *a, **kw):
+                        raw[0] += 1
+                        return conn.execute(*a, **kw)
+                yield Counted()
+        SharedRate._raw = counting
+        try:
+            app = make_app(engine, url, token_secret=secret, limits="deployment")
+            with client(app) as c:
+                h = tenant(c, "count")
+                live = keys(c, "count")("U001")
+                ran, count = statements()
+                seen = []
+                for name, hh in (("warm", h), ("key", h), ("token", live), ("key", h)):
+                    cid = c.post("/v1/conversations", headers=hh,
+                                 json={} if hh is live else {"user_id": "U001"}).json()[
+                        "conversation_id"]
+                    c.get(f"/v1/conversations/{cid}", headers=hh)
+                    raw[0] = 0
+                    event.listen(engine, "before_cursor_execute", count)
+                    try:
+                        r = c.post(f"/v1/conversations/{cid}/messages", headers=hh, json=say)
+                    finally:
+                        event.remove(engine, "before_cursor_execute", count)
+                    seen.append((name, r.status_code, len(ran) + raw[0], raw[0]))
+                    ran.clear()
+        finally:
+            SharedRate._raw = real_raw
+        check("[postgres] a turn on her token, her two buckets taken -- her requests in the "
+              "tenant's statement, her turns in her lease's -- runs as many statements as "
+              "the storefront's key's turn",
+              all(x[1] == 200 for x in seen) and seen[1][2] == seen[2][2] == seen[3][2]
+              and all(x[3] == 1 for x in seen[1:]), seen)
+
+        # Two servers: her buckets are the deployment's.
+        two = [make_app(engine, url, token_secret=secret, limits="deployment",
+                        customer_rate=0.2, customer_burst=2) for _ in range(2)]
+        both = [make_app(engine, url, token_secret=secret, limits="deployment",
+                         customer_turns_hour=60.0, customer_turns_burst=2) for _ in range(2)]
+        with client(two[0]) as c1, client(two[1]) as c2, \
+                client(both[0]) as c3, client(both[1]) as c4:
+            tenant(c1, "two")
+            her = keys(c1, "two")("U002")
+            asked = [(c1 if i % 2 == 0 else c2).get("/v1/conversations", headers=her)
+                     .status_code for i in range(3)]
+            tenant(c3, "both")
+            her2 = keys(c3, "both")("U002")
+            turned = []
+            for i in range(3):
+                cc = c3 if i % 2 == 0 else c4
+                cid = cc.post("/v1/conversations", headers=her2, json={}).json()[
+                    "conversation_id"]
+                turned.append(cc.post(f"/v1/conversations/{cid}/messages", headers=her2,
+                                      json=say).status_code)
+        check("[postgres] two servers on one database: her 2 requests at once and her 2 "
+              "turns at once are hers whichever server they reach -- the 3rd refused",
+              asked == [200, 200, 429] and turned == [200, 200, 429], (asked, turned))
+
+        # Her turns counting in this process a while, as a failed statement
+        # leaves them: her lease is the storefront's statement, and her turn
+        # is counted here.
+        app = make_app(engine, url, token_secret=secret, limits="deployment",
+                       customer_turns_hour=60.0, customer_turns_burst=2)
+        with client(app) as c:
+            tenant(c, "alone")
+            her3 = keys(c, "alone")("U002")
+            cid = c.post("/v1/conversations", headers=her3, json={}).json()["conversation_id"]
+            turns_ = app.state.deployment.turns
+            turns_._local_until = time.monotonic() + 30.0
+            ran, count = statements()
+            event.listen(engine, "before_cursor_execute", count)
+            try:
+                r = c.post(f"/v1/conversations/{cid}/messages", headers=her3, json=say)
+            finally:
+                event.remove(engine, "before_cursor_execute", count)
+        check("[postgres] her turns counted in this process while it counts alone: her lease "
+              "the storefront's statement, her turn taken from this process's bucket",
+              r.status_code == 200 and not any("took AS" in q for q in ran)
+              and L.customer_bucket("t", "alone", "U002") in turns_._local.tenants._buckets,
+              (r.status_code, [q[:60] for q in ran]))
+
+        # Her lease's statement not answered in time (a lock held past the
+        # statement timeout): 503 once -- not run again without her bucket
+        # -- and her turns' limit not counted as failed.
+        quick = make_engine(url, timeout=1.0)
+        app = make_app(quick, url, token_secret=secret, limits="deployment",
+                       customer_turns_hour=60.0, customer_turns_burst=2, db_timeout=1.0)
+        from fastapi.testclient import TestClient
+        with TestClient(app, raise_server_exceptions=False) as c:
+            tenant(c, "held")
+            her5 = keys(c, "held")("U002")
+            cid = c.post("/v1/conversations", headers=her5, json={}).json()["conversation_id"]
+            rt = app.state.runtime
+            sent = []
+            real_alone = rt.alone
+
+            def alone_(stmt, *a, **kw):
+                sent.append(stmt)
+                return real_alone(stmt, *a, **kw)
+            rt.alone = alone_
+            holder = engine.connect()
+            tx = holder.begin()
+            holder.execute(text("SELECT 1 FROM conversations WHERE conversation_id = :c "
+                                "FOR UPDATE"), {"c": cid})
+            try:
+                t0 = time.monotonic()
+                r = c.post(f"/v1/conversations/{cid}/messages", headers=her5, json=say)
+                took = time.monotonic() - t0
+            finally:
+                tx.rollback()
+                holder.close()
+                rt.alone = real_alone
+            errors_ = dict(app.state.deployment.errors)
+        quick.dispose()
+        from pasarbench.service import runtime as R
+        check("[postgres] her lease's statement timed out on a lock: 503, the statement not "
+              "run again without her bucket, and her turns' limit not counted as failed",
+              r.status_code == 503 and sum(x is R._Q_LEASE_TURN for x in sent) == 1
+              and not any(x is R._Q_LEASE_ADMIT for x in sent) and "turns" not in errors_,
+              (r.status_code, round(took, 2), len(sent), errors_))
+
+        # Her turns' bucket refuses in her lease's statement, and the read of
+        # how long until it would admit fails, as a connection lost between
+        # the two would: 429 still, the lease given back, the process
+        # counting alone a while.
+        app = make_app(engine, url, token_secret=secret, limits="deployment",
+                       customer_turns_hour=60.0, customer_turns_burst=1)
+        with client(app) as c:
+            h = tenant(c, "lost")
+            her = keys(c, "lost")("U002")
+            a, b = [c.post("/v1/conversations", headers=her, json={}).json()["conversation_id"]
+                    for _ in range(2)]
+            first = c.post(f"/v1/conversations/{a}/messages", headers=her, json=say)
+            turns = app.state.deployment.turns
+
+            @contextmanager
+            def lost(self=None):
+                import psycopg
+
+                class Gone:
+                    def execute(self_, *a, **kw):
+                        raise psycopg.OperationalError("server closed the connection "
+                                                       "unexpectedly")
+                yield Gone()
+            turns._raw = lost
+            try:
+                second = c.post(f"/v1/conversations/{b}/messages", headers=her, json=say)
+            finally:
+                del turns._raw
+            alone = not turns.asks()
+            with engine.connect() as conn:
+                held = conn.execute(select(S.conversations.c.lease_owner).where(
+                    S.conversations.c.conversation_id == b)).scalar()
+            by_key = c.post(f"/v1/conversations/{b}/messages", headers=h, json=say)
+            errors = dict(app.state.deployment.errors)
+        check("[postgres] her turn refused in her lease's statement, the read of its wait "
+              "failing: 429 still, told to come back, the lease given back -- the "
+              "storefront's key's turn runs at once -- and the failure counted",
+              first.status_code == 200 and second.status_code == 429
+              and second.json().get("scope") == "customer"
+              and 57 <= int(second.headers["retry-after"]) <= 60 and alone and held is None
+              and by_key.status_code == 200 and errors.get("turns") == 1,
+              (first.status_code, second.status_code, second.text[:200], alone, held,
+               by_key.status_code, errors))
+
+        # rate_limits that cannot be written -- a table renamed away, as a
+        # database not migrated to 0003 has none: her requests and her turns
+        # counted in the process a while, each served.
+        app = make_app(engine, url, token_secret=secret, limits="deployment",
+                       customer_turns_hour=60.0, customer_turns_burst=5)
+        with client(app) as c:
+            h = tenant(c, "away")
+            her = keys(c, "away")("U002")
+            cid = c.post("/v1/conversations", headers=her, json={}).json()["conversation_id"]
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE rate_limits RENAME TO rate_limits_away"))
+            away_turns = app.state.deployment.turns
+            asked_alone = [0]
+            real_away_raw = away_turns._raw
+
+            @contextmanager
+            def counted_raw(self=None):
+                asked_alone[0] += 1
+                with real_away_raw() as conn:
+                    yield conn
+            away_turns._raw = counted_raw
+            try:
+                mine = [c.post(f"/v1/conversations/{cid}/messages", headers=her, json=say)
+                        .status_code for _ in range(3)]
+                errors = dict(app.state.deployment.errors)
+            finally:
+                del away_turns._raw
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE rate_limits_away RENAME TO rate_limits"))
+            with engine.connect() as conn:
+                held = conn.execute(select(S.conversations.c.lease_owner).where(
+                    S.conversations.c.conversation_id == cid)).scalar()
+        check("[postgres] rate_limits that cannot be written: her turns served, counted in "
+              "the process a while -- the failure counted once for her requests' bucket "
+              "and once for her turns' -- and no lease left held",
+              mine == [200, 200, 200] and errors.get("rate") == 1 and errors.get("turns") == 1
+              and held is None and asked_alone[0] == 0, (mine, errors, held, asked_alone))
     engine.dispose()
 
 
@@ -7984,6 +8793,7 @@ def main() -> int:
         run(test_customer_tokens, "sqlite")
         run(test_what_she_reads)
         run(test_token_bounds)
+        run(test_customer_limits, "sqlite")
         run(test_erasure, "sqlite")
         run(test_cors)
         run(test_turn_control)
@@ -8027,6 +8837,7 @@ def main() -> int:
             run(test_order, "postgres")
             run(test_postgres_api)
             run(test_customer_tokens, "postgres")
+            run(test_customer_limits, "postgres")
             run(test_erasure, "postgres")
             run(test_erasure_plans)
             run(test_parity, "postgres")

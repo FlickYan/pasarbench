@@ -21,6 +21,14 @@ limits through it:
     tenant requests   one bucket a tenant, in the database (rate_limits),
                       counted in requests: a request is one statement, which
                       admits it or says how long until it would be.
+    a customer's      on her own token (v90), a bucket of her requests, taken
+                      in the tenant's statement and before its bucket -- a
+                      request refused for her takes nothing of the tenant's
+                      -- and one of her turns, taken as a turn takes its
+                      lease (runtime.py): one customer, from her own
+                      browser, cannot spend what her storefront's other
+                      customers share. Forgotten an hour after it was last
+                      written, when it has refilled.
     breaker openings  a process whose breaker opens writes until when
                       (provider_breakers); every other opens its own until
                       then, and a call stops retrying a provider whose
@@ -54,6 +62,7 @@ calls begun under it take.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import socket
@@ -61,12 +70,15 @@ import threading
 import time
 import uuid
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from . import __version__
+from .config import FORGET_SECONDS
 from .resilience import Gates, TenantLimits
 from .store import deadline, is_sqlite, transaction
 
@@ -78,6 +90,57 @@ FORGET = 3600.0                 # seconds after which a dead process's row is de
 LOCAL_SECONDS = 5.0             # after a failed statement, counted here alone this long
 RATE_SECONDS = 2.0              # the longest a request's check waits on the database (v83)
 STOP_SECONDS = 5.0              # the longest a process stopping waits for the database
+CUSTOMERS = "\x1e"              # a customer's bucket begins so; no tenant id does (app.NAME)
+TOKENS = CUSTOMERS + "c\x1f"     # a tenant's refusal of a token, remembered apart (no row)
+BUCKET_MAX = 128                # rate_limits.bucket's length
+
+
+def customer_bucket(kind: str, tenant_id: str, user_id: str) -> str:
+    """A customer's bucket (v90): `kind` "r" her requests, "t" her turns.
+    Neither id holds a control character (app.NAME), so the separators keep
+    every pair apart; a name past rate_limits' 128 characters is a digest of
+    the pair -- no migration -- which no plain name can equal (# for \x1f)."""
+    name = f"{CUSTOMERS}{kind}\x1f{tenant_id}\x1f{user_id}"
+    if len(name) <= BUCKET_MAX:
+        return name
+    return f"{CUSTOMERS}{kind}#" + hashlib.sha256(
+        f"{tenant_id}\x1f{user_id}".encode()).hexdigest()
+
+
+def reserve(burst: int) -> int:
+    """What of a tenant's burst its customers' tokens leave its API key
+    (v90): a quarter. A token is admitted by the tenant's bucket only while
+    that much more would still go in, so the storefront's own requests,
+    sent below its rate, are never refused for its customers' -- they take
+    what the key leaves."""
+    return max(0, burst) // 4
+
+
+class LocalRate:
+    """The tenants' and the customers' buckets, in this process alone
+    (PASAR_LIMITS=process, or while the database cannot be asked): hers
+    first, then the tenant's, as SharedRate takes them -- the tenant's up
+    to its reserve for the key."""
+
+    def __init__(self, rate: float, burst: int, her_rate: float = 0.0, her_burst: int = 0):
+        self.tenants = TenantLimits(rate, burst)
+        self.customers = TenantLimits(her_rate, her_burst)
+        self.reserve = reserve(burst)
+
+    def take(self, bucket: str) -> float | None:
+        return self.tenants.take(bucket)
+
+    def take_hers(self, her: str | None, bucket: str) -> tuple[str, float] | None:
+        """None if the request is admitted; else whose bucket refused it --
+        "customer" or "tenant" -- and the seconds until one would be."""
+        if her is not None:
+            wait = self.customers.take(her)
+            if wait is not None:
+                return "customer", wait
+            wait = self.tenants.take(bucket, keep=self.reserve)
+        else:
+            wait = self.tenants.take(bucket)
+        return None if wait is None else ("tenant", wait)
 
 
 def split(total: int, n: int, rank: int) -> int:
@@ -171,10 +234,16 @@ class SharedRate:
     minute."""
 
     def __init__(self, engine: Engine, rate: float, burst: int, metrics: Any = None,
-                 errors: Counter | None = None):
+                 errors: Counter | None = None, her_rate: float = 0.0, her_burst: int = 0,
+                 part: str = "rate"):
         self.engine, self.rate, self.burst, self.metrics = engine, rate, burst, metrics
         self.errors = errors if errors is not None else Counter()
+        self.part = part                        # what its failures are counted as
         self.room = max(0, burst - 1)           # what it may hold for one more to go in
+        self.her_rate, self.her_burst = her_rate, her_burst
+        self.her_room = max(0, her_burst - 1)
+        # A token fills the tenant's bucket only to what it leaves the key.
+        self.its_room = max(0, self.room - reserve(burst))
         self._pg = not is_sqlite(engine)
         now = _clock(engine)
         # `at` never moves back: a statement that waited on the row's lock
@@ -193,6 +262,20 @@ class SharedRate:
                 f"WHERE {held} <= %(room)s RETURNING r.level")
             self._held = (f"SELECT GREATEST(level - GREATEST({now} - at, 0) * %(rate)s, 0), "
                           f"GREATEST(at - {now}, 0) FROM rate_limits WHERE bucket = %(bucket)s")
+            # Hers, then the tenant's only if hers admitted it (v90): one
+            # statement, the tenant's bucket untouched by a request refused
+            # for her. Each its own row's lock, as one bucket's statement.
+            hers = held.replace("%(rate)s", "%(her_rate)s")
+            self._take_hers = (
+                f"WITH her AS (INSERT INTO rate_limits AS r (bucket, level, at) "
+                f"VALUES (%(her)s, 1, {now}) "
+                f"ON CONFLICT (bucket) DO UPDATE SET level = {hers} + 1, "
+                f"at = GREATEST(r.at, {now}) WHERE {hers} <= %(her_room)s RETURNING 1), "
+                f"its AS (INSERT INTO rate_limits AS r (bucket, level, at) "
+                f"SELECT %(bucket)s, 1, {now} FROM her "
+                f"ON CONFLICT (bucket) DO UPDATE SET level = {held} + 1, "
+                f"at = GREATEST(r.at, {now}) WHERE {held} <= %(its_room)s RETURNING 1) "
+                f"SELECT (SELECT count(*) FROM her), (SELECT count(*) FROM its)")
         else:
             held = f"max(level - max({now} - at, 0) * :rate, 0)"
             self._take = text(
@@ -202,11 +285,14 @@ class SharedRate:
             self._held = text(f"SELECT max(level - max({now} - at, 0) * :rate, 0), "
                               f"max(at - {now}, 0) FROM rate_limits WHERE bucket = :bucket")
         self._params = {"rate": max(0.0, float(rate)), "room": float(self.room)}
+        self._her_params = {"rate": max(0.0, float(her_rate)), "room": float(self.her_room)}
+        self._its_params = {"rate": self._params["rate"], "room": float(self.its_room)}
         self._logged = 0.0
         self._lock = threading.Lock()           # the two below, shared by the request threads
         self._refused: dict[str, float] = {}   # bucket: when (time.monotonic) one may be admitted
+        self._grown = 0                         # past 10,000 refusals: the next look at this many
         self._local_until = 0.0                 # until when this process counts alone
-        self._local = TenantLimits(rate, burst)
+        self._local = LocalRate(rate, burst, her_rate, her_burst)
 
     def take(self, bucket: str) -> float | None:
         """None if the request is admitted; else seconds until one would be."""
@@ -226,34 +312,178 @@ class SharedRate:
         try:
             held = self._pg_take(bucket) if self._pg else self._sqlite_take(bucket)
         except Exception as e:  # noqa: BLE001 -- see the class: counted here alone a while
-            self._failed(e)
-            with self._lock:
-                self._local_until = time.monotonic() + LOCAL_SECONDS
+            self._alone_after(e)
             return self._local.take(bucket)
         if held is None:
             return None
-        level, ahead = held
-        wait = 60.0 if self.rate <= 0 else max(0.001, (level - self.room) / self.rate + ahead)
+        return self._remember(bucket, held, self.rate, self.room)
+
+    def take_hers(self, her: str | None, bucket: str) -> tuple[str, float] | None:
+        """A request on a customer's token (v90): her bucket `her`, then the
+        tenant's `bucket` -- one statement on PostgreSQL. None if admitted;
+        else whose bucket refused it, "customer" or "tenant", and the seconds
+        until one would be. A refusal remembered for either refuses with no
+        statement, and takes nothing of the other; the tenant's is taken
+        only to what it leaves the key (reserve()), and its refusal of a
+        token remembered apart from the key's. `her` None: the tenant's
+        alone, as take()."""
+        if her is None or self.burst < 1:       # the tenant's refuses all: take() says so
+            wait = self.take(bucket)
+            return None if wait is None else ("tenant", wait)
+        now = time.monotonic()
         with self._lock:
-            if len(self._refused) > 10_000:     # tenants that stopped asking
+            alone = now < self._local_until
+            known = None
+            if not alone:
+                # The key's refusal, told to a token: and until the key's
+                # reserve has refilled too.
+                kept = (self.room - self.its_room) / self.rate if self.rate > 0 else 0.0
+                for b, scope, more in ((her, "customer", 0.0), (TOKENS + bucket, "tenant", 0.0),
+                                       (bucket, "tenant", kept)):
+                    until = self._refused.get(b)
+                    if until is not None and now >= until:
+                        del self._refused[b]
+                    elif until is not None:
+                        known = scope, until - now + more
+                        break
+        if alone:
+            return self._local.take_hers(her, bucket)
+        if known is not None:
+            return known
+        try:
+            got = self._pg_take_hers(her, bucket) if self._pg else \
+                self._sqlite_take_hers(her, bucket)
+        except Exception as e:  # noqa: BLE001 -- see the class: counted here alone a while
+            self._alone_after(e)
+            return self._local.take_hers(her, bucket)
+        if got is None:
+            return None
+        scope, held = got
+        if scope == "customer":
+            return scope, self._remember(her, held, self.her_rate, self.her_room)
+        return scope, self._remember(TOKENS + bucket, held, self.rate, self.its_room)
+
+    def known(self, bucket: str) -> float | None:
+        """The seconds until a refusal remembered for `bucket` runs out, with
+        no statement; None if none is (v90: a customer's turns, looked at
+        before her turn takes its lease)."""
+        now = time.monotonic()
+        with self._lock:
+            until = self._refused.get(bucket)
+        return None if until is None or now >= until else until - now
+
+    def asks(self) -> bool:
+        """Whether a take asks the database now: on PostgreSQL, and not
+        counting alone after a failure (v90: a customer's turn is then taken
+        in her lease's statement)."""
+        return self._pg and time.monotonic() >= self._local_until
+
+    def refusal(self, bucket: str) -> float:
+        """A bucket that has just refused, outside take() -- a customer's
+        turns, in her lease's statement: the seconds until it would admit,
+        read and remembered as take() remembers them. Not read -- the
+        database failing -- the refusal stands, its wait at most a turn's
+        refill, and this process counts alone a while, as take() would."""
+        try:
+            held = self._read(bucket, self._params)
+        except Exception as e:  # noqa: BLE001 -- see the class: counted here alone a while
+            self._alone_after(e)
+            return 1.0 / self.rate if self.rate > 0 else 60.0
+        return self._remember(bucket, held, self.rate, self.room)
+
+    def failed(self, e: Exception) -> None:
+        """A statement taking this limit's bucket that failed outside it --
+        a customer's turns, in her lease's statement (v90): counted here
+        alone a while, as take() does after its own fails."""
+        self._alone_after(e)
+
+    def _remember(self, bucket: str, held: tuple[float, float], rate: float,
+                  room: int) -> float:
+        level, ahead = held
+        wait = 60.0 if rate <= 0 else max(0.001, (level - room) / rate + ahead)
+        now = time.monotonic()
+        with self._lock:
+            if len(self._refused) > max(10_000, self._grown):
+                # Tenants and customers that stopped asking; those still
+                # refused kept, and the next look once twice as many are.
                 self._refused = {b: u for b, u in self._refused.items() if u > now}
+                self._grown = 2 * len(self._refused)
             self._refused[bucket] = now + wait
         return wait
+
+    def _alone_after(self, e: Exception) -> None:
+        self._failed(e)
+        with self._lock:
+            self._local_until = time.monotonic() + LOCAL_SECONDS
 
     def _pg_take(self, bucket: str) -> tuple[float, float] | None:
         """None if admitted; else what the bucket holds now, and how far
         ahead of now its time is."""
         params = {"bucket": bucket, **self._params}
+        with self._raw() as conn:
+            if conn.execute(self._take, params).fetchone() is not None:
+                return None
+            return self._held_row(conn.execute(self._held, params).fetchone(), self.room)
+
+    def _pg_take_hers(self, her: str, bucket: str) -> tuple[str, tuple[float, float]] | None:
+        params = {"her": her, "bucket": bucket, "her_rate": self._her_params["rate"],
+                  "her_room": self._her_params["room"], "its_room": float(self.its_room),
+                  **self._params}
+        with self._raw() as conn:
+            took_hers, took = conn.execute(self._take_hers, params).fetchone()
+            if took_hers and took:
+                return None
+            if not took_hers:
+                return "customer", self._held_row(conn.execute(
+                    self._held, {"bucket": her, **self._her_params}).fetchone(), self.her_room)
+            return "tenant", self._held_row(conn.execute(self._held, params).fetchone(),
+                                            self.its_room)
+
+    def _sqlite_take(self, bucket: str) -> tuple[float, float] | None:
+        params = {"bucket": bucket, **self._params}
+        with transaction(self.engine, write=True) as conn:
+            if conn.execute(self._take, params).first() is not None:
+                return None
+            return self._held_row(conn.execute(self._held, params).first(), self.room)
+
+    def _sqlite_take_hers(self, her: str, bucket: str) -> tuple[str, tuple[float, float]] | None:
+        mine = {"bucket": her, **self._her_params}
+        params = {"bucket": bucket, **self._its_params}
+        with transaction(self.engine, write=True) as conn:
+            if conn.execute(self._take, mine).first() is None:
+                return "customer", self._held_row(conn.execute(self._held, mine).first(),
+                                                  self.her_room)
+            if conn.execute(self._take, params).first() is None:
+                return "tenant", self._held_row(conn.execute(self._held, params).first(),
+                                                self.its_room)
+            return None
+
+    def _read(self, bucket: str, params: dict[str, float]) -> tuple[float, float]:
+        """What `bucket` holds now, and how far ahead its time is."""
+        if self._pg:
+            with self._raw() as conn:
+                return self._held_row(conn.execute(self._held, {"bucket": bucket, **params})
+                                      .fetchone(), int(params["room"]))
+        with self.engine.connect() as conn:
+            return self._held_row(conn.execute(self._held, {"bucket": bucket, **params})
+                                  .first(), int(params["room"]))
+
+    @staticmethod
+    def _held_row(row: Any, room: int) -> tuple[float, float]:
+        # No row: forgotten as it refused (limits.Deployment.sync) -- full.
+        return (float(row[0]), float(row[1])) if row else (room + 1.0, 0.0)
+
+    @contextmanager
+    def _raw(self) -> Iterator[Any]:
+        """psycopg's own connection, from the pool, in autocommit: through
+        SQLAlchemy a statement of this shape cost twice the CPU (above)."""
         with deadline(RATE_SECONDS):            # a database this slow: counted here instead
             fairy = self.engine.raw_connection()
         conn = fairy.driver_connection
         try:
             conn.autocommit = True
             try:
-                if conn.execute(self._take, params).fetchone() is not None:
-                    return None
-                row = conn.execute(self._held, params).fetchone()
-                return (float(row[0]), float(row[1])) if row else (self.room + 1.0, 0.0)
+                yield conn
             finally:
                 if not conn.closed:
                     conn.autocommit = False
@@ -264,22 +494,15 @@ class SharedRate:
         finally:
             fairy.close()
 
-    def _sqlite_take(self, bucket: str) -> tuple[float, float] | None:
-        params = {"bucket": bucket, **self._params}
-        with transaction(self.engine, write=True) as conn:
-            if conn.execute(self._take, params).first() is not None:
-                return None
-            row = conn.execute(self._held, params).first()
-            return (float(row[0]), float(row[1])) if row else (self.room + 1.0, 0.0)
-
     def _failed(self, e: Exception) -> None:
-        self.errors["rate"] += 1
+        self.errors[self.part] += 1
         if self.metrics is not None:
-            self.metrics.limits_errors.labels("rate").inc()
+            self.metrics.limits_errors.labels(self.part).inc()
         if time.monotonic() - self._logged > 60:
             self._logged = time.monotonic()
-            log.warning(f"the shared rate limit could not be read ({type(e).__name__}): "
-                        f"this process counts each tenant's requests alone for "
+            what = "customer's turns" if self.part == "turns" else "tenant's requests"
+            log.warning(f"the shared {self.part} limit could not be read "
+                        f"({type(e).__name__}): this process counts each {what} alone for "
                         f"{LOCAL_SECONDS:.0f}s, as before v82{_hint(e)}")
 
 
@@ -298,7 +521,15 @@ class Deployment:
         self.period = float(settings.heartbeat_seconds)
         self.total = int(settings.provider_concurrency)
         self.errors: Counter = Counter()
-        self.rate = SharedRate(engine, settings.rate, settings.burst, metrics, self.errors)
+        self.rate = SharedRate(engine, settings.rate, settings.burst, metrics, self.errors,
+                               her_rate=getattr(settings, "customer_rate", 0.0),
+                               her_burst=getattr(settings, "customer_burst", 0))
+        hour = getattr(settings, "customer_turns_hour", 0.0)
+        # A customer's turns (v90): a bucket of `customer_turns_burst`,
+        # refilled at `customer_turns_hour` an hour; runtime.py takes it.
+        self.turns = SharedRate(engine, hour / 3600.0, getattr(settings, "customer_turns_burst",
+                                                                0),
+                                metrics, self.errors, part="turns") if hour > 0 else None
         self.share = self.total
         self.nodes: list[str] = [self.node]
         self.synced_at: float | None = None             # time.monotonic() of the last sync
@@ -331,6 +562,10 @@ class Deployment:
         self._q_open = text("SELECT provider, open_until - :now, opened_by, opened_at "
                             "FROM provider_breakers WHERE open_until > :now")
         self._q_forget = text("DELETE FROM service_nodes WHERE expires_at < :before")
+        # A customer's bucket not written for an hour has refilled (config:
+        # a burst refills within one): forgotten, as it would stand (v90).
+        self._q_forget_buckets = text("DELETE FROM rate_limits WHERE bucket LIKE :hers "
+                                      "AND at < :before")
         self._q_leave = text("DELETE FROM service_nodes WHERE node = :node")
         self._q_opened = text(
             "INSERT INTO provider_breakers (provider, open_until, opened_at, opened_by) "
@@ -404,6 +639,8 @@ class Deployment:
                 self._syncs += 1
                 if self._syncs % 60 == 1:
                     conn.execute(self._q_forget, {"before": now - FORGET})
+                    conn.execute(self._q_forget_buckets, {"hers": CUSTOMERS + "%",
+                                                          "before": now - FORGET_SECONDS})
                 if say and self._pg:
                     conn.execute(self._q_notify, {"channel": CHANNEL, "what": say})
         self._counted(live)
@@ -562,7 +799,13 @@ class Deployment:
             "nodes": rows,
             "provider_concurrency": {"deployment": self.total, "this_process": share},
             "tenant_rate": {"per_second": self.settings.rate, "burst": self.settings.burst,
-                            "shared": True},
+                            "kept_for_key": reserve(self.settings.burst), "shared": True},
+            "customer_rate": {"per_second": getattr(self.settings, "customer_rate", 0.0),
+                              "burst": getattr(self.settings, "customer_burst", 0),
+                              "shared": True},
+            "customer_turns": {"an_hour": getattr(self.settings, "customer_turns_hour", 0.0),
+                               "burst": getattr(self.settings, "customer_turns_burst", 0),
+                               "shared": True},
             "breakers_open": openings,
             "heartbeat_seconds": self.period,
             "synced_s_ago": None if synced is None else round(time.monotonic() - synced, 1),

@@ -45,16 +45,23 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
   run again on a deadlock), `Sweeper` (each process's thread); migration 0005
   (the columns, then the kept answers tagged in a statement of its own, the
   partial indexes CONCURRENTLY).
+- `pasarbench/service/limits.py` — the deployment's shared limits (v82) and a
+  customer's own (v90): `customer_bucket`, `reserve` (a quarter of a tenant's
+  burst its customers' tokens leave its key), `LocalRate`, `SharedRate`
+  (`take_hers`: her bucket then the tenant's, one statement on PostgreSQL;
+  `refusal`, `known`, `asks`, `failed`); her turns' bucket is taken in her
+  lease's statement (`runtime._Q_LEASE_TURN`, `_Q_GIVE_TURN`).
 - `pasarbench/service/config.py` — every `PASAR_*` setting.
 - `tests/test_service.py` — the service suite.
 - `scripts/load_test.py` — load test (`--statements`, `--db-latency-ms`,
   `--root`, `--concurrency`, `--turns`; `--stream` and `--provider FIRST,EACH`
   for streamed turns on a stand-in provider, v87; `--customer-tokens`: each
   worker's turns on its customer's own token, v88; `--keys`: an
-  Idempotency-Key on every turn, v89).
+  Idempotency-Key on every turn, v89; `--flood THREADS,reads|turns`, `--rate`,
+  `--customer-limits`: one customer flooding beside the key's workers, v90).
 - `docs/SERVICE.md` — the service's design, its measurements by version, and
   the roadmap ("Not built yet, in the order they matter").
-- `docs/WHAT_FAILED.md` — numbered entries (latest: #78) of what went wrong and
+- `docs/WHAT_FAILED.md` — numbered entries (latest: #79) of what went wrong and
   how it was found and fixed.
 - `README.md` — status table, one row per area, with each version's line.
 
@@ -62,9 +69,9 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
 
 ```bash
 bash run_tests.sh                       # everything, as CI runs it
-python -m tests.test_service            # service suite: 295 checks on SQLite
+python -m tests.test_service            # service suite: 325 checks on SQLite
 PASAR_TEST_POSTGRES_URL=postgresql+psycopg://USER@HOST:PORT/DB \
-  python -m tests.test_service          # + 219 on PostgreSQL (the DB is wiped)
+  python -m tests.test_service          # + 247 on PostgreSQL (the DB is wiped)
 python scripts/load_test.py --database-url postgresql+psycopg://... \
   --turns 400 --concurrency 1 --statements --json out.json
 ```
@@ -84,7 +91,7 @@ path is long (macOS caps a socket path at 103 bytes) and connect over
 40 statements a turn instead of 15) and `pg_stat_statements.track_utility = on`;
 `CREATE EXTENSION pg_stat_statements` in the database the load test uses. On
 macOS the suite skips the profiler's checks (no per-thread CPU clocks) and
-SQLite shows 295 passed and 3 skipped (v89); the load test reads the server's CPU with
+SQLite shows 325 passed and 3 skipped (v90); the load test reads the server's CPU with
 `ps` and the machine's with `host_statistics`. Numbers measured here are not
 comparable with the earlier 2-vCPU Linux ones: measure the previous version
 again beside the new one (`--root` on a `git archive` of its commit).
@@ -106,6 +113,9 @@ again beside the new one (`--root` on a `git archive` of its commit).
    and saw the check fail: 20 mutants, 20 caught; v87 did so for the fixes'
    checks too, in a second review round.) Workflow agents die when the Mac
    sleeps: stop a running review (TaskStop) before it does, and resume it.
+   A mutant is run on a copy of the code, by a runner that imports the
+   copy: v89's scratch `one.py` imports the repository whatever directory
+   it runs in, and every mutant passed until it was found (v90, #79).
 7. Document it: a `### <name> (vNN)` section in SERVICE.md's Measured part, the
    intro bullet, the test table, the roadmap; a WHAT_FAILED entry if anything
    failed; the README status row.
@@ -149,6 +159,12 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   read every row the index holds (#78).
 - An erasure of many ids chunks them (`erasure.CHUNK`): PostgreSQL takes at
   most 65,535 parameters a statement, and psycopg's error has no SQLSTATE.
+- A customer's limits are her token's alone, taken before her tenant's, and
+  a token leaves the tenant's key a quarter of its burst; a tenant's refusal
+  of a token is remembered apart (`TOKENS + bucket`), never as the key's (#79).
+- A check of a `Retry-After` or of a wait gets a few seconds' margin: a wait
+  shrinks a second for every second that passes, whatever the rate, and an
+  exact value fails on a busy machine (#79).
 - Docs are written in the project's plain, measured voice: numbers measured,
   never estimated; what it does not do is stated too.
 
@@ -163,7 +179,7 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   those.
 - Ask before pushing, deleting, or anything that can't be undone.
 
-## Where it stands (v89, delivered 2026-12-05)
+## Where it stands (v90, delivered 2026-12-06)
 
 - v84: one statement a step on PostgreSQL (30.8 statements a turn, from 60.7).
 - v85: fewer reads a turn: slice in one statement, a read tool call as its
@@ -227,20 +243,40 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   (60,000 conversations with 1.2M messages was past it), the CLI's has no
   bound. Three reviews in two passes (privacy, correctness, mutation);
   WHAT_FAILED #78.
-- Tests: SQLite 295 passed, 3 skipped; with PostgreSQL 514 passed, 0
-  failed, 2 skipped (both for the platform); pyflakes 42 (as v88).
-- Not decided (the user's call): adding `cryptography` for keys of which the
-  service keeps only the public half (Ed25519/ES256; its install was refused
-  by the permission check in v88, so tokens are HS256 with derived keys);
-  httpcore imports a missing `sniffio` 4–7 times a provider call (9–22 µs
-  each, since v86).
+- v90: a customer's own limits (`limits.py`). On her own token: her
+  requests (`PASAR_CUSTOMER_RATE`/`_BURST`, 2/s, 20) taken before the
+  tenant's — one statement on PostgreSQL, a request refused for her takes
+  nothing of the tenant's; her turns (`PASAR_CUSTOMER_TURNS_HOUR`/`_BURST`,
+  60/h, 5) taken in her lease's statement on PostgreSQL, a refused turn's
+  lease given back, a turn whose model was withdrawn given back its turn;
+  429s say `scope` customer or tenant, a token not told the tenant's rate;
+  the tenant's key keeps a quarter of its burst no token takes (after the
+  abuse review: 5 accounts at their own limits took the whole rate). Her
+  buckets `\x1e{r|t}\x1f{tenant}\x1f{user}` (a digest past 128), forgotten
+  by the heartbeat an hour unwritten; no migration. `sniffio` in the
+  requirements (httpcore's look 41–43 µs → 0.45–0.68); `run_tests.sh`
+  prefers `.venv`. Measured beside v89 on the Mac while a training job of
+  the user's ran (a turn's CPU about five times v89's numbers; runs noisy):
+  the same statements a turn (10.7 / 10.8; on a token too), CPU within the
+  ranges; one customer flooding reads was answered 1,137 times and the
+  key's clients refused a third in v89, 43 times and none in v90; flooding
+  turns 402 → 5; a refusal still costs ~1 ms of server CPU there (a turn
+  11). Three reviews (correctness, abuse, mutation): 4 + 2 defects fixed,
+  114 mutants → 40 passed → 37 caught, 3 equivalent; WHAT_FAILED #79.
+- Tests: SQLite 325 passed, 3 skipped; with PostgreSQL 572 passed, 0
+  failed, 2 skipped (both for the platform); pyflakes 42 (as v89).
+- Decided by the user (v90): `cryptography` not added — tokens stay HS256
+  with derived keys; asymmetric keys are the roadmap's item 9.
 
 ## Next
 
-v90 — **A customer's own limits** (roadmap item 1): a rate and a budget a
-customer's token is held to (her conversations at once, her turns an hour),
-so that one customer cannot spend her storefront's rate or day's budget.
-Before starting, read the roadmap in `docs/SERVICE.md` again (it is the
-source of truth for the order), and v89's "What it does not do" (the
-commerce world not erased, a sweep not paced, the API's erasure bounded by
-one transaction — roadmap item 2).
+v91 — **Erasing a customer's world** (roadmap item 1): her customer row,
+her orders' addresses and the reasons tools wrote replaced with
+placeholders the tools and replay both accept, replay from a snapshot of
+the world rather than its start, and a customer's erasure no longer bound
+by one request's transaction (close hers in one short transaction, erase
+their text after, a batch at a time). Before starting, read the roadmap in
+`docs/SERVICE.md` again (it is the source of truth for the order), and
+v90's "What it does not do" (many accounts are many customers, turns not
+money, a refusal's cost, a body read before its caller is known — items
+7 and 8).

@@ -61,7 +61,7 @@ from . import schema as S
 from .auth import Idempotency, KeyCache, create_key, request_hash, revoke_key
 from .config import RETENTION_MAX_DAYS, Settings, usd_to_picousd
 from .costs import seed_prices, usage_report
-from .limits import Deployment
+from .limits import Deployment, LocalRate, customer_bucket, reserve
 from .observability import Metrics, configure_logging, watch_loop
 from .profiling import MAX_SECONDS, Busy, Sampler, running
 from .replay import replay_tenant
@@ -426,7 +426,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     shared = settings.limits == "deployment" or (settings.limits == "auto"
                                                  and not is_sqlite(engine))
     deployment = Deployment(engine, settings, runtime.gates, metrics) if shared else None
-    limits = deployment.rate if deployment else TenantLimits(settings.rate, settings.burst)
+    limits = deployment.rate if deployment else LocalRate(
+        settings.rate, settings.burst, settings.customer_rate, settings.customer_burst)
+    # A customer's turns, on her own token (v90): taken as a turn takes its
+    # lease (runtime.py) -- the deployment's bucket, or this process's.
+    hour = settings.customer_turns_hour
+    runtime.turns = (deployment.turns if deployment else TenantLimits(
+        hour / 3600.0, settings.customer_turns_burst)) if hour > 0 else None
     keys = KeyCache(engine)
     tokens = Tokens(engine, settings.token_secret, settings.token_max_seconds,
                     refused=lambda why: metrics.tokens_refused.labels(why).inc())
@@ -557,7 +563,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                authorization: Annotated[str | None, Header()] = None) -> Caller:
         """The tenant's API key, or a customer's own token (v88) -- a JWT,
         which has two dots where a key has none. Either counts against the
-        tenant's rate."""
+        tenant's rate; a token first against its customer's own (v90), and a
+        request refused there takes nothing of the tenant's."""
         if not authorization or not authorization.startswith("Bearer "):
             raise E.Unauthorized("send Authorization: Bearer <API key or customer token>")
         given = authorization[7:].strip()
@@ -571,10 +578,23 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         state = request.scope["state"]
         state["tenant_id"], state["key_id"], state["user_id"] = (who.tenant_id, who.key_id,
                                                                   who.user_id)
-        wait = limits.take(who.tenant_id)
-        if wait is not None:
+        her = (customer_bucket("r", who.tenant_id, who.user_id)
+               if who.user_id is not None and settings.customer_rate > 0 else None)
+        refused = limits.take_hers(her, who.tenant_id)
+        if refused is not None:
+            scope, wait = refused
+            if scope == "customer":
+                metrics.rejections.labels("customer_rate_limited").inc()
+                raise E.RateLimited(f"more than {settings.customer_rate:g} requests a second "
+                                    f"from one customer", retry_after=wait, scope="customer")
             metrics.rejections.labels("rate_limited").inc()
-            raise E.RateLimited(f"more than {settings.rate:g} requests a second", retry_after=wait)
+            if who.user_id is not None:
+                # Not her storefront's rate, nor how busy its others keep
+                # it: the storefront's own (v90).
+                raise E.RateLimited("too many requests to this storefront just now",
+                                    retry_after=wait, scope="tenant")
+            raise E.RateLimited(f"more than {settings.rate:g} requests a second",
+                                retry_after=wait, scope="tenant")
         return who
 
     def tenant(who: Annotated[Caller, Depends(caller)]) -> str:
@@ -1212,7 +1232,12 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                     "provider_concurrency": {"deployment": None,
                                              "this_process": settings.provider_concurrency},
                     "tenant_rate": {"per_second": settings.rate, "burst": settings.burst,
-                                    "shared": False}}
+                                    "kept_for_key": reserve(settings.burst), "shared": False},
+                    "customer_rate": {"per_second": settings.customer_rate,
+                                      "burst": settings.customer_burst, "shared": False},
+                    "customer_turns": {"an_hour": settings.customer_turns_hour,
+                                       "burst": settings.customer_turns_burst,
+                                       "shared": False}}
         return deployment.view()
 
     @app.get("/v1/admin/profile", tags=["admin"], dependencies=[Operator], responses=ERRORS)

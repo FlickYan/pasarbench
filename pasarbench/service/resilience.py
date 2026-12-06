@@ -476,27 +476,65 @@ class TokenBucket:
         self.at = clock()
         self._lock = threading.Lock()
 
-    def take(self) -> float | None:
-        """None if allowed; else seconds until a token is free."""
+    def take(self, keep: int = 0) -> float | None:
+        """None if allowed; else seconds until a token is free. `keep`: as
+        many more left in the bucket (v90: a tenant's reserve for its key)."""
         with self._lock:
             now = self.clock()
             self.tokens = min(self.burst, self.tokens + (now - self.at) * self.rate)
             self.at = now
-            if self.tokens >= 1:
+            if self.tokens >= 1 + keep:
                 self.tokens -= 1
                 return None
-            return (1 - self.tokens) / self.rate if self.rate > 0 else 60.0
+            return (1 + keep - self.tokens) / self.rate if self.rate > 0 else 60.0
 
 
 class TenantLimits:
+    """A bucket a name -- a tenant, or a customer's (v90) -- in this
+    process. Past KEPT names, a new one first forgets every bucket that has
+    refilled, as it would stand: a customer seen once is not kept for the
+    life of the process. Those still spending are kept, and the next look
+    waits until there are twice as many: a look a name, not a look a take.
+    A bucket is taken under the lock, so that one forgotten is never one
+    a take spends."""
+
+    KEPT = 10_000
+
     def __init__(self, rate: float, burst: int):
         self.rate, self.burst = rate, burst
         self._buckets: dict[str, TokenBucket] = {}
         self._lock = threading.Lock()
+        self._grown = 0                         # past KEPT: the next look at this many
 
-    def take(self, tenant_id: str) -> float | None:
+    def take(self, tenant_id: str, keep: int = 0) -> float | None:
         with self._lock:
             b = self._buckets.get(tenant_id)
             if b is None:
+                if len(self._buckets) >= max(self.KEPT, self._grown):
+                    self._forget_full()
+                    self._grown = 2 * len(self._buckets)
                 b = self._buckets[tenant_id] = TokenBucket(self.rate, self.burst)
-        return b.take()
+            return b.take(keep)
+
+    def known(self, name: str) -> float | None:
+        """The seconds until `name`'s bucket would admit one, taking nothing;
+        None if it would now."""
+        with self._lock:
+            b = self._buckets.get(name)
+        if b is None:
+            return None
+        with b._lock:
+            held = min(b.burst, b.tokens + (b.clock() - b.at) * b.rate)
+        if held >= 1:
+            return None
+        return (1 - held) / b.rate if b.rate > 0 else 60.0
+
+    @staticmethod
+    def asks() -> bool:
+        """Never the database: see limits.SharedRate.asks."""
+        return False
+
+    def _forget_full(self) -> None:
+        for name, b in list(self._buckets.items()):
+            if b.tokens + (b.clock() - b.at) * b.rate >= b.burst:
+                del self._buckets[name]

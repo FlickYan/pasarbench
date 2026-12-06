@@ -75,6 +75,18 @@ her storefront would. (v88)
 sends each turn with an Idempotency-Key of its own, as a client that retries
 safely does: the key's row is written as the turn begins and its answer kept
 as it ends (v89 tags it with its conversation). (v89)
+
+    python scripts/load_test.py ... --rate 200,400 --flood 8,reads --customer-limits service
+
+runs one more customer beside the workers, on her own token: FLOOD threads
+sending as fast as they can for as long as the workers run -- "reads", her
+conversations listed, or "turns", each thread a conversation of hers and a
+turn after a turn -- and reports what she was answered (flood) beside what
+the workers were. --rate sets the tenant's PASAR_RATE,PASAR_BURST (else
+100000 each: no limit a load test reaches). --customer-limits: "off" (the
+default: a customer's limits past reach, as the tenant's), "service" (the
+server's own defaults), or RATE,BURST,TURNS_HOUR,TURNS_BURST. A server
+before v90 has no customer limits, and ignores the setting. (v90)
 """
 
 from __future__ import annotations
@@ -615,6 +627,13 @@ def main() -> int:
                     help="each customer's turns with her own token, not the API key (v88)")
     ap.add_argument("--keys", action="store_true",
                     help="each turn with an Idempotency-Key of its own (v89)")
+    ap.add_argument("--rate", metavar="RATE,BURST",
+                    help="the tenant's PASAR_RATE,PASAR_BURST (default: 100000 each)")
+    ap.add_argument("--customer-limits", default="off",
+                    help="off, service, or RATE,BURST,TURNS_HOUR,TURNS_BURST (v90)")
+    ap.add_argument("--flood", metavar="THREADS,KIND",
+                    help="one more customer on her own token, THREADS sending as fast as "
+                         "they can: KIND reads or turns (v90)")
     ap.add_argument("--relay", nargs=3, help=argparse.SUPPRESS)      # host port ms: the relay
     ap.add_argument("--standin", nargs=3, help=argparse.SUPPRESS)    # port first chunk
     if "--relay" in sys.argv:
@@ -634,17 +653,33 @@ def main() -> int:
     from pasarbench.service import schema as S
     from pasarbench.service.store import make_engine
 
+    flood_n, flood_kind = 0, ""
+    if args.flood:
+        flood_n, flood_kind = int(args.flood.split(",")[0]), args.flood.split(",")[1]
+        if flood_n < 1 or flood_kind not in ("reads", "turns"):
+            raise SystemExit("--flood THREADS,KIND: 1 or more threads, reads or turns")
     port = free_port()
     token = secrets.token_urlsafe(16)
     env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}  # no key goes anywhere
     env.update(PASAR_DATABASE_URL=args.database_url, PASAR_ADMIN_TOKEN=token,
                PASAR_MOCK_LATENCY_MS=str(args.mock_latency_ms),
                PASAR_MOCK_JITTER=str(args.mock_jitter), PASAR_RATE="100000",
-               PASAR_BURST="100000", PASAR_THREADS=str(args.threads),
+               PASAR_BURST="100000", PASAR_CUSTOMER_RATE="100000",
+               PASAR_CUSTOMER_BURST="100000", PASAR_CUSTOMER_TURNS_HOUR="1000000000",
+               PASAR_CUSTOMER_TURNS_BURST="100000", PASAR_THREADS=str(args.threads),
                PASAR_MAX_CONCURRENT_TURNS=str(max(args.concurrency, 1)),
                PASAR_PROVIDER_CONCURRENCY=str(args.provider_concurrency),
                PASAR_LOG_LEVEL="WARNING", PYTHONDONTWRITEBYTECODE="1")
-    if args.customer_tokens:
+    if args.rate:
+        env["PASAR_RATE"], env["PASAR_BURST"] = args.rate.split(",")
+    names = ("PASAR_CUSTOMER_RATE", "PASAR_CUSTOMER_BURST", "PASAR_CUSTOMER_TURNS_HOUR",
+             "PASAR_CUSTOMER_TURNS_BURST")
+    if args.customer_limits == "service":
+        for n in names:
+            env.pop(n)
+    elif args.customer_limits != "off":
+        env.update(zip(names, args.customer_limits.split(",")))
+    if args.customer_tokens or flood_n:
         env["PASAR_TOKEN_SECRET"] = secrets.token_urlsafe(36)      # the run's own
     py = sys.executable
     root = Path(args.root).resolve() if args.root else ROOT
@@ -719,7 +754,7 @@ def main() -> int:
                                  "world": f"synthetic:{args.customers}"})
             r.raise_for_status()
             signer = None
-            if args.customer_tokens:
+            if args.customer_tokens or (flood_n and n == 0):
                 k = httpx.post(f"{base}/v1/admin/tenants/load-{run_id}-{n}/token-keys",
                                headers=op, timeout=60)
                 k.raise_for_status()
@@ -743,10 +778,43 @@ def main() -> int:
         stops: Counter = Counter()
         lock = threading.Lock()
         next_turn = [0]
+        flooded: Counter = Counter()            # --flood: what she was answered
+        flooding = threading.Event()            # set: the workers are done, she stops
+
+        def flood() -> None:
+            """One more customer, on her own token, as fast as she can."""
+            from pasarbench.service.tokens import customer_token
+            user = customers[-1][0]
+            _, _, signer = tenants[0]
+            h = {"Authorization": f"Bearer {customer_token(signer[1], signer[0], user, 3000)}"}
+            with httpx.Client(base_url=base, headers=h, timeout=300) as c:
+                cid = None
+                while not flooding.is_set():
+                    try:
+                        if flood_kind == "reads":
+                            r = c.get("/v1/conversations")
+                        elif cid is None:
+                            r = c.post("/v1/conversations", json={})
+                            if r.status_code == 201:
+                                cid = r.json()["conversation_id"]
+                        else:
+                            r = c.post(f"/v1/conversations/{cid}/messages",
+                                       json={"content": "where is my order?"})
+                            if r.status_code in (409, 429) and r.json().get("type", "").endswith(
+                                    ("/conflict", "/conversation-closed", "/budget-exhausted")):
+                                cid = None      # its turns or its budget spent: another
+                    except httpx.HTTPError as e:
+                        with lock:
+                            flooded[f"transport: {type(e).__name__}"] += 1
+                        continue
+                    with lock:
+                        flooded[r.status_code] += 1
 
         def worker(w: int) -> None:
             user, digits, orders = customers[0 if args.hot else w % len(customers)]
             _, h, signer = tenants[w % len(tenants)]
+            if not args.customer_tokens:
+                signer = None                   # the key's: a token key made for --flood alone
             if signer is not None:
                 # Her own token, signed as her storefront would sign it.
                 from pasarbench.service.tokens import customer_token
@@ -848,12 +916,18 @@ def main() -> int:
         sampler = sample_round_trips(args.database_url, relayed) if relayer else None
         relay0 = process_cpu(relayer.pid) if relayer else None
         t0 = time.perf_counter()
+        floods = [threading.Thread(target=flood) for _ in range(flood_n)]
+        for t in floods:
+            t.start()
         threads = [threading.Thread(target=worker, args=(w,)) for w in range(args.concurrency)]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
         wall = time.perf_counter() - t0
+        flooding.set()
+        for t in floods:
+            t.join()
         cpu1 = (process_cpu(server.pid), own_cpu(), machine_cpu())
         relay1 = process_cpu(relayer.pid) if relayer else None
         after, why_after = statements(args.database_url) if before is not None else (None, None)
@@ -914,6 +988,11 @@ def main() -> int:
             "turn_ms_mean": round(statistics.mean(latencies) * 1000, 1) if latencies else None,
             "stream": args.stream, "provider": args.provider,
             "customer_tokens": args.customer_tokens, "keys": args.keys,
+            "rate": args.rate, "customer_limits": args.customer_limits,
+            "flood": ({"threads": flood_n, "kind": flood_kind,
+                       "statuses": {str(k): v for k, v in flooded.items()},
+                       "per_second": round(sum(flooded.values()) / wall, 1)}
+                      if flood_n else None),
             "first_text_ms": ({f"p{p}": round(pct(first_texts, p) * 1000, 1) for p in (50, 95, 99)}
                               | {"turns": len(first_texts)} if args.stream else None),
             "server_turn_ms": {f"p{p}": round(pct(served, p) * 1000, 1) for p in (50, 95, 99)},
@@ -942,6 +1021,8 @@ def main() -> int:
             who += ", their own tokens"
         if args.keys:
             who += ", a key a turn"
+        if flood_n:
+            who += f", one flooding ({flood_n} {flood_kind})"
         print(f"\n| {db} | {args.workers} | {args.tenants} | {who} "
               f"| {args.concurrency} | {args.mock_latency_ms} ms | {out['turns_per_s']} "
               f"| {out['turn_ms']['p50']} / {out['turn_ms']['p95']} / {out['turn_ms']['p99']} "
@@ -949,7 +1030,9 @@ def main() -> int:
               f"| {'identical' if replay.get('ok') else 'MISMATCH'} ({replay.get('calls')}) |")
         if args.json:
             Path(args.json).write_text(json.dumps(out, indent=2))
-        return 0 if replay.get("ok") and statuses.get(200, 0) == sum(statuses.values()) else 1
+        # Flooded, the workers' refusals are what is measured, not a failure.
+        return 0 if replay.get("ok") and (flood_n or statuses.get(200, 0) ==
+                                          sum(statuses.values())) else 1
     finally:
         server.terminate()
         try:
