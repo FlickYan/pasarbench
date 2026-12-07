@@ -159,6 +159,24 @@ def group_advantages(rewards: list[float], eps: float = 1e-6) -> list[float]:
     return [round((r - mean) / std, 6) for r in rewards]
 
 
+def centered_advantages(rewards: list[float], eps: float = 1e-6) -> list[float]:
+    """Dr.GRPO-style unscaled group-relative advantage: `r - mean` without
+    dividing by the group's standard deviation.
+
+    Standardising by `std` amplifies low-variance groups (tasks that are nearly
+    always-pass or nearly always-fail get the same unit-norm gradient as 50/50
+    frontier tasks). Centering alone preserves reward-gap magnitude and removes
+    that difficulty bias while still returning zeros for degenerate groups.
+    """
+    n = len(rewards)
+    if n == 0:
+        return []
+    if max(rewards) - min(rewards) < eps:
+        return [0.0] * n
+    mean = sum(rewards) / n
+    return [round(r - mean, 6) for r in rewards]
+
+
 def degenerate_group_rate(groups: list[list[float]]) -> float:
     """Fraction of rollout groups with zero signal. Report this every run."""
     if not groups:

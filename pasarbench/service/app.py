@@ -40,6 +40,7 @@ import logging
 import re
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import InvalidOperation
@@ -348,9 +349,163 @@ class OutboxAck(BaseModel):
 
 ERRORS: dict[int | str, dict[str, Any]] = {
     code: {"model": Problem, "content": {PROBLEM: {}}}
-    for code in (400, 401, 404, 409, 422, 429, 503)}
+    for code in (400, 401, 404, 409, 413, 422, 429, 503)}
 # A route a customer's token reaches, or is refused (v88).
 TOKEN_ERRORS = {**ERRORS, 403: {"model": Problem, "content": {PROBLEM: {}}}}
+
+
+class _BodyTooLarge(Exception):
+    """Sentinel raised when a streamed request body crosses PASAR_MAX_BODY_BYTES."""
+
+
+class RequestGuard:
+    """Pre-authentication and request-body size cap before FastAPI reads or
+    parses the body (v92, docs/SERVICE.md Roadmap #8).
+
+    1. On /v1/* routes (except CORS OPTIONS preflight), checks Authorization
+       before calling `receive()` so an unauthenticated megabyte payload is
+       refused at header cost (401, or 404 when the admin API is off).
+       Verified callers are stashed on `scope["state"]["preauth_caller"]` so
+       `caller()` does no second lookup.
+    2. Enforces `PASAR_MAX_BODY_BYTES` on both declared Content-Length (zero
+       body bytes read) and chunked streams (aborts the instant cumulative
+       bytes cross the cap), answering RFC 9457 413 Payload Too Large."""
+
+    def __init__(self, app: Any, *, settings: Settings, keys: KeyCache,
+                 tokens: Tokens, metrics: Metrics, database_down: Any) -> None:
+        self.app = app
+        self.settings = settings
+        self.keys = keys
+        self.tokens = tokens
+        self.metrics = metrics
+        self.database_down = database_down
+
+    @staticmethod
+    async def _send_problem(scope: dict, receive: Any, send: Any, path: str,
+                            err: E.ServiceError) -> None:
+        res = JSONResponse(err.problem(instance=path), status_code=err.status,
+                           media_type=PROBLEM, headers=err.headers())
+        await res(scope, receive, send)
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        method = scope.get("method", "").upper()
+        auth_raw: bytes | None = None
+        cl_raw: bytes | None = None
+        for k, v in scope.get("headers", ()):
+            lk = k.lower()
+            if lk == b"authorization" and auth_raw is None:
+                auth_raw = v
+            elif lk == b"content-length" and cl_raw is None:
+                cl_raw = v
+
+        # 1. Pre-auth on /v1/* before reading a single byte of the body.
+        if path.startswith("/v1/") and method != "OPTIONS":
+            auth = auth_raw.decode("latin-1") if auth_raw else ""
+            if path == "/v1/admin" or path.startswith("/v1/admin/"):
+                token = self.settings.admin_token
+                if not token:
+                    await self._send_problem(
+                        scope, receive, send, path,
+                        E.NotFound("the admin API is off: set PASAR_ADMIN_TOKEN, or use the CLI"))
+                    return
+                given = auth[7:].strip() if auth.startswith("Bearer ") else ""
+                if not hmac.compare_digest(given.encode(), token.encode()):
+                    await self._send_problem(
+                        scope, receive, send, path,
+                        E.Unauthorized("the operator's token is needed here"))
+                    return
+            else:
+                if not auth or not auth.startswith("Bearer "):
+                    await self._send_problem(
+                        scope, receive, send, path,
+                        E.Unauthorized("send Authorization: Bearer <API key or customer token>"))
+                    return
+                given = auth[7:].strip()
+                try:
+                    if given.count(".") == 2:
+                        who = await anyio.to_thread.run_sync(self.tokens.verify, given)
+                    else:
+                        hit, found = self.keys.peek(given)
+                        if not hit:
+                            found = await anyio.to_thread.run_sync(self.keys.lookup, given)
+                        if found is None:
+                            raise E.Unauthorized()
+                        who = Caller(found[0], key_id=found[1])
+                except E.ServiceError as err:
+                    await self._send_problem(scope, receive, send, path, err)
+                    return
+                except Exception as err:  # noqa: BLE001 -- preserve 503/500 handler semantics
+                    if unavailable(err):
+                        await self._send_problem(scope, receive, send, path,
+                                                 self.database_down(err))
+                        return
+                    log.error("unhandled", exc_info=err,
+                              extra={"request_id": scope.get("state", {}).get("request_id")})
+                    await self._send_problem(
+                        scope, receive, send, path,
+                        E.ServiceError("an unexpected error; it has been logged"))
+                    return
+                state = scope.setdefault("state", {})
+                state["preauth_caller"] = who
+                state["tenant_id"], state["key_id"], state["user_id"] = (
+                    who.tenant_id, who.key_id, who.user_id)
+
+        # 2. Body size cap (declared Content-Length + streaming chunked guard).
+        limit = self.settings.max_body_bytes
+        if limit <= 0:
+            await self.app(scope, receive, send)
+            return
+        if cl_raw is not None:
+            cl_text = cl_raw.decode("latin-1").strip()
+            if not (cl_text.isascii() and cl_text.isdigit()):
+                await self._send_problem(
+                    scope, receive, send, path,
+                    E.BadRequest("Content-Length must be a non-negative integer"))
+                return
+            if int(cl_text) > limit:
+                self.metrics.rejections.labels("payload_too_large").inc()
+                await self._send_problem(
+                    scope, receive, send, path,
+                    E.PayloadTooLarge(f"request body exceeds {limit} bytes"))
+                return
+
+        seen = 0
+        too_large = False
+        started = False
+
+        async def guarded_receive() -> dict:
+            nonlocal seen, too_large
+            msg = await receive()
+            if msg["type"] == "http.request":
+                seen += len(msg.get("body", b""))
+                if seen > limit:
+                    too_large = True
+                    raise _BodyTooLarge()
+            return msg
+
+        async def guarded_send(message: dict) -> None:
+            nonlocal started
+            if too_large and not started:
+                # FastAPI wraps any exception raised during request.body() into
+                # HTTPException(400); suppress that so we emit RFC 9457 413.
+                return
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, guarded_receive, guarded_send)
+        except _BodyTooLarge:
+            pass
+        if too_large and not started:
+            self.metrics.rejections.labels("payload_too_large").inc()
+            await self._send_problem(
+                scope, receive, send, path,
+                E.PayloadTooLarge(f"request body exceeds {limit} bytes"))
 
 
 # ---------------------------------------------------------------------------
@@ -483,6 +638,35 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     app.state.runtime, app.state.settings, app.state.metrics = runtime, settings, metrics
     app.state.deployment = deployment
     app.state.engine = engine
+    told = {"at": -1e9}
+
+    def database_down(err: BaseException) -> E.DatabaseUnavailable:
+        """A database that did not answer in time, or could not (v83): 503,
+        come back in a few seconds; counted by what it said, and logged by
+        its type once a minute -- an outage is not a traceback a request."""
+        from sqlalchemy.exc import TimeoutError as PoolTimeout
+        if isinstance(err, DatabaseSilent):
+            why = "silent"                      # refused at once: it has stopped answering
+        elif type(getattr(err, "orig", None)).__name__ == "QueryCanceled":
+            why = "statement_timeout"           # the server ended it, at 80% of the timeout
+        elif isinstance(err, PoolTimeout):
+            why = "pool"                        # no connection free in time
+        else:
+            why = "connection"                  # lost, refused, timed out, or shut down
+        metrics.database_unavailable.labels(why).inc()
+        if why == "silent":
+            return E.DatabaseUnavailable(f"{err}; try again shortly", retry_after=5)
+        waits = (f"{SQLITE_BUSY_SECONDS:g}s (SQLite's wait for its write lock)"
+                 if is_sqlite(engine) else f"{settings.db_timeout:g}s (PASAR_DB_TIMEOUT)")
+        if time.monotonic() - told["at"] > 60:
+            told["at"] = time.monotonic()
+            log.warning(f"the database did not answer ({why}: {type(err).__name__}) within "
+                        f"{waits}; answered 503")
+        return E.DatabaseUnavailable(
+            f"the database did not answer within {waits}; try again shortly", retry_after=5)
+
+    app.add_middleware(RequestGuard, settings=settings, keys=keys, tokens=tokens,
+                       metrics=metrics, database_down=database_down)
     if settings.cors_origins:
         # A storefront's pages calling the API from her browser, with her
         # token (v88): those origins, and no cookie is ever asked for.
@@ -535,33 +719,6 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         return problem_response(E.ServiceError("an unexpected error; it has been logged"),
                                 request)
 
-    told = {"at": -1e9}
-
-    def database_down(err: BaseException) -> E.DatabaseUnavailable:
-        """A database that did not answer in time, or could not (v83): 503,
-        come back in a few seconds; counted by what it said, and logged by
-        its type once a minute -- an outage is not a traceback a request."""
-        from sqlalchemy.exc import TimeoutError as PoolTimeout
-        if isinstance(err, DatabaseSilent):
-            why = "silent"                      # refused at once: it has stopped answering
-        elif type(getattr(err, "orig", None)).__name__ == "QueryCanceled":
-            why = "statement_timeout"           # the server ended it, at 80% of the timeout
-        elif isinstance(err, PoolTimeout):
-            why = "pool"                        # no connection free in time
-        else:
-            why = "connection"                  # lost, refused, timed out, or shut down
-        metrics.database_unavailable.labels(why).inc()
-        if why == "silent":
-            return E.DatabaseUnavailable(f"{err}; try again shortly", retry_after=5)
-        waits = (f"{SQLITE_BUSY_SECONDS:g}s (SQLite's wait for its write lock)"
-                 if is_sqlite(engine) else f"{settings.db_timeout:g}s (PASAR_DB_TIMEOUT)")
-        if time.monotonic() - told["at"] > 60:
-            told["at"] = time.monotonic()
-            log.warning(f"the database did not answer ({why}: {type(err).__name__}) within "
-                        f"{waits}; answered 503")
-        return E.DatabaseUnavailable(
-            f"the database did not answer within {waits}; try again shortly", retry_after=5)
-
     # --- who is calling ---------------------------------------------------
     def caller(request: Request,
                authorization: Annotated[str | None, Header()] = None) -> Caller:
@@ -569,17 +726,19 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         which has two dots where a key has none. Either counts against the
         tenant's rate; a token first against its customer's own (v90), and a
         request refused there takes nothing of the tenant's."""
-        if not authorization or not authorization.startswith("Bearer "):
-            raise E.Unauthorized("send Authorization: Bearer <API key or customer token>")
-        given = authorization[7:].strip()
-        if given.count(".") == 2:
-            who = tokens.verify(given)
-        else:
-            found = keys.lookup(given)
-            if found is None:
-                raise E.Unauthorized()
-            who = Caller(found[0], key_id=found[1])
         state = request.scope["state"]
+        who = state.pop("preauth_caller", None)
+        if who is None:
+            if not authorization or not authorization.startswith("Bearer "):
+                raise E.Unauthorized("send Authorization: Bearer <API key or customer token>")
+            given = authorization[7:].strip()
+            if given.count(".") == 2:
+                who = tokens.verify(given)
+            else:
+                found = keys.lookup(given)
+                if found is None:
+                    raise E.Unauthorized()
+                who = Caller(found[0], key_id=found[1])
         state["tenant_id"], state["key_id"], state["user_id"] = (who.tenant_id, who.key_id,
                                                                   who.user_id)
         her = (customer_bucket("r", who.tenant_id, who.user_id)
@@ -951,7 +1110,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         loop = asyncio.get_running_loop()
         reading = [True]                # until the client goes
-        said: list[dict] = []           # deltas not written yet, in order
+        said: deque[dict] = deque()     # deltas not written yet, in order
         # The delta that may take more of what is said (not yet written, no
         # other event queued since), the timer that queues it, when the last
         # delta was queued, and whose it was (step, attempt).
@@ -977,10 +1136,11 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                 open_, d = state["open"], ev["data"]
                 if open_ is not None and open_["data"]["step"] == d["step"] \
                         and open_["data"]["attempt"] == d["attempt"]:
-                    open_["data"]["text"] += d["text"]
+                    open_["parts"].append(d["text"])
                     return
                 flush()                            # another attempt's frame waits: it goes first
-                state["open"] = entry = {"type": ev["type"], "data": dict(d)}
+                state["open"] = entry = {"type": ev["type"], "data": dict(d),
+                                         "parts": [d["text"]]}
                 said.append(entry)
                 whose, state["whose"] = state["whose"], (d["step"], d["attempt"])
                 wait = state["last"] + DELTA_SECONDS - loop.time()
@@ -1027,9 +1187,12 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                 while True:
                     kind, item = await queue.get()
                     if kind == "said":
-                        item = said.pop(0)
+                        item = said.popleft()
                         if item is state["open"]:
                             state["open"] = None    # written: what is said next is a new frame
+                        parts = item.get("parts")
+                        if parts is not None and len(parts) > 1:
+                            item["data"]["text"] = "".join(parts)
                     if kind in ("event", "said"):
                         data = json.dumps(item["data"], ensure_ascii=False, default=str)
                         if not data.isascii():

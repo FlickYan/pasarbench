@@ -111,12 +111,23 @@ def passes(cell: str | Path) -> dict[str, tuple[int, int]]:
 
 def pick(collect: dict[str, tuple[int, int]], task_fold: dict[str, str],
          fold: str, trap_of: dict[str, str] | None = None,
-         skip: tuple[str, ...] = ()) -> list[str]:
+         skip: tuple[str, ...] = (),
+         dynamic: bool = False) -> list[str]:
     """One fold's GRPO tasks: the fold's tasks the collection failed at least
-    once, but none of a trap in `skip`. The newer tasks are never picked: they
-    are what GRPO is judged on."""
-    return sorted(t for t, (p, n) in collect.items() if task_fold.get(t) == fold and p < n
-                  and (trap_of or {}).get(t) not in skip)
+    once, but none of a trap in `skip`. With `dynamic=True` (DAPO frontier
+    selection), drops 0/k always-fail tasks and orders by Bernoulli variance
+    `p * (1 - p)` descending so highest-signal tasks come first. The newer
+    tasks are never picked: they are what GRPO is judged on."""
+    cands = [t for t, (p, n) in collect.items()
+             if task_fold.get(t) == fold and p < n and (not dynamic or p > 0)
+             and (trap_of or {}).get(t) not in skip]
+    if not dynamic:
+        return sorted(cands)
+    def variance(tid: str) -> tuple[float, str]:
+        p, n = collect[tid]
+        r = p / n
+        return (-(r * (1.0 - r)), tid)
+    return sorted(cands, key=variance)
 
 
 def skip_traps(value: str, known: set[str]) -> tuple[str, ...]:
@@ -144,14 +155,17 @@ def tasks(args) -> None:
     skip = skip_traps(args.skip_traps, {t.trap for t in every.values()})
     trap_of = {t: every[t].trap for t in col if t in every}
     out, short = {}, []
+    dynamic = bool(getattr(args, "dynamic", False))
     for fold in args.fold or folds["folds"]:
-        chosen = pick(col, folds["task_fold"], fold, trap_of, skip)
+        chosen = pick(col, folds["task_fold"], fold, trap_of, skip, dynamic=dynamic)
         mine = [t for t in col if folds["task_fold"].get(t) == fold]
-        left = sorted(set(pick(col, folds["task_fold"], fold)) - set(chosen))
+        left = sorted(set(pick(col, folds["task_fold"], fold, dynamic=dynamic)) - set(chosen))
         traps = Counter(every[t].trap for t in chosen)
         out[fold] = {"fold": fold, "source": str(args.collect),
-                     "rule": "the fold's tasks the collection failed at least once"
+                     "rule": ("the fold's frontier tasks (0 < pass_rate < 1, ordered by variance)"
+                              if dynamic else "the fold's tasks the collection failed at least once")
                              + (f", but none of {', '.join(skip)}" if skip else ""),
+                     "dynamic": dynamic,
                      "skipped_traps": list(skip), "skipped_tasks": left,
                      "tasks": chosen, "by_trap": dict(sorted(traps.items())),
                      "collection_pass": {t: list(col[t]) for t in chosen}}
@@ -223,7 +237,11 @@ def build(args) -> None:
                              f"the agent server up and build again")
     rows, stats = build_rows(args.run, all_tasks(), tok, ALL_SOLUTIONS, server=server,
                              max_len=args.max_len, expect_model=args.served_model or None,
-                             reading=args.reward_reading)
+                             reading=args.reward_reading,
+                             advantage_mode=args.advantage_mode,
+                             norm_mode=args.norm_mode,
+                             norm_const=args.norm_const,
+                             step_weight=args.step_weight)
     if stats.get("prompts_ending_unlike_local_render"):
         raise SystemExit(f"!! {stats['prompts_ending_unlike_local_render']} of the server's "
                          f"prompts do not end in the generation prompt the local template "
@@ -268,6 +286,9 @@ def main(argv: list[str] | None = None) -> None:
     t.add_argument("--skip-traps", default=",".join(SKIP_TRAPS),
                    help="traps never trained on, comma-separated, or `none` (default: the "
                         "photo trap, whose verdicts follow the customer -- WHAT_FAILED #43)")
+    t.add_argument("--dynamic", action="store_true",
+                   help="DAPO frontier selection: keep 0 < pass_rate < 1 tasks only, ordered by "
+                        "Bernoulli variance p*(1-p) descending")
     t.add_argument("--out-dir", default=str(STATS))
     t.set_defaults(fn=tasks)
 
@@ -307,6 +328,14 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("--measure", action="store_true",
                    help="write the stats even when no group has a pass and a fail: the "
                         "learning curve's point, with nothing to train on (grpo-measure)")
+    b.add_argument("--advantage-mode", choices=["std", "dr_grpo"], default="std",
+                   help="group advantage scaling: `std` (GRPO) or `dr_grpo` (unscaled r - mean)")
+    b.add_argument("--norm-mode", choices=["episode", "dr_grpo"], default="episode",
+                   help="loss length normalisation: `episode` or `dr_grpo` (constant normaliser)")
+    b.add_argument("--norm-const", type=float, default=None,
+                   help="explicit constant denominator for --norm-mode dr_grpo (default: mean episode tokens)")
+    b.add_argument("--step-weight", type=float, default=0.0,
+                   help="GiGPO step-level anchor-state advantage weight (0: off, e.g. 0.5)")
     b.set_defaults(fn=build)
 
     args = ap.parse_args(argv)

@@ -17,7 +17,7 @@ from pasarbench.harness.backends import ScriptedBackend
 from pasarbench.harness.loop import run_episode
 from pasarbench.rl.collect import (Rollout, corpus_stats, divergence_pairs,
                                    grpo_groups, sft_examples)
-from pasarbench.rl.reward import (RewardConfig, compute_reward,
+from pasarbench.rl.reward import (RewardConfig, centered_advantages, compute_reward,
                                   degenerate_group_rate, group_advantages)
 from pasarbench.run import SOLUTIONS
 from pasarbench.tasks import BY_ID, TASKS
@@ -187,6 +187,12 @@ def test_advantages():
     check("empty group is safe", group_advantages([]) == [])
     check("degenerate rate is measured",
           degenerate_group_rate([[1, 1], [1, 0], [0, 0]]) == round(2 / 3, 4))
+    check("Dr.GRPO centered advantage: uniform -> 0, empty -> [], unscaled r - mean",
+          centered_advantages([0.5] * 4) == [0.0] * 4
+          and centered_advantages([]) == []
+          and centered_advantages([1.0, 0.9, 0.9, 0.9]) == [0.075, -0.025, -0.025, -0.025]
+          and max(centered_advantages([1.0, 0.9, 0.9, 0.9])) < max(group_advantages([1.0, 0.9, 0.9, 0.9])),
+          centered_advantages([1.0, 0.9, 0.9, 0.9]))
 
 
 def test_datasets(corpus):

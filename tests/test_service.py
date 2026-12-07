@@ -9816,6 +9816,194 @@ def test_logs_hold_no_message():
           and '"exc_type": "ValueError"' in line and "traceback" in line, line[:200])
 
 
+def test_request_guard_and_coalesce():
+    """v92 hardening (docs/SERVICE.md Roadmap #8 & #6):
+    1. Pre-auth rejects unauthenticated /v1/* requests at header cost (0 body
+       bytes read, even for a 19 MiB payload).
+    2. PASAR_MAX_BODY_BYTES caps declared Content-Length (0 bytes read) and
+       chunked streams (aborts the instant cumulative bytes cross the cap) with
+       RFC 9457 413 Payload Too Large.
+    3. PASAR_STREAM_COALESCE_MS batches provider SSE reads after the first text
+       delta without delaying TTFT."""
+    print("request guard & stream coalesce")
+    import asyncio
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from pasarbench.harness import backends as B
+    from pasarbench.harness.types import Message
+    from pasarbench.service.config import Settings
+    from pasarbench.service.models import Transport, _Unhalted
+
+    engine, url = database("sqlite", "guard")
+    app = make_app(engine, url, max_body_bytes=1024, admin_token="op-token")
+    with client(app) as c:
+        h = tenant(c, "acme")
+        # Warm the key cache once so the ASGI probe hits cache.
+        assert c.get("/v1/conversations", headers=h).status_code == 200
+
+    async def asgi_call(asgi_app, method: str, path: str, headers: list[tuple[bytes, bytes]],
+                        chunks: list[bytes]) -> tuple[int, dict, int]:
+        reads = [0]
+        idx = [0]
+        status = [0]
+        body_parts: list[bytes] = []
+
+        async def receive():
+            reads[0] += 1
+            if idx[0] < len(chunks):
+                b = chunks[idx[0]]
+                idx[0] += 1
+                return {"type": "http.request", "body": b, "more_body": idx[0] < len(chunks)}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg):
+            if msg["type"] == "http.response.start":
+                status[0] = msg["status"]
+            elif msg["type"] == "http.response.body":
+                body_parts.append(msg.get("body", b""))
+
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                 "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
+                 "query_string": b"", "headers": headers, "server": ("test", 80), "client": ("127.0.0.1", 1)}
+        await asgi_app(scope, receive, send)
+        raw = b"".join(body_parts)
+        return status[0], (json.loads(raw) if raw else {}), reads[0]
+
+    # 19 MiB payload rejected at header cost before receive() is ever called.
+    s_noauth, b_noauth, r_noauth = asyncio.run(asgi_call(
+        app, "POST", "/v1/conversations",
+        [(b"content-type", b"application/json"), (b"content-length", b"19922944")],
+        [b"x" * 1024] * 100))
+    s_badkey, _, r_badkey = asyncio.run(asgi_call(
+        app, "POST", "/v1/conversations",
+        [(b"authorization", b"Bearer psk_wrong"), (b"content-length", b"19922944")],
+        [b"x" * 1024] * 100))
+    s_badop, _, r_badop = asyncio.run(asgi_call(
+        app, "POST", "/v1/admin/tenants",
+        [(b"authorization", b"Bearer wrong-op"), (b"content-length", b"19922944")],
+        [b"x" * 1024] * 100))
+    no_admin = make_app(engine, url, max_body_bytes=1024, admin_token="")
+    s_offop, _, r_offop = asyncio.run(asgi_call(
+        no_admin, "POST", "/v1/admin/tenants",
+        [(b"content-length", b"19922944")], [b"x" * 1024] * 100))
+    check("pre-auth refuses unauthenticated /v1/* and /v1/admin/* at header cost (0 body reads)",
+          s_noauth == 401 and b_noauth.get("type") == "/problems/unauthorized" and r_noauth == 0
+          and s_badkey == 401 and r_badkey == 0
+          and s_badop == 401 and r_badop == 0
+          and s_offop == 404 and r_offop == 0,
+          ((s_noauth, r_noauth), (s_badkey, r_badkey), (s_badop, r_badop), (s_offop, r_offop)))
+
+    # Authenticated caller exceeding Content-Length cap -> 413 with 0 body reads.
+    auth_hdr = (b"authorization", h["Authorization"].encode())
+    s_cl, b_cl, r_cl = asyncio.run(asgi_call(
+        app, "POST", "/v1/conversations",
+        [auth_hdr, (b"content-type", b"application/json"), (b"content-length", b"2048")],
+        [b"x" * 2048]))
+    # Authenticated caller sending chunked stream (no Content-Length) -> aborts on 3rd 512B chunk.
+    s_ch, b_ch, r_ch = asyncio.run(asgi_call(
+        app, "POST", "/v1/conversations",
+        [auth_hdr, (b"content-type", b"application/json")],
+        [b"{" + b" " * 511] + [b" " * 512] * 200))
+    # Malformed Content-Length -> 400 with 0 reads.
+    s_badcl, _, r_badcl = asyncio.run(asgi_call(
+        app, "POST", "/v1/conversations",
+        [auth_hdr, (b"content-length", b"-5")], [b"{}"]))
+    check("PASAR_MAX_BODY_BYTES enforces 413 on declared Content-Length (0 reads) and chunked "
+          "streams (aborts early, never buffers full payload), and 400 on malformed Content-Length",
+          s_cl == 413 and b_cl.get("type") == "/problems/payload-too-large" and r_cl == 0
+          and s_ch == 413 and b_ch.get("type") == "/problems/payload-too-large" and r_ch == 3
+          and s_badcl == 400 and r_badcl == 0,
+          ((s_cl, r_cl, b_cl), (s_ch, r_ch, b_ch), (s_badcl, r_badcl)))
+
+    with client(app) as c:
+        ok_r = c.post("/v1/conversations", headers=h, json={"user_id": "U001"})
+        big_r = c.post("/v1/conversations", headers=h,
+                       content=json.dumps({"user_id": "U001", "pad": "a" * 2000}))
+        metrics_txt = c.get("/metrics").text
+    check("valid bodies under the cap succeed; oversized rejections increment metrics",
+          ok_r.status_code == 201 and big_r.status_code == 413
+          and 'pasar_rejections_total{reason="payload_too_large"}' in metrics_txt,
+          (ok_r.status_code, big_r.status_code))
+
+    # Settings validation for stream_coalesce_ms
+    Settings(stream_coalesce_ms=25).validate()
+    bad_coalesce = False
+    try:
+        Settings(stream_coalesce_ms=2000).validate()
+    except ValueError:
+        bad_coalesce = True
+    check("PASAR_STREAM_COALESCE_MS accepts 0..1000 and rejects values past 1000", bad_coalesce)
+
+    # Stream read coalescing: preserves first-token timing & full text while reducing reads.
+    n_tokens = 36
+    tok_interval = 0.005
+
+    class TrickleSSE(BaseHTTPRequestHandler):
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for i in range(n_tokens):
+                chunk = json.dumps({"model": "m", "choices": [
+                    {"index": 0, "delta": {"content": f"w{i:02d} "}, "finish_reason": None}]})
+                self.wfile.write(f"data: {chunk}\n\n".encode())
+                self.wfile.flush()
+                time.sleep(tok_interval)
+            end = json.dumps({"model": "m", "choices": [
+                {"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": n_tokens}})
+            self.wfile.write(f"data: {end}\n\ndata: [DONE]\n\n".encode())
+            self.wfile.flush()
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), TrickleSSE)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base_url = f"http://127.0.0.1:{srv.server_port}/v1"
+        inner = B.OpenAICompatBackend("m", base_url, api_key="k")
+
+        async def run_stream(coalesce_s: float):
+            tr = Transport(stream_coalesce_seconds=coalesce_s)
+            deltas: list[str] = []
+            first_at = [None]
+            t0 = time.monotonic()
+
+            def on_delta(txt: str):
+                if first_at[0] is None:
+                    first_at[0] = time.monotonic() - t0
+                deltas.append(txt)
+
+            # Wrap _Events.feed via monkeypatch counter to count socket-read chunks
+            from pasarbench.service import models as M
+            reads = [0]
+            orig_feed = M._Events.feed
+
+            def counting_feed(self_ev, chunk):
+                reads[0] += 1
+                return orig_feed(self_ev, chunk)
+
+            M._Events.feed = counting_feed
+            try:
+                resp = await _Unhalted(inner, B, tr, "chat").achat(
+                    [Message(role="user", content="hi")], [], on_delta=on_delta)
+            finally:
+                M._Events.feed = orig_feed
+                await tr.aclose()
+            return resp.content, "".join(deltas), first_at[0], reads[0]
+
+        c0, d0, ttft0, reads0 = asyncio.run(run_stream(0.0))
+        c1, d1, ttft1, reads1 = asyncio.run(run_stream(0.025))
+    finally:
+        srv.shutdown()
+    check("stream read coalescing preserves exact text and TTFT while cutting chunk reads",
+          c0 == c1 == d0 == d1 and ttft1 is not None and ttft1 < 0.08
+          and reads1 < reads0 * 0.5,
+          (reads0, reads1, round(ttft0 or 0, 4), round(ttft1 or 0, 4)))
+    engine.dispose()
+
+
 def test_postgres_api():
     """What only PostgreSQL could get wrong: answers replayed byte for byte
     (JSONB reorders keys), and days counted in UTC whatever the server's zone."""
@@ -9925,6 +10113,7 @@ def main() -> int:
         run(test_streamed_tokens, "sqlite")
         run(test_stream_reading)
         run(test_stream_frames)
+        run(test_request_guard_and_coalesce)
         run(test_zero_usage_is_estimated)
         run(test_logs_hold_no_message)
         run(test_slices, "sqlite")

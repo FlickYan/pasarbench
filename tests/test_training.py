@@ -2748,6 +2748,216 @@ esac
           and '"PASAR_SERVE_K"' in passed_on and '"PASAR_SERVE_SAMPLE"' in passed_on)
 
 
+def test_v92_dapo_drgrpo_gigpo():
+    """v92 RL upgrades: DAPO asymmetric Clip-Higher, Schulman K3 KL penalty,
+    Dr.GRPO constant length normalisation + unscaled advantages, GiGPO
+    step-level anchor state grouping, and DAPO dynamic frontier task selection."""
+    print("\n=== v92 RL: DAPO clip-higher, K3 KL, Dr.GRPO, GiGPO anchor grouping ===")
+    import contextlib
+    import io
+    import math
+    from pasarbench.rl.grpo import anchor_state_key
+
+    # 1. Pure-Python anchor_state_key invariance & separation
+    base_msgs = [
+        {"role": "system", "content": "policy"},
+        {"role": "user", "content": "cancel O1001"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_111", "name": "get_order", "arguments": {"order_id": "O1001"}}]},
+        {"role": "tool", "tool_call_id": "call_111", "name": "get_order",
+         "content": '{"status":"processing"}'},
+    ]
+    same_diff_id = [
+        base_msgs[0], base_msgs[1],
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "chatcmpl-tool-999", "name": "get_order", "arguments": {"order_id": "O1001"}}]},
+        {"role": "tool", "tool_call_id": "chatcmpl-tool-999", "name": "get_order",
+         "content": '{"status":"processing"}'},
+    ]
+    diff_customer = [
+        base_msgs[0],
+        {"role": "user", "content": "escalate to human instead"},
+        *base_msgs[2:],
+    ]
+    check("GiGPO anchor_state_key ignores random tool_call_ids but distinguishes customer turns",
+          anchor_state_key(base_msgs, 4) == anchor_state_key(same_diff_id, 4)
+          and anchor_state_key(base_msgs, 4) != anchor_state_key(diff_customer, 4),
+          (anchor_state_key(base_msgs, 4), anchor_state_key(same_diff_id, 4),
+           anchor_state_key(diff_customer, 4)))
+
+    # 2. DAPO dynamic frontier selection in train_grpo.py
+    g_ = _script("train_grpo")
+    col = {"T_always": (4, 4), "T_never": (0, 4), "T_mid": (2, 4), "T_edge": (1, 4)}
+    tf = {k: "A" for k in col}
+    plain = g_.pick(col, tf, "A")
+    dyn = g_.pick(col, tf, "A", dynamic=True)
+    check("DAPO dynamic task selection drops 0/k always-fail tasks and ranks by p*(1-p)",
+          plain == ["T_edge", "T_mid", "T_never"] and dyn == ["T_mid", "T_edge"],
+          (plain, dyn))
+
+    import _tokenizer
+    if not _tokenizer.available():
+        skip("v92 Dr.GRPO/GiGPO build", "transformers/tokenizers not installed")
+        return
+
+    from pasarbench.db import Database
+    from pasarbench.harness.backends import ScriptedBackend
+    from pasarbench.harness.loop import run_episode
+    from pasarbench.harness.trace import TraceWriter
+    from pasarbench.rl.grpo import ON_POLICY, build as grpo_build
+    from pasarbench.rl.reward import centered_advantages
+    from pasarbench.run import SOLUTIONS
+    from pasarbench.sweep import ALL_SOLUTIONS
+    from pasarbench.verifier import verify
+
+    tok = _tokenizer.local_tokenizer()
+    work = Path(tempfile.mkdtemp())
+
+    # 3. Dr.GRPO constant norm & unscaled advantage in grpo.build
+    cell, X, _Y = _grpo_cell(work / "dr")
+    dr_rows, dr_stats = grpo_build(cell, BY_ID, tok, ALL_SOLUTIONS, expect_model="toy",
+                                   advantage_mode="dr_grpo", norm_mode="dr_grpo")
+    fixed_rows, fixed_stats = grpo_build(cell, BY_ID, tok, ALL_SOLUTIONS, expect_model="toy",
+                                         norm_mode="dr_grpo", norm_const=256.0)
+    check("Dr.GRPO norm_mode assigns one constant norm across all episodes (zero length bias)",
+          bool(dr_rows) and len({r["norm"] for r in dr_rows}) == 1
+          and dr_rows[0]["norm"] == dr_stats["norm_const"]
+          and all(r["norm"] == 256.0 for r in fixed_rows) and fixed_stats["norm_const"] == 256.0,
+          (dr_stats["norm_const"], {r["norm"] for r in dr_rows}))
+    rewards_seen = {r["trace"]: r["reward"] for r in dr_rows}
+    ordered_traces = sorted(rewards_seen)
+    want_centered = dict(zip(ordered_traces,
+                             centered_advantages([rewards_seen[t] for t in ordered_traces])))
+    check("Dr.GRPO advantage_mode uses unscaled r - mean rather than std-normalised advantages",
+          all(abs(r["advantage"] - want_centered[r["trace"]]) < 1e-6 for r in dr_rows),
+          [(r["trace"], r["advantage"], want_centered[r["trace"]]) for r in dr_rows[:4]])
+
+    # 4. GiGPO step-level anchor state grouping across branching multi-turn rollouts
+    task = BY_ID["T01"]
+    ref = list(SOLUTIONS["T01"])
+    # Rollouts 0 & 1: full passing script; Rollout 2: shares Turn 0 tool call with 0 & 1,
+    # then stops early (fails!); Rollout 3: takes a completely different Turn 0 (fails!).
+    plans = [ref, ref, [ref[0], "Sorry, I cannot help."],
+             [("list_user_orders", {"user_id": task.user_id}), "No action."]]
+    for i, plan in enumerate(plans):
+        w = TraceWriter(root=str(work / "gigpo"), run_id="G/full")
+        db = Database.fresh(task.db_patch)
+        res = run_episode(task, db, ScriptedBackend(list(plan)), trace=w, run_index=i)
+        v = verify(task, db)
+        w.messages([m.to_dict() for m in res.state.messages],
+                   tool_names=[st.tool_names for st in res.steps],
+                   context_messages=[st.context_messages for st in res.steps])
+        w.close_episode(res.stop_reason.value, v.passed, v.failures, res.budget)
+        w.close()
+    gcell = work / "gigpo" / "G" / "full"
+    for f in sorted(gcell.glob("*.jsonl")):
+        lines = f.read_text().splitlines()
+        head = json.loads(lines[0])
+        head["requested_model"] = "toy"
+        head["agent_extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}, **ON_POLICY}
+        head["agent_temperature"] = 1.0
+        f.write_text("\n".join([json.dumps(head), *lines[1:]]) + "\n")
+    g_rows, g_stats = grpo_build(gcell, BY_ID, tok, ALL_SOLUTIONS, expect_model="toy",
+                                 step_weight=0.5)
+    t1_shared = [r for r in g_rows if r["turn"] == 1 and not r["trace"].endswith("__r3.jsonl")]
+    t1_unique = [r for r in g_rows if r["turn"] == 1 and r["trace"].endswith("__r3.jsonl")]
+    check("GiGPO groups rollouts sharing intermediate tool states and blends macro+micro advantages",
+          g_stats["anchor_groups"] >= 2 and g_stats["anchor_turns_matched"] >= 7
+          and len(t1_shared) == 3 and all(r["anchor_group_size"] == 3 for r in t1_shared)
+          and any(r["step_advantage"] > 0 for r in t1_shared)
+          and any(r["step_advantage"] < 0 for r in t1_shared)
+          and len(t1_unique) == 1 and t1_unique[0]["anchor_group_size"] == 1
+          and t1_unique[0]["step_advantage"] == 0.0
+          and all(abs(r["advantage"] - (r["episode_advantage"] + 0.5 * r["step_advantage"])) < 1e-5
+                  for r in g_rows),
+          (g_stats["anchor_groups"], g_stats["anchor_turns_matched"],
+           [(Path(r["trace"]).name, r["turn"], r["anchor_group_size"], r["step_advantage"])
+            for r in g_rows]))
+
+    # 5. PyTorch DAPO Clip-Higher + Schulman K3 KL + end-to-end --kl-ref base
+    try:
+        import peft  # noqa: F401
+        import torch
+        from transformers import AutoModelForCausalLM
+    except ImportError as e:
+        skip("v92 DAPO/K3 torch checks", f"{e.name} not installed")
+        return
+
+    from pasarbench.rl.grpo import grpo_loss
+    from pasarbench.rl.sft import tokenize_example
+
+    model_dir = _toy_model(work / "m", tok)
+    prompt = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    good = {"prompt": prompt, "completion": "It is O1003<|im_end|>"}
+    bad = {"prompt": prompt, "completion": "Please tell me more.<|im_end|>"}
+    t_ex = tokenize_example(tok, good)
+    ids, labels = torch.tensor([t_ex["input_ids"]]), torch.tensor([t_ex["labels"]])
+    torch.manual_seed(0)
+    with contextlib.redirect_stderr(io.StringIO()):
+        model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32)
+
+    def grad_norm(old_shift: float, adv: float, clip: float = 0.2,
+                  clip_high: float | None = None, kl_beta: float = 0.0,
+                  ref_shift: float | None = None) -> tuple[float, float]:
+        model.zero_grad()
+        out = model(input_ids=ids).logits
+        now = grpo_loss(out, labels, 0.0, 1.0)[1].detach()
+        old = now - old_shift  # exp(logp - old) == exp(old_shift)
+        ref_t = None if ref_shift is None else now - ref_shift
+        loss, _ = grpo_loss(out, labels, adv, 10.0, old=old, clip=clip,
+                            clip_high=clip_high, ref=ref_t, kl_beta=kl_beta)
+        loss.backward()
+        gn = sum(float(p.grad.abs().sum()) for p in model.parameters() if p.grad is not None)
+        return float(loss.detach()), gn
+
+    # ratio = 1.24 (between 1.20 and 1.28)
+    s_mid = math.log(1.24)
+    _, g_sym = grad_norm(s_mid, 1.0, clip=0.2, clip_high=None)
+    _, g_hi = grad_norm(s_mid, 1.0, clip=0.2, clip_high=0.28)
+    _, g_over = grad_norm(math.log(1.35), 1.0, clip=0.2, clip_high=0.28)
+    check("DAPO Clip-Higher unclips positive-advantage ratios in (1.20, 1.28] and clips past 1.28",
+          g_sym == 0.0 and g_hi > 0.0 and g_over == 0.0, (g_sym, g_hi, g_over))
+
+    l_same, g_same = grad_norm(0.0, 0.0, kl_beta=0.2, ref_shift=0.0)
+    l_pos, g_pos = grad_norm(0.0, 0.0, kl_beta=0.2, ref_shift=0.5)
+    l_neg, g_neg = grad_norm(0.0, 0.0, kl_beta=0.2, ref_shift=-0.5)
+    check("Schulman K3 KL is 0 at ref==logp, strictly positive on either side, with restoring gradient",
+          abs(l_same) < 1e-6 and g_same < 1e-6 and l_pos > 0.0 and g_pos > 0.0
+          and l_neg > 0.0 and g_neg > 0.0, (l_same, l_pos, l_neg, g_pos, g_neg))
+
+    # End-to-end LoRA training with DAPO clip_high + K3 KL anchored to base (disable_adapter)
+    tr = _script("train_rft")
+    sft = work / "sft.jsonl"
+    sft.write_text("".join(json.dumps({"task_id": "T01", "fold": "A", "turn": 0, "tokens": 0,
+                                       **good}) + "\n" for _ in range(2)))
+    gdata = work / "dapo.jsonl"
+    gdata.write_text("".join(json.dumps({"task_id": "T01", "fold": "grpo", "turn": 0, "tokens": 0,
+                                         "advantage": a, "norm": 4, "trace": f"T01__r{i}.jsonl",
+                                         **ex}) + "\n"
+                             for i, (ex, a) in enumerate(((good, 1.0), (bad, -1.0)) * 2)))
+
+    def run_train(*argv):
+        sys.argv = ["train_rft.py", "train", "--model", str(model_dir), "--grad-accum", "1",
+                    "--fp32", "--attn", "eager", "--save-steps", "1000", *argv]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                tr.main()
+            return ""
+        except BaseException as e:  # noqa: BLE001
+            return f"{type(e).__name__}: {e}"
+
+    err = run_train("--data", str(sft), "--out", str(work / "rft-init"), "--max-steps", "1")
+    err = err or run_train("--data", str(gdata), "--out", str(work / "dapo-out"),
+                           "--max-steps", "2", "--objective", "grpo",
+                           "--init", str(work / "rft-init"), "--lr", "1e-3",
+                           "--clip", "0.2", "--clip-high", "0.28",
+                           "--kl-beta", "0.05", "--kl-ref", "base")
+    meta = json.loads((work / "dapo-out" / "pasarbench_meta.json").read_text()) if not err else {}
+    check("train_rft.py runs DAPO clip-high + base-anchored K3 KL end to end and records meta",
+          not err and meta.get("clip") == 0.2 and meta.get("clip_high") == 0.28
+          and meta.get("kl_beta") == 0.05 and meta.get("kl_ref") == "base", err or meta)
+
+
 def main() -> int:
     test_split()
     test_family_guard()
@@ -2767,6 +2977,7 @@ def main() -> int:
     test_grpo_curve()
     test_grpo_build()
     test_grpo_train()
+    test_v92_dapo_drgrpo_gigpo()
     test_qwen38_turns()
     test_qwen35_lora()
     test_modal_runner()
