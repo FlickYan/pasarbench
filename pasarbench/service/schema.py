@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from sqlalchemy import (DDL, JSON, BigInteger, Boolean, CheckConstraint, Column, DateTime,
                         Float, ForeignKeyConstraint, Index, Integer, MetaData, String, Table,
-                        Text, event, func)
+                        Text, event, false, func)
 from sqlalchemy.dialects.postgresql import JSONB
 
 # Stable constraint names, so a migration names what it creates the same way on
@@ -154,6 +154,10 @@ customers = Table(
     # customer's world: the lock every write takes is on this row.
     Column("version", Integer, nullable=False, server_default="1"),
     Column("write_seq", BigInteger, nullable=False, server_default="0"),
+    # When her world was erased (v91, erasure.py): her name, email and phone,
+    # her orders' addresses, her cards' last digits and the words tools wrote
+    # in her rows replaced. No conversation is opened for her after.
+    Column("erased_at", DateTime(timezone=True)),
     _pos(),
     CheckConstraint("store_credit_minor >= 0", name="credit_nonnegative"),
     _tenant_fk("customers"),
@@ -389,7 +393,26 @@ WORLD_ORDER = ("users", "sellers", "products", "orders", "order_items", "shipmen
                "payments", "livestream_claims", "refunds", "returns", "escalations",
                "seller_messages", "store_credit_grants", "vouchers")
 # Columns the service adds to a world row, never shown to the tools.
-SERVICE_COLUMNS = frozenset({"tenant_id", "version", "write_seq", "pos"})
+SERVICE_COLUMNS = frozenset({"tenant_id", "version", "write_seq", "pos", "erased_at"})
+
+# A customer's world as it stood when something of hers was erased (v91,
+# erasure.py): every row of hers -- hers, her orders' and theirs, her credit
+# grants and vouchers -- with the service's columns but the tenant, at her
+# write_seq then. Replay starts her there, not from the tenant's starting
+# world: what was erased can no longer be run to rebuild it. One a customer,
+# the latest: a later erasure's replaces it, never an earlier one's.
+world_snapshots = Table(
+    "world_snapshots", metadata,
+    _tenant(),
+    Column("user_id", String(64), primary_key=True),
+    Column("write_seq", BigInteger, nullable=False),
+    Column("why", String(16), nullable=False),
+    Column("rows", Json, nullable=False),
+    Column("taken_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["tenant_id", "user_id"], ["customers.tenant_id", "customers.user_id"],
+                         name="fk_world_snapshots_user_id_customers"),
+    _tenant_fk("world_snapshots"),
+)
 
 # ---------------------------------------------------------------------------
 # Conversations
@@ -437,6 +460,11 @@ conversations = Table(
     # its events, its tool calls' arguments -- the row, its counts and its
     # cost stay, as do its ledger's and its audit log's rows, by id.
     Column("erased_at", DateTime(timezone=True)),
+    # Erased, its text not yet gone (v91): a customer's erasure closes every
+    # conversation of hers in one transaction and erases their text after, a
+    # batch at a time; what it, or a sweep, has yet to reach. Nothing of it is
+    # shown meanwhile: erased_at is set.
+    Column("erasing", Boolean, nullable=False, server_default=false()),
     CheckConstraint("status IN ('open', 'closed')", name="status"),
     ForeignKeyConstraint(["tenant_id", "user_id"], ["customers.tenant_id", "customers.user_id"],
                          name="fk_conversations_user_id_customers"),
@@ -455,6 +483,10 @@ Index("ix_conversations_tenant_user", conversations.c.tenant_id, conversations.c
 Index("ix_conversations_unerased", conversations.c.tenant_id, conversations.c.created_at,
       postgresql_where=conversations.c.erased_at.is_(None),
       sqlite_where=conversations.c.erased_at.is_(None))
+# Those whose text is yet to be erased (v91): rows only between a customer's
+# erasure closing them and a batch reaching them.
+Index("ix_conversations_erasing", conversations.c.tenant_id, conversations.c.user_id,
+      postgresql_where=conversations.c.erasing, sqlite_where=conversations.c.erasing)
 
 # What the model sees, in order: the system prompt, her turns, its replies and
 # tool calls, the tool results.
@@ -641,9 +673,13 @@ outbox = Table(
     _now(),
     Column("delivered_at", DateTime(timezone=True)),
     Column("attempts", Integer, nullable=False, server_default="0"),
+    # The customer a ticket is about (v91): her world's erasure finds her
+    # tickets by it, and replaces what they quote.
+    Column("user_id", String(64)),
     _tenant_fk("outbox"),
 )
 Index("ix_outbox_pending", outbox.c.delivered_at, outbox.c.event_id)
+Index("ix_outbox_tenant_user", outbox.c.tenant_id, outbox.c.user_id)
 
 # ---------------------------------------------------------------------------
 # What the processes of a deployment share (v82, limits.py). UNLOGGED on

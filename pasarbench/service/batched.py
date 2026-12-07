@@ -231,8 +231,9 @@ def _world(held: Any, locked: Any) -> tuple[Any, list[Any], list[Any], Any]:
     o = func.jsonb_array_elements(_p("o_rows", JSONB)).table_valued(
         "value", with_ordinality="n").render_derived(name="tickets")
     made.append(insert(S.outbox).from_select(
-        ["tenant_id", "topic", "payload"],
-        select(_p("w_tenant", String), sql("'escalation.created'", String), o.c.value)
+        ["tenant_id", "user_id", "topic", "payload"],
+        select(_p("w_tenant", String), _p("w_user", String), sql("'escalation.created'", String),
+               o.c.value)
         .select_from(held).join(o, sql("true")).order_by(o.c.n)).cte("ins_outbox"))
     # A row of hers not the version read -- which her write_seq, still the
     # one the call ran on, says cannot be, but for a writer that does not

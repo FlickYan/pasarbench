@@ -129,6 +129,15 @@ What holds it together, and how each claim is checked:
   with turns, she ran 402 of them where she now runs 5. A turn costs the
   statements it did; her refusals still cost the server about 1 ms of CPU
   each ([below](#a-customers-own-limits-v90)).
+- **A customer forgotten, her world too.** Her erasure takes her name,
+  email and phone, her addresses and card digits, and the reasons tools
+  wrote for her — replaced, so that the tools and replay still run — and
+  replay starts her from her world as it was left, where it left her out.
+  Her conversations are closed in one short transaction and their text
+  erased a batch at a time: a customer of 40,000 conversations and 2.5
+  million messages, past a request's bound in v90, is erased with no
+  transaction over 2.4 s. A turn costs the statements it did
+  ([below](#erasing-a-customers-world-v91)).
 
 An independent review of the service before release reported thirteen defects
 — a model's bad arguments could crash a turn, a key could be freed after its
@@ -192,11 +201,21 @@ a missing `rate_limits` failing every turn on a token; a turn whose model
 was withdrawn spending one of hers, on PostgreSQL alone; a tenant's burst
 of 0 refusing its key and letting its customers through; and 40 mutants
 its checks let pass, 37 of them caught now. Each is fixed and tested
-before release (#79).
+before release (#79). The reviews of v91's erasure of her world found a
+batch that was not one — PostgreSQL ran it as a nested loop that took
+them all, a customer of 16,000 conversations past a request's bound and
+every sweep after failing — and, made by its fix, a take that read every
+erasing conversation each batch (97 s of a 120,000-conversation erasure's
+103); a result digest that gave a card's last four digits back in 0.1 s,
+and the digests of calls erased before v91, which still did; a 200 with
+her text still there, behind a sweep's batch; her world erased once,
+though a process before v91 could write it again; tickets naming no one;
+and 19 mutants its checks let pass, each with a check now. Each is fixed
+and tested before release (#80).
 
 ```
 pip install -r requirements-service.txt      # the benchmark itself still needs nothing
-python -m tests.test_service                 # 325 checks on SQLite; PASAR_TEST_POSTGRES_URL, 247 more
+python -m tests.test_service                 # 360 checks on SQLite; PASAR_TEST_POSTGRES_URL, 290 more
 python scripts/service_sweep.py --self-test  # the real-model kit on a stand-in provider: no key
 ```
 
@@ -311,14 +330,16 @@ curl -s localhost:8000/v1/conversations -H "Authorization: Bearer $T" \
 
 **What customers said, erased** (v89). A tenant keeps its conversations' text
 for a period of its own (or the deployment's `PASAR_RETENTION_DAYS`) after
-their last turn, and erases a conversation, or every one of a customer's,
-when asked — with its key, not her token:
+their last turn, and erases a conversation, or every one of a customer's —
+and her world's personal fields (v91) — when asked, with its key, not her
+token:
 
 ```bash
 curl -s -X PUT localhost:8000/v1/retention "${J[@]}" -d '{"days": 90}'
 #  {"days": 90, "deployment_days": null, "effective_days": 90, "sweep_seconds": 3600.0}
 curl -s -X POST localhost:8000/v1/customers/U002/erase "${J[@]}"
-#  {"user_id": "U002", "erased": ["cv_2c8a...", ...]}       a turn running in one: 409, none
+#  {"user_id": "U002", "erased": ["cv_2c8a...", ...], "world": true}
+#                                    a turn running in one: 409, none; opened for her after: 409
 python -m pasarbench.service erase-customer acme U002      # the same, from the shell
 ```
 
@@ -571,8 +592,11 @@ table below); a tampered row found.
   messages, events, tool calls' arguments and errors, the answers kept for
   retries — is erased when its storefront asks, or once its tenant's period
   has passed since its last turn or its closing; its ids, counts, cost and
-  outcomes stay, and so does the ledger. The world's rows stay too: they are
-  what was done, not what was said ([below](#retention-and-erasure-v89)).
+  outcomes stay, and so does the ledger ([below](#retention-and-erasure-v89)).
+  A customer's erasure takes her world's words too — her name, email and
+  phone, her addresses and card digits, the reasons tools wrote — replaced,
+  not deleted, and keeps her world as it was left for replay to start her
+  from ([below](#erasing-a-customers-world-v91)).
 - **SQLite** for one machine and the tests (WAL, foreign keys on, a write
   transaction takes the database's write lock at BEGIN); **PostgreSQL** for
   anything with more than one process.
@@ -671,6 +695,7 @@ runs it:
 | a customer's own token (v88) | a token as a storefront's JWT library signs it taken, and 50 that are not each refused saying why — a signature cut short or of another tenant's key, `alg` none or HS512, `crit`, a kid that is not a string, a part spelled two ways, NaN, times before the epoch or past any, a lifetime past `PASAR_TOKEN_MAX_SECONDS` (at its default and at 600), half a surrogate pair, 4097 characters, each bound at its edge; a revoked key refused once its 30 s are out, a rotated secret, a row moved to another tenant or given another salt; the key derived as it always was (a known answer); her conversations alone — another customer's 404 read, posted to, streamed, closed, listed or paged past, no lease taken or event written —, opened for her on the model and market signed for; the ledger, the audit log and the system prompt 403; a failed provider's words and her model's `base_url` not shown her — in the answer, the stream, the events, the replay under her key, and the answer kept once the database lost it; her Idempotency-Keys apart from another customer's and the storefront's, the storefront's as v87's; her token held to the tenant's rate; only the operator makes or revokes a key; a database that does not answer a 503, not a refused token; one not migrated to 0004 refusing tokens and serving keys, asked once in 30 s; 0004 run again after it was cut off, and over an invalid index; her list by its index on a tenant among others (EXPLAIN); a turn on her token as many statements as on the key; the CLI, which takes no key as an argument; CORS from the origins named alone; the load test's `--customer-tokens`; on both databases. Each check was shown to fail with its defect put back: of 177 mutants, 42 passed the first checks; 35 are caught now, six no check can tell from the code as it is, and one (a warning every 30 s, not every minute) only a clock of the test's own could |
 | retention and erasure (v89) | a conversation erased by the storefront's key — her token 403, another tenant's 404 — and every one of a customer's, all or none (409 while a turn holds one; 66,000 of them in one transaction, past PostgreSQL's 65,535 parameters a statement); what she said in none of its rows — messages, events, tool calls' and actions' arguments, errors and ids, a tool's name the model made up, the answers kept under its keys — nor in SQLite's file; the ledger, the opening's key and the world's rows kept; a turn whose lease expired, erased under it, writing nothing after, nor its key's answer, nor an answer owed while the database did not answer; an answer kept as the erasure runs waiting for it (PostgreSQL) and keeping nothing; a reader past every event told, on SQLite too; a conversation closed as it is erased closed once; the history cache keeping out what its process erased; replay leaving out a customer with an erased write and running the rest; a period set by the API, the tenant's creation and the CLI, within its bounds; a sweep a batch at a time from where the last ended, past a conversation a turn holds, checking its last turn again, run again on a deadlock, counted as each batch commits; the sweeper's first sweep within a minute, and its failures counted and survived; its plans by index on a tenant among others, custom and generic, the tenant's erased years left behind (20 rows in 4 buffers of 20,000) and a tenant with none past its period read in 2; 0005 run again after it was cut off, tagging the answers kept before it in a statement of its own, its indexes partial and built CONCURRENTLY; the settings and the CLI; on both databases. Of 103 mutants of the new code, 38 passed the first checks: 26 have a check now, one would need an erasure held between two statements, the rest make no difference a check can see; of 34 mutants of the reviews' fixes, 30 failed a check, three make no difference, one has a check now |
 | a customer's own limits (v90) | her bucket's names apart — by kind, tenant and customer, a digest past 128 characters of the pair and the boundary between them, every pair of ids of up to 64 characters within 128 —; the settings' bounds (NaN, infinity, a burst not refilled within an hour, more turns at once than an hour's) and their variables; on both databases and both kinds of limit, her bucket taken before the tenant's — her 3rd request refused for her (`scope: customer`), told her rate's wait, taking nothing of the tenant's — and refilled as far as its time moved back, a time ahead waited out; the tenant's bucket keeping a quarter of its burst for its key — customers' tokens 6 of 8, the key the other 2, a token told the storefront's wait and not its rate, the key's refusal remembered told to a token with its reserve's refill (3,000 s, not 1,000) — and a burst of 0 refusing tokens too; her turns, 2 at once, the 3rd 429 told a minute, its lease given back and the key's turn run in it at once, asked again refused with no statement, streamed refused before its stream; a turn on a closed conversation or whose model was withdrawn not counted — given back with the lease on PostgreSQL, one turn and not two —; another customer's turns her own, the key's held to none; her rate or turns at 0, none; on PostgreSQL her turn in her lease's statement, a token's turn as many statements as the key's, two servers sharing her buckets, the read of her wait failing (429, the lease given back, counted), `rate_limits` renamed away (her turns served, counted in the process), a lease statement past its timeout not run again without her bucket; the heartbeat forgetting her buckets an hour unwritten and no sooner; a process's buckets forgotten once refilled, looked over once each time they double. Of 114 mutants of the new code, 40 passed the first checks: 37 are caught now, three make no difference a check could see; each fix's defect put back fails its check |
+| erasing a customer's world (v91) | her world's words replaced and nothing of another's — her name, email, phone and the digits she verifies with, her addresses and card digits, the reasons of her refunds, returns, escalations, seller messages, credit grants and vouchers, a ticket's quoted reason (one a v90 process wrote, naming no one, found by its payload), each tool call's digest (and, by 0006, those erased before it) —; the tools on her erased world (her profile answers `erased`, no answer verifies her); no conversation opened for her after (409), one opening as she is erased closed with the rest, a write of hers in progress holding up neither; batches of at most `CHUNK` conversations and `ROWS` rows, one a sweep holds waited for, a 503 between closing and batches showing nothing and finished by the next erasure, a conversation's or a sweep; her world erased again after a write of hers; replay starting her from her snapshot and running and comparing a write after it, the snapshot never moved back; each conversation counted once; 0006 cut off and run again; 66,000 conversations as the API erases her, 1,000 a batch, each taken by its primary key as sent and as a cached plan has it |
 | a model call's transport | the same request through urllib and httpx side by side — the body byte for byte, the key, the content type, the user agent — the same answer, three calls over one connection kept alive; the same failures (a 503 and a 400 word for word, retried and not; a timeout, a refused connection); a redirect followed nowhere, the key never reaching the host it names |
 | the profiler | against threads whose CPU is known: a long call charged 0.392 s of its 0.400, short bursts between waits 0.165 of 0.166, a thread waiting throughout nothing, and the stacks' sum the process's CPU; the endpoint is the operator's, runs one at a time (409), ends on DELETE; the CLI's summary and folded stacks |
 | schema | migration to head equals `schema.py`, 0003's shared tables included; down and up again; 0002 on a database that has tenants: each gets its sequence after its counter, and down again the counter takes the last value back |
@@ -2142,11 +2167,13 @@ What it does not do:
   wrote there — a refund's reason, a message to a seller — which the outbox's
   tickets copy. They are the storefront's records of what was done, which the
   tools read and replay compares; erasing them is a change to her world, not
-  to a conversation (the roadmap's item 1).
+  to a conversation. v91 erases them with the customer
+  ([below](#erasing-a-customers-world-v91)).
 - **Replay thins with retention**: a customer drops out of it once a
   conversation of hers with a write is erased — with a period, in time, most
   of a tenant's customers. Replaying the rest from where an erased one left
-  her world needs that world kept, which it is not.
+  her world needs that world kept, which it is not (v91 keeps it, and starts
+  her from it: [below](#erasing-a-customers-world-v91)).
 - **What a provider was sent is the provider's**, and another process's
   history cache keeps an erased conversation's messages until they are
   evicted (`PASAR_HISTORY_CACHE_MB`) or it restarts — never shown, as the
@@ -2173,11 +2200,15 @@ What it does not do:
   customer of 60,000 conversations and 1.2 million messages was past it in
   the review — 503 after 10 s, nothing erased, and for a second after, the
   process refused others' requests, as it does when the database does not
-  answer. The CLI's `erase-customer` has no bound (the roadmap's item 1).
+  answer. The CLI's `erase-customer` has no bound. v91 closes hers in one
+  short transaction and erases their text a batch at a time, each bounded
+  ([below](#erasing-a-customers-world-v91)).
 - **Each tool call's result digest stays** (16 hex digits of a SHA-256): it is
   what replay compared, and a guess at a short result could be checked
-  against it. So does the ledger's `served_model`, the model's name as its
-  provider reported it.
+  against it — v91's review recovered a card's last four digits from one
+  in 0.1 s, and v91 erases it ([below](#erasing-a-customers-world-v91)). So
+  does the ledger's `served_model`, the model's name as its provider
+  reported it.
 - **The deployment's period is a default, not a cap**: a tenant may set a
   longer one, up to ten years. Each process reads `PASAR_RETENTION_DAYS` from
   its own environment — set it the same on all.
@@ -2335,7 +2366,7 @@ What it does not do:
   can open conversation after conversation: 60 turns an hour can cost the
   storefront $30 of its day's budget. A budget of hers in money would read
   her ledger, or write a counter of hers, on every turn (the roadmap's item
-  7).
+  6).
 - **One setting for the deployment**, as the tenant's rate is, not a
   storefront's own; the key's quarter is fixed. `PASAR_CUSTOMER_RATE=0`
   turns her requests' limit off and the key's quarter with it: tokens are
@@ -2344,7 +2375,7 @@ What it does not do:
   authentication and its answer — about 1 ms of CPU each in the flood
   above, where a turn cost 11. A body is read and parsed before the caller
   is known, with no cap on its size (as since v75: 19 MiB read, then 401, in
-  76 ms, in the review; the roadmap's item 8). A limit in front of the
+  76 ms, in the review; the roadmap's item 7). A limit in front of the
   service (a proxy, a CDN) is what keeps a flood from reaching it.
 - **Opening a conversation is a request**, no more: 2 a second is 7,200 of
   them an hour, each a row.
@@ -2357,6 +2388,197 @@ that fails is looked for again each time (measured above). And
 `run_tests.sh` runs the repository's own `.venv` when there is one: a
 `python3.12` on the path without the service's requirements had skipped its
 suite whole, and said so only in a line of the output.
+
+### Erasing a customer's world (v91)
+
+Through v90 a customer's erasure took what she said and left what was done:
+her customer row — her name, email, phone and the digits she verifies with —
+her orders' addresses, her cards' last digits, and the reasons and messages
+tools wrote for her (a refund's reason, a note to a seller), which the
+outbox's tickets quote. Replay left out every customer one of whose writes
+had been erased, and with a retention period that came to most of a tenant's
+customers in time. And a customer's erasure was one transaction, which a
+request is given `PASAR_DB_TIMEOUT` for: one of 40,000 conversations with
+2.5 million messages was past it — 503 after 10 s, nothing erased.
+
+v91 erases her world too, keeps it for replay as it was left, and takes the
+bound off (`erasure.py`, migration 0006):
+
+1. **Her world, replaced, not deleted.** Her name, email and phone become
+   `erased`; the digits `verify_identity` checks become a space, which no
+   answer equals (it strips what it is given); her orders' shipping
+   addresses `erased`, her payments' card digits none, and the reason or
+   message of each refund, return, escalation, seller message, credit grant
+   and voucher of hers `erased`, as is a ticket's quoted reason in the
+   outbox — which now names its customer: 0006 tags the tickets before it,
+   and one a v90 process writes during a rolling upgrade, naming none, her
+   erasure finds by its payload and tags. Ids, amounts, statuses, dates,
+   tracking numbers, her country, language, tier and store credit stay: the
+   tools compute with them, and they are what was done. Her row's version and
+   `write_seq` advance, so no slice kept of her is used again; `erased_at` is
+   set, and no conversation is opened for her after (409
+   `customer-erased`). The tools read her as any customer: her profile
+   answers, with `erased` where her name was.
+2. **One short transaction, then batches.** Her row is locked, every
+   conversation of hers closed and marked erased and `erasing`, the answers
+   kept under their keys deleted and her world erased — all or none, 409
+   while a turn holds one of hers. Then their text, a batch a transaction —
+   at most a thousand conversations (`CHUNK`), and at most 20,000 messages,
+   tool calls and actions by their counters (`ROWS`), at least one
+   conversation — each bounded as a request is; a batch is chosen and
+   locked in a statement of its own, and taken by its ids alone (#80: as
+   one statement, or with its rows' mark looked at again, PostgreSQL's
+   plans read far more than a batch). A batch of hers a sweep holds is
+   waited for, not passed over, so that a 200 means none is left. A batch
+   that fails leaves the rest marked: nothing of them is shown meanwhile
+   (no messages, no events, no arguments), the erasing process's history
+   cache forgot them as they were closed, and the erasure asked again —
+   which answers them — a conversation's own erasure, or any process's
+   next sweep finishes them. Erased again, her world is erased again if anything
+   of hers was written since (a process before v91 can, in a rolling
+   upgrade).
+3. **An opening and her erasure wait for each other**, and her writes wait
+   for neither more than before. An opening reads her row `FOR KEY SHARE` —
+   the lock its foreign key's check takes anyway — and her erasure locks it
+   `FOR UPDATE`, the one lock that conflicts with it: an opening under way
+   holds the erasure up and its conversation is closed with the rest; one
+   after waits, and is refused. Her writes still lock `FOR NO KEY UPDATE`
+   (#75): a write in progress does not hold up an opening of hers.
+4. **A tool call's result digest goes too.** v89 kept it — what replay
+   compared — and documented that a guess at a short result could be
+   checked against it: the review recovered a customer's card's last four
+   digits from a `get_payment` digest in 0.1 s, the rest of that answer
+   being kept. Replay runs no erased call, and nothing else reads it: an
+   erased call's digest is empty, whether a request, her erasure or a sweep
+   erased it — and 0006 empties those of the conversations erased before
+   it.
+5. **Replay starts her from where she was left.** An erasure that takes a
+   write of hers — her world's, a conversation's, a sweep's batch — keeps her
+   world as it stands in `world_snapshots` (one row a customer, the latest),
+   when no snapshot of hers already covers the write. Replay seeds the
+   tenant's start, puts each such customer's rows from her snapshot, and
+   runs the calls that read that state or a later one: a write of hers after
+   the snapshot is run and compared. A snapshot is taken again only for an
+   erased write it does not cover — a sweep's every batch meeting the same
+   customers took 991 of them for 16 customers where 16 do. A customer
+   with an erased write past her snapshot — erased by a process before
+   v91 — is left out, as before.
+
+Measured on the same machine — an Apple M5, PostgreSQL 16.15 —
+2026-12-07, on the mock model: v90 and v91 alternating, every run from an
+empty database. The training job of v90's measurements had ended (a turn
+cost the server 2.3 ms at one client, where there it cost 12.0); the
+machine was in use, by its owner's editor and browser. Three runs each of
+2,000 turns at one client, and nine at sixteen (three, then six more: the
+first three of v91's held the two slowest runs of either version), two
+with the database 1 ms further off (600 and 2,000 turns); median, and the
+range:
+
+| PostgreSQL, one process | v90 | v91 |
+|---|---|---|
+| 1 client: turns a second | 201.4 (200.5–208.9) | 201.7 (200.5–202.4) |
+| … the server's CPU a turn (ms) | 2.30 (2.30–2.40) | 2.30 (2.30–2.30) |
+| … a turn, p50 / p95 / p99 (ms) | 4.5 / 6.3 / 7.0 | 4.6 / 6.2 / 6.9 |
+| 16 clients: turns a second | 393.9 (380.0–398.3) | 387.4 (350.6–409.1) |
+| … the server's CPU a turn (ms) | 3.30 (3.20–3.40) | 3.30 (3.10–3.40) |
+| … a turn, p50 / p95 / p99 (ms) | 37.0 / 49.7 / 62.1 | 37.9 / 50.3 / 59.2 |
+| further off, 1 client: turns a second | 35.2 (35.1–35.3) | 34.9 (34.5–35.3) |
+| … the server's CPU a turn (ms) | 6.95 (6.90–7.00) | 7.15 (7.00–7.30) |
+| … a turn, p50 / p95 / p99 (ms) | 24.5 / 38.1 / 44.5 | 24.9 / 37.0 / 44.6 |
+| further off, 16 clients: turns a second | 425.2 (423.8–426.7) | 412.1 (398.0–426.2) |
+| … the server's CPU a turn (ms) | 3.00 (3.00–3.00) | 3.05 (3.00–3.10) |
+| … a turn, p50 / p95 / p99 (ms) | 33.8 / 43.9 / 57.0 | 34.1 / 50.4 / 65.7 |
+| a turn's statements, 1 and 16 clients (further off) | 10.7, 10.8 (11.1, 10.8) | 10.7, 10.8 (11.1, 10.8) |
+| conversations' updates that were HOT, 1 and 16 clients (further off) | 100.0%, 99.3% (94.5%, 88.6%) | 100.0%, 99.0% (93.9%, 88.3%) |
+
+A customer erased as the API erases her — a request's bound,
+`PASAR_DB_TIMEOUT`, 10 s — on three customers whose rows are written by
+SQL, the same for both versions: 60,000 conversations of 20 short messages
+and 3 events each; 20,000 and 40,000 of 63 messages, 73 events and 21 tool
+calls each (as the load test's conversations have them), each conversation
+with a kept answer. Two runs each, alternating, the database copied from
+its template as files and checkpointed before each:
+
+| a customer erased (10 s a transaction) | v90 | v91 |
+|---|---|---|
+| 60,000 conversations, 1.2 million messages | past it after 10.1 s, nothing erased (both runs) | 5.7, 11.9 s: closed in 0.7, 3.3 s; 67 batches, the longest 0.40, 0.35 s |
+| 20,000 conversations, 1.26 million messages | past it after 10.2 s, nothing erased | 24.2, 30.2 s: closed in 1.1, 1.0 s; 66 batches, the longest 1.0, 1.5 s |
+| 40,000 conversations, 2.52 million messages | past it after 10.1–10.2 s, nothing erased | 59.2, 73.9 s: closed in 1.0, 2.4 s; 131 batches, the longest 1.0, 2.2 s |
+
+Before v91 was built, on the machine when it was quieter, v90 erased the
+first in 3.3–3.5 s and the second in 6.3–7.0 s, and the third not within
+its bound (28.8–101.9 s with none); on the machine as it was for these
+runs, none of the three within it.
+
+A sweep alone — 30 days — of v89's backlog, rebuilt by v90's load test (16
+clients, a key on every turn) and aged 60 days: 20,672 conversations, 1.29
+million messages, 428,570 tool calls, 102,000 of them writes by 16
+customers; then the tenant replayed. Three runs each, alternating, twice:
+the database copied from its template through the WAL (PostgreSQL's
+default), then as files and checkpointed first:
+
+| a sweep, and replay after it | v90 | v91 |
+|---|---|---|
+| conversations erased a second, copied through the WAL | 814 (516–1,138) | 597 (349–626) |
+| … copied as files, checkpointed first | 373 (309–410) | 422 (334–519) |
+| snapshots kept | — | 16 |
+| replay: customers left out, started from a snapshot | 16, — | 0, 16 |
+| … their world as replay leaves it, the database's | — | yes |
+
+The two sets disagree, and the rate fell run by run in both versions in
+both sets: a sweep deletes 2.8 million rows, and what each run found the
+machine doing moved its rate more than the version did.
+Its statements, profiled (`pg_stat_statements`, a sweep each, v91, v90,
+v91): v90's, each the same number of times, and one more a batch — which
+of the batch's writers no snapshot covers — 2.8 and 3.4 s of v91's 54 and
+65 s of statements (413 batches, none of them finding a writer after the
+first few); v90's took 58 s. And 16 snapshots, 0.01 s.
+
+What it says:
+
+- **A turn costs what it did**: the same statements, the server's CPU and
+  the latencies within each other's ranges at every load. At sixteen
+  clients v91's first three runs held the two slowest of either version;
+  the six more each made after had none. Conversations' updates were HOT
+  0.3 to 0.6 points less often: its row is a column wider, and the
+  indexes added are on columns a turn does not write.
+- **A customer of any size is erased, each transaction within a request's
+  bound**: on this machine v90 erased none of the three within its 10 s;
+  v91 erased all, its longest transaction 3.3 s (a closing of 60,000
+  conversations). The request lasts as long as its batches: a minute and
+  more for 2.5 million messages. Each transaction is bounded; the request
+  is not.
+- **A sweep costs what it did, and one statement a batch more**, about a
+  twentieth of its statements' time here; the rate it erased at was the
+  machine's, within each set of runs as much as between versions.
+- **Replay covers what it left out**: the 16 customers whose writes the
+  sweep erased were left out by v90's replay; v91's starts them from their
+  snapshots, and their world as it leaves it is the database's.
+
+What it does not do:
+
+- **Ids, amounts and dates stay**, and so do tracking numbers, her country,
+  language, tier, joining date and store credit: what was done, which the
+  tools and replay need. An id is kept as the storefront gave it: one that
+  is an email address stays one.
+- **Replay does not check the calls before a snapshot**: it starts her from
+  the snapshot, which it takes as given.
+- **A customer erased before v91 has no snapshot**, and replay leaves her
+  out as v90 did.
+- **Another process's caches** keep her old rows (its slice cache) and her
+  conversations' messages (its history cache) until they are evicted or it
+  restarts — never used again: her `write_seq` moved and her conversations
+  are closed. The erasing process forgets both.
+- **Her closing is one statement over all hers**: 60,000 conversations
+  closed in 0.7–3.3 s above. A customer of some hundreds of thousands
+  would be past a request's bound in it (not measured); the CLI's
+  `erase-customer` has none.
+- **Erased from the tables, not at once from the disk**, as v89 says.
+- **A process before v91 does not know `erased_at` or `erasing`**: it
+  erases a customer as v90 did (no world), opens a conversation for one
+  erased, and shows the text of a conversation closed for erasure that a
+  batch has not reached. In a rolling upgrade, erase customers once every
+  process is v91.
 
 ### With a real model
 
@@ -2474,7 +2696,9 @@ first, the storefront signing with it, then the old one revoked); `gc`
 daily for expired Idempotency-Keys (and, with no process sweeping, for the
 conversations past their tenant's retention: v89); `erase-customer` when a
 storefront's customer asks to be forgotten and its backend cannot call the
-API; `replay <tenant>` after a deploy that
+API — in an upgrade to v91, once every process runs it (a v90 process
+erases no world, and shows an `erasing` conversation's text); `replay
+<tenant>` after a deploy that
 touches the tools or the policy, and after anything touches the database by
 hand; the outbox relay acknowledges what it delivered. Back up PostgreSQL as
 usual; the world, the conversations and the ledger are all in it.
@@ -2554,47 +2778,38 @@ without a thread (v81), one limit for the deployment (v82), a database that
 goes silent answered for (v83), one statement a step (v84), fewer reads
 a turn (v85), one statement a write (v86), tokens streamed from the
 provider (v87), a customer's own token (v88), retention and erasure
-(v89), and a customer's own limits (v90; all above).
+(v89), a customer's own limits (v90), and erasing a customer's world
+(v91; all above).
 
-1. **Erasing a customer's world.** Erasure takes what was said and leaves
-   what was done (v89): her customer row, her orders' addresses, the reasons
-   tools wrote and the outbox's tickets stay, and replay leaves out a
-   customer one of whose writes was erased. Replacing her world's personal
-   fields with placeholders the tools and replay both accept, and replaying
-   from a snapshot of the world rather than its start, would let both go.
-   And a customer is erased in one transaction, which a request is given
-   `PASAR_DB_TIMEOUT` for: one of tens of thousands of conversations is the
-   CLI's (v89). Closing hers in one short transaction and erasing their text
-   after, a batch at a time, would take that bound off.
-2. **An outbox relay** that delivers tickets to a helpdesk with retries, rather
+1. **An outbox relay** that delivers tickets to a helpdesk with retries, rather
    than an endpoint a relay polls.
-3. **Prompt caching per conversation on providers that support a key**, and the
+2. **Prompt caching per conversation on providers that support a key**, and the
    policy's preload/JIT choice per tenant — both measured in the benchmark,
    neither wired here.
-4. **Prices by the hour.** DeepSeek's page has a peak and an off-peak rate
+3. **Prices by the hour.** DeepSeek's page has a peak and an off-peak rate
    (RUNBOOK 1y ran at the second); the price book holds one rate a model and a
    date, the peak, so a conversation run off-peak is charged above its bill.
    1z's figures are at the peak rate, whatever hour they ran in.
-5. **A share that follows the load.** A process's share of a provider's
+4. **A share that follows the load.** A process's share of a provider's
    limit is fixed by how many processes there are, not by their turns (v82):
    with clients spread unevenly, one process's turns wait for slots another
    leaves idle. Slots leased from the database and renewed with the heartbeat
    would let a busy process borrow them, at a statement a lease.
-6. **A stream read in fewer pieces.** A streamed call reads every piece its
+5. **A stream read in fewer pieces.** A streamed call reads every piece its
    provider sends as it comes (v87): at 64 streams of a piece every 5 ms, one
    process answered 69 turns a second where it answered 115 not streaming.
    Reading a stream once a frame interval after its first text, or streaming
    only so many calls at once, would read fewer times; each costs a step up
    to that interval, or some customers their early text.
-7. **A customer's budget in money.** Her limits count requests and turns
+6. **A customer's budget in money.** Her limits count requests and turns
    (v90): 60 turns an hour, each up to a conversation's $0.50, can cost her
    storefront $30 of its day. Her spend, kept as the tenant's day is, would
    bound it — at a read of her ledger, or a counter of hers, a turn.
-8. **A request's body bounded before it is read.** A request's body is read
+7. **A request's body bounded before it is read.** A request's body is read
    and parsed before its caller is known, and has no cap: 19 MiB were read
    before a 401 (v90's review). A cap, and authentication before the body,
    would make a refusal cost what its headers cost.
-9. **Tokens the service could not sign.** A customer's token is HS256 with a
+8. **Tokens the service could not sign.** A customer's token is HS256 with a
    key the service derives (v88): whoever holds `PASAR_TOKEN_SECRET` can sign
    any customer's. Ed25519 or ES256, the storefront keeping the private half,
    would leave the service only the public one — at a dependency

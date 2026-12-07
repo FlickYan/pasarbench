@@ -3536,6 +3536,131 @@ the rerun, where it took 2.0 quiet) and all three reviews' first runs of the
 suite, and one of this version's, failed in it. It runs with no bound now,
 as the CLI's erasure does; the check is that every conversation is erased.
 
+## 80. A batch that took them all
+
+**What happened.** v91 erases a customer's conversations in one short
+transaction that closes them and marks them `erasing`, and then a batch at
+a time — a thousand conversations a transaction, so that no request's
+transaction holds tens of thousands, as v89's did. Each batch was one
+statement: `UPDATE conversations SET erasing = false WHERE conversation_id
+IN (SELECT ... WHERE erasing LIMIT 1000 FOR UPDATE SKIP LOCKED) RETURNING`.
+The tests passed on both databases, the plan test found it read by its
+index, and a customer of 66,000 conversations was erased. Two of the
+reviews found the batch was not one: on statistics taken while none of
+hers was `erasing` — a deployment's, since a conversation is `erasing`
+only between her closing and its batch — PostgreSQL planned it as a nested
+loop that ran the subquery again for every row it updated; each run passed
+over the rows already taken and locked the next, and the LIMIT was never
+reached. A customer of 3,001 conversations went in one batch of 3,001; one
+of 16,001 ran past the statement timeout (8 s): 503, all of them left
+`erasing` — and every retention sweep after failed in turn, for every
+tenant, as a sweep first finishes what an erasure left. The plan test had
+analyzed with ten conversations `erasing`, which plans otherwise, and
+looked only for the index's name, which the bad plan used too; the 66,000
+counted what was erased, not the batches it took.
+
+**Fix.** A batch is chosen and locked in a statement of its own — `SELECT
+... LIMIT ... FOR UPDATE [SKIP LOCKED]` — and taken by id in the next. With
+each conversation chosen comes its size by its counters (messages, tool
+calls and actions), and a batch is also bounded at 20,000 of them, at
+least one conversation: a thousand conversations of a thousand messages
+each, the correctness review found, were past a request's bound in one
+batch, and the watchdog then marked the database silent for the process's
+other requests. The 66,000 check now runs on statistics analyzed before
+her closing and counts the batches: 66, none over a thousand. Put back,
+the one statement fails it (past the statement timeout).
+
+**What else the reviews found**, each reproduced, fixed and tested before
+release:
+
+- **A digest gave back what was erased** (privacy review). An erased tool
+  call kept its result's digest, which v89 documented as checkable against
+  a guess. With the rest of a `get_payment` answer kept, 10,000 guesses
+  gave a customer's card's last four digits back in 0.1 s — the digits v91
+  erases. Replay runs no erased call; an erased call's digest is empty now.
+- **A 200 with her text still there** (privacy and correctness reviews): a
+  request's batches passed over a batch of hers a sweep held (SKIP
+  LOCKED), and answered; had that batch rolled back, her text stayed until
+  the next sweep, an hour on. A request waits for it now.
+- **Her world erased once** (all three): asked again, a customer already
+  erased was not — and in a rolling upgrade a v90 process, which does not
+  know she is erased, opens her conversations and its tools write her words
+  again. Her world is erased again if anything of hers was written since.
+- **Tickets a v90 process writes name no customer**, and her erasure did
+  not reach them (privacy review; found writing the documentation too):
+  they are found by their payload now, erased and tagged.
+- **A conversation's erasure answered "already erased"** for one her
+  erasure had closed and not reached; it erases it now.
+- **The erasing process kept her messages in its history cache** when a
+  batch failed: it was told only once every batch had succeeded. It is told
+  as they are closed.
+
+**The second review**, of the fixes, found three of them wanting:
+
+- **The batch's take read every batch's rows.** Taken by id, the take
+  kept `AND erasing` — redundant, the rows locked by the statement that
+  chose them — and on the same statistics PostgreSQL planned it by the
+  partial index of every erasing conversation, with no condition on it:
+  read whole for each batch. 120,000 conversations took 103 s, 97 of them
+  in that statement (47 of its 120 runs past a second); by id alone, 5.8 s.
+  The 66,000 check had passed at 36 to 58 s a run: it checked the erasure
+  finished, not how long it took, and nobody read the time it printed. A
+  check now EXPLAINs the take before her first batch, as sent and as a
+  cached plan has it, and wants the primary key.
+- **The digests erased before v91 stayed.** Her erasure in v91 finds no
+  conversation of hers to close when v89's or v90's erased them all, and
+  passed their calls by: with her world's card digits now erased, the
+  digest of a `get_payment` call before still gave them back, in 0.02 s.
+  0006 empties them, in a statement of its own.
+- **The ids already taken were looked for in a list**: 120,000
+  conversations, 38.6 s where a set took 5.9.
+- **The erased conversations' count**: a conversation another eraser took
+  between her closing and her batches was counted twice, and a sweep's
+  finishing of a customer's erasure counted as retention. Each is counted
+  once now, by whichever erases its text, and a sweep's finishing as the
+  storefront's request.
+
+Each fix's defect put back in a copy of the code — the take's condition,
+0006 without the digests (on each database), the count by what was
+closed, a sweep's finishing as retention or as nothing — six mutants, a
+check failed for each.
+
+It held otherwise: two erasures of the same customer, a sweep and a
+conversation's erasure at once, seven rounds of them on 2,000 and 3,000
+conversations — none left `erasing`, one `conversation.erased` each, no
+text, and 19 deadlocks of the kind documented, each run again.
+
+**The mutation review** made 118 mutants; 32 passed every check. One was
+the fix above; twelve make no difference a check could see (a version not
+advanced where her write_seq is, which every write is gated on; a float
+not converted where no table has one); nineteen were gaps, each with a
+check now — a refund's, a return's, a credit grant's or a voucher's reason
+not erased (the test's customer had none), only the first chunk of her
+orders, a snapshot's upsert unconditional, the closing not run again on a
+deadlock, a call before a snapshot run by replay, 0006's `erasing` without
+the database's default.
+
+**What else went wrong building it.**
+
+- **An opening that waited for every write.** An opening must wait for an
+  erasure of hers under way, or it could commit a conversation after the
+  erasure closed hers. It was first written reading her row `FOR SHARE` —
+  which conflicts with her writes' `FOR NO KEY UPDATE` too: #75's check,
+  that a write of hers in progress does not hold an opening up, failed in
+  the full suite (503 after 8 s). The opening reads it `FOR KEY SHARE`, the
+  lock its foreign key takes anyway, and the erasure takes `FOR UPDATE` —
+  the one lock that conflicts with it, and the one #75 took off her writes:
+  taken once an erasure, its deadlocks are retried.
+- **A sweep that snapshotted every customer it met**, every batch: 991
+  snapshots of 16 customers on a backlog, where 16 do. A first trial
+  measured the sweep at half v90's rate, and the comment written with the
+  fix said so; profiled, the snapshots took 0.8 s of a minute — the half
+  was the machine, busy with the reviews. The comment says what was
+  measured now.
+- **The test's own reading.** The check of the tools on her erased world
+  read a profile's fields where the tool nests them under `user`, and took
+  `verify_identity`'s `ok` — the call worked — for whether it verified her.
+
 ## What this list is for
 
 Two things.

@@ -123,6 +123,17 @@ _cv, _m, _e = S.conversations, S.messages, S.events
 _HERS = _cv.c.user_id == func.coalesce(bindparam("who"), _cv.c.user_id)
 _Q_CONVERSATION = select(_cv).where(_cv.c.conversation_id == bindparam("cid"),
                                     _cv.c.tenant_id == bindparam("tenant"), _HERS)
+# The customer a conversation is opened for, FOR KEY SHARE (v91) -- the lock
+# the conversation's foreign key takes anyway: it waits for an erasure of
+# hers under way, which holds her row FOR UPDATE, and then reads her erased;
+# an erasure after waits for it, and closes what it opened. A write of hers
+# (FOR NO KEY UPDATE) holds it up no more than the foreign key's check did
+# (WHAT_FAILED #75).
+_cu = S.customers
+_Q_CUSTOMER = select(_cu.c.country, _cu.c.erased_at).where(
+    _cu.c.tenant_id == bindparam("tenant"),
+    _cu.c.user_id == bindparam("user")).with_for_update(read=True, key_share=True)
+ERASED_EVENT = "conversation.erased"    # the event an erased conversation keeps (erasure.py)
 _Q_DAILY = select(S.tenants.c.daily_budget_picousd).where(
     S.tenants.c.tenant_id == bindparam("tenant"))
 # The lease, and with it the tenant's daily budget -- one round trip (v84).
@@ -553,11 +564,13 @@ class Runtime:
                         raise E.BadRequest(f"model {name!r} has no row in the price book: "
                                            f"a conversation is never run on a model it "
                                            f"cannot charge for")
-                    cu = S.customers
-                    cust = conn.execute(select(cu.c.country).where(cu.c.tenant_id == tenant_id,
-                                                                   cu.c.user_id == user_id)).first()
+                    cust = conn.execute(_Q_CUSTOMER, {"tenant": tenant_id,
+                                                      "user": user_id}).first()
                     if cust is None:
                         raise E.NotFound(f"no customer {user_id!r}")
+                    if cust.erased_at is not None:
+                        raise E.CustomerErased(f"customer {user_id!r} has been erased: no "
+                                               f"conversation is opened for her")
                     if her_country and market not in (None, cust.country):
                         raise E.Forbidden(f"the market is her own country, {cust.country!r}: "
                                           f"her token names no other")
@@ -618,9 +631,12 @@ class Runtime:
 
     def messages(self, tenant_id: str, cid: str, include_system: bool = False,
                  who: str | None = None) -> list[dict]:
+        """Its transcript -- none once it is erased, whether or not a batch
+        has reached its text (v91)."""
         m = S.messages
         with self.engine.connect() as conn:
-            self._conversation(conn, tenant_id, cid, who)
+            if self._conversation(conn, tenant_id, cid, who).erased_at is not None:
+                return []
             rows = conn.execute(select(m).where(m.c.conversation_id == cid).order_by(m.c.seq))
             out = []
             for r in rows:
@@ -641,19 +657,27 @@ class Runtime:
                who: str | None = None) -> list[dict]:
         e = S.events
         with self.engine.connect() as conn:
-            self._conversation(conn, tenant_id, cid, who)
-            rows = conn.execute(select(e).where(e.c.conversation_id == cid, e.c.event_id > after)
-                                .order_by(e.c.event_id).limit(limit))
+            q = select(e).where(e.c.conversation_id == cid, e.c.event_id > after)
+            if self._conversation(conn, tenant_id, cid, who).erased_at is not None:
+                # Erased: its conversation.erased alone, before a batch has
+                # reached the others as after (v91).
+                q = q.where(e.c.type == ERASED_EVENT)
+            rows = conn.execute(q.order_by(e.c.event_id).limit(limit))
             return [{"id": int(r.event_id), "type": r.type, "turn": r.turn, "data": r.payload,
                      "at": iso(r.created_at)} for r in rows]
 
     def tool_calls(self, tenant_id: str, cid: str) -> list[dict]:
         t = S.tool_calls
         with self.engine.connect() as conn:
-            self._conversation(conn, tenant_id, cid)
+            erased = self._conversation(conn, tenant_id, cid).erased_at is not None
             rows = conn.execute(select(t).where(t.c.conversation_id == cid).order_by(t.c.seq))
-            return [{"seq": r.seq, "turn": r.turn, "step": r.step, "tool": r.tool,
-                     "args": r.args, "ok": r.ok, "error": r.error, "is_write": r.is_write,
+            # Erased: as its erasure leaves them, before a batch has reached
+            # them as after (v91).
+            return [{"seq": r.seq, "turn": r.turn, "step": r.step,
+                     "tool": r.tool if not erased or r.dispatched or r.tool in TOOL_NAMES
+                     else "unknown",
+                     "args": None if erased else r.args, "ok": r.ok,
+                     "error": None if erased else r.error, "is_write": r.is_write,
                      "dispatched": r.dispatched, "world_seq": r.world_seq,
                      "customer_seq": r.customer_seq, "allocated_ids": r.allocated_ids,
                      "attempts": r.attempts, "latency_ms": r.latency_ms} for r in rows]

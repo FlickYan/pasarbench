@@ -18,10 +18,12 @@
     python -m pasarbench.service retention acme [DAYS|default]
                                  how long what its customers say is kept (v89): shown,
                                  or set (default: PASAR_RETENTION_DAYS)
-    python -m pasarbench.service erase-customer acme U002  every conversation of hers erased
+    python -m pasarbench.service erase-customer acme U002  every conversation of hers, and her
+                                 world, erased (v91)
     python -m pasarbench.service erase-conversation acme cv_...
     python -m pasarbench.service gc                      conversations past their tenant's
-                                 retention erased (v89), expired Idempotency-Keys forgotten
+                                 retention erased (v89), and what an erasure left to erase
+                                 (v91); expired Idempotency-Keys forgotten
     python -m pasarbench.service nodes                   the processes serving on this database,
                                  which are counted, and the breakers open (v82)
     python -m pasarbench.service profile p.json [--turns N] [--folded p.folded]
@@ -111,7 +113,8 @@ def main(argv: list[str] | None = None) -> int:
                                           "(v89): shown, or set")
     rp.add_argument("tenant_id")
     rp.add_argument("days", nargs="?", help="1 to 3650, or default (PASAR_RETENTION_DAYS)")
-    ec = sub.add_parser("erase-customer", help="every conversation of a customer's, erased")
+    ec = sub.add_parser("erase-customer", help="every conversation of a customer's, and her "
+                                                "world, erased")
     ec.add_argument("tenant_id")
     ec.add_argument("user_id")
     ev = sub.add_parser("erase-conversation", help="a conversation's text, erased")
@@ -274,12 +277,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "erase-customer":
             from .erasure import erase_customer
             from .store import deadline
-            # An operator's: as long as it takes -- a customer of tens of
-            # thousands of conversations is more than PASAR_DB_TIMEOUT
-            # allows the API's one transaction.
+            # An operator's: as long as it takes. The API's is bounded by
+            # transaction, each a batch of hers (v91); this, not at all.
             with deadline(None):
-                cids = erase_customer(engine, args.tenant_id, args.user_id)
+                done = erase_customer(engine, args.tenant_id, args.user_id)
+            cids = done.conversations
             print(f"{len(cids)} conversations erased" + (f": {', '.join(cids)}" if cids else ""))
+            print("her world erased" if done.world else "her world was already erased")
         elif args.cmd == "erase-conversation":
             from .erasure import erase_conversation
             from .store import deadline

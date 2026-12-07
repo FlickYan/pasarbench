@@ -26,12 +26,19 @@ or a write was made without the customer's lock -- which is how the tests show
 that it is load-bearing.
 
 An erased conversation (v89, erasure.py) has no arguments left to run its
-calls with. Its reads are not run; and a customer one of whose writes was
-erased is left out -- none of her calls is run, and her rows (hers, her
-orders', and theirs) are compared on neither side: her world from its start
-can no longer be rebuilt. The report counts both (erased). With a retention
-period, a tenant's customers drop out of replay as their first conversation
-with a write is erased.
+calls with, and its reads are not run. A write of hers erased, her world
+from its start can no longer be rebuilt -- so an erasure that takes one
+keeps her world as it stands, at her write_seq, in world_snapshots (v91),
+and replay starts her there: her rows in the starting world replaced by the
+snapshot's, then every call of hers that read its state or a later one run,
+in order, and her rows compared as anyone's. Her calls before it are not
+run (the report counts them, erased.calls_before_snapshots): replay checks
+her world from the snapshot on, and takes the snapshot as given.
+
+A customer with an erased write after her snapshot -- or with none: erased
+by a v90 process, before 0006, or by one during a rolling upgrade -- is left
+out, as v89 left her: none of her calls run, and her rows (hers, her
+orders', and theirs) compared on neither side.
 """
 
 from __future__ import annotations
@@ -47,8 +54,8 @@ from sqlalchemy import Engine, select
 
 from ..db import Action
 from . import schema as S
-from .store import (StoreError, create_all, deadline, make_engine, run_tool, seed_tenant,
-                    tenant_world, transaction, world_tables)
+from .store import (StoreError, create_all, deadline, make_engine, put_her_rows, run_tool,
+                    seed_tenant, tenant_world, transaction, world_tables)
 
 
 def _norm(x: Any) -> Any:
@@ -96,18 +103,33 @@ def replay_tenant(engine: Engine, tenant_id: str) -> dict[str, Any]:
             logs[r.conversation_id].append((r.call_seq, Action(
                 tool=r.tool, args=dict(r.args or {}), ok=bool(r.ok), error=r.error,
                 denied=bool(r.denied))))
+        ws = S.world_snapshots
+        snapshots = {r.user_id: r for r in conn.execute(
+            select(ws.c.user_id, ws.c.write_seq, ws.c.rows).where(ws.c.tenant_id == tenant_id))}
         live = tenant_world(conn, tenant_id)
 
-    # Erased (v89): her calls not run, and her rows not compared, for a
-    # customer with an erased write; an erased read not run.
-    left_out = {r.user_id for r in calls
-                if r.conversation_id in erased and r.customer_seq is not None}
-    kept = [r for r in calls if r.user_id not in left_out and r.conversation_id not in erased]
+    # Erased (v89): an erased call not run. A customer with an erased write
+    # starts from her snapshot (v91), and runs only what read its state or a
+    # later one; with an erased write past it, or no snapshot, she is left
+    # out -- her calls not run, her rows not compared.
+    def start(user_id: str) -> int:
+        snap = snapshots.get(user_id)
+        return 0 if snap is None else int(snap.write_seq)
+
+    left_out = {r.user_id for r in calls if r.conversation_id in erased
+                and r.customer_seq is not None and r.customer_seq > start(r.user_id)}
+    kept = [r for r in calls if r.user_id not in left_out and r.conversation_id not in erased
+            and r.world_seq >= start(r.user_id)]
+    before = sum(1 for r in calls if r.user_id not in left_out and r.conversation_id not in erased
+                 and r.world_seq < start(r.user_id))
+    started = sorted(u for u in snapshots if u not in left_out)
     report: dict[str, Any] = {"tenant_id": tenant_id, "world": tenant.world, "calls": len(kept),
                               "writes": sum(1 for r in kept if r.customer_seq is not None),
                               "identical": 0, "mismatches": [],
                               "erased": {"conversations": len(erased),
                                          "calls_not_run": len(calls) - len(kept),
+                                         "calls_before_snapshots": before,
+                                         "customers_from_snapshots": len(started),
                                          "customers_left_out": len(left_out)}}
     calls = kept
     with tempfile.TemporaryDirectory(prefix="pasar-replay-") as tmp:
@@ -116,6 +138,10 @@ def replay_tenant(engine: Engine, tenant_id: str) -> dict[str, Any]:
             create_all(scratch)
             digest = seed_tenant(scratch, tenant_id, tenant.name, tenant.world)
             report["world_digest_ok"] = digest == tenant.world_digest
+            if started:
+                with transaction(scratch, write=True) as conn:
+                    for user_id in started:
+                        put_her_rows(conn, tenant_id, user_id, snapshots[user_id].rows)
             order = sorted(calls, key=lambda r: (r.user_id, r.world_seq,
                                                  r.customer_seq is not None,
                                                  r.conversation_id, r.seq))

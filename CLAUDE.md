@@ -44,7 +44,13 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
   `sweep` (fifty a transaction, a keyset through `ix_conversations_unerased`,
   run again on a deadlock), `Sweeper` (each process's thread); migration 0005
   (the columns, then the kept answers tagged in a statement of its own, the
-  partial indexes CONCURRENTLY).
+  partial indexes CONCURRENTLY). v91: a customer's erasure closes hers in
+  one transaction (her row `FOR UPDATE`, hers `erasing`, her world erased:
+  `_erase_world`) and erases their text a batch at a time (`_take`: chosen
+  and locked by `_choosing`, at most `CHUNK` conversations and `ROWS` rows,
+  taken by id alone); `finish` (a sweep first finishes what one left);
+  `world_snapshots` (`_snapshot_writers`), from which `replay.py` starts a
+  customer; migration 0006 (and the digests of calls erased before it).
 - `pasarbench/service/limits.py` — the deployment's shared limits (v82) and a
   customer's own (v90): `customer_bucket`, `reserve` (a quarter of a tenant's
   burst its customers' tokens leave its key), `LocalRate`, `SharedRate`
@@ -61,7 +67,7 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
   `--customer-limits`: one customer flooding beside the key's workers, v90).
 - `docs/SERVICE.md` — the service's design, its measurements by version, and
   the roadmap ("Not built yet, in the order they matter").
-- `docs/WHAT_FAILED.md` — numbered entries (latest: #79) of what went wrong and
+- `docs/WHAT_FAILED.md` — numbered entries (latest: #80) of what went wrong and
   how it was found and fixed.
 - `README.md` — status table, one row per area, with each version's line.
 
@@ -69,9 +75,9 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
 
 ```bash
 bash run_tests.sh                       # everything, as CI runs it
-python -m tests.test_service            # service suite: 325 checks on SQLite
+python -m tests.test_service            # service suite: 360 checks on SQLite
 PASAR_TEST_POSTGRES_URL=postgresql+psycopg://USER@HOST:PORT/DB \
-  python -m tests.test_service          # + 247 on PostgreSQL (the DB is wiped)
+  python -m tests.test_service          # + 290 on PostgreSQL (the DB is wiped)
 python scripts/load_test.py --database-url postgresql+psycopg://... \
   --turns 400 --concurrency 1 --statements --json out.json
 ```
@@ -91,10 +97,16 @@ path is long (macOS caps a socket path at 103 bytes) and connect over
 40 statements a turn instead of 15) and `pg_stat_statements.track_utility = on`;
 `CREATE EXTENSION pg_stat_statements` in the database the load test uses. On
 macOS the suite skips the profiler's checks (no per-thread CPU clocks) and
-SQLite shows 325 passed and 3 skipped (v90); the load test reads the server's CPU with
+SQLite shows 360 passed and 3 skipped (v91); the load test reads the server's CPU with
 `ps` and the machine's with `host_statistics`. Numbers measured here are not
 comparable with the earlier 2-vCPU Linux ones: measure the previous version
-again beside the new one (`--root` on a `git archive` of its commit).
+again beside the new one (`--root` on a `git archive` of its commit). A
+run that starts from a copy of a big template database copies it
+`CREATE DATABASE ... STRATEGY FILE_COPY` and runs `CHECKPOINT` before it
+is timed: PostgreSQL 16's default writes the copy to the WAL, and its
+checkpoint fell in the next run (v91: two sets of sweeps disagreed by
+half). The machine is the user's and often in use: a pair of runs sees
+the same machine, a set of runs may not.
 
 ## How a version is made (the routine every version followed)
 
@@ -138,7 +150,10 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   statement (WRITE), which keeps the slice it leaves (`store._left`); the
   transaction path forgets the slice after it commits.
 - The customer's row is locked `FOR NO KEY UPDATE` (never `FOR UPDATE`, which
-  deadlocks with her foreign keys' checks: #75).
+  deadlocks with her foreign keys' checks: #75) — but by her erasure, which
+  takes `FOR UPDATE` once, its deadlocks retried: the one lock that
+  conflicts with an opening's `FOR KEY SHARE` (v91, #80). An opening never
+  reads her row `FOR SHARE`: her writes would hold it up.
 - A statement the planner might plan as a scan gets a test that EXPLAINs it on
   a tenant among others (#74, #75); for WRITE, as a custom and a generic plan.
 - Seeding a tenant ends with `ANALYZE` (WHAT_FAILED #74: plans on stale
@@ -153,7 +168,16 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   that can hold her words (a message, an argument, an error, a name the
   model wrote, a kept answer) is added to `erasure.py`'s statements and to
   `test_erasure`'s look for her marks; a key's answer names its conversation
-  (#78).
+  (#78). A column of her world that can hold her words (a name, an address,
+  a reason a tool writes) is added to `_erase_world` and to
+  `test_erasing_every_word` (v91).
+- A batch of rows is chosen and locked in one statement (`SELECT ... LIMIT
+  ... FOR UPDATE`) and taken by its ids alone in the next — never `UPDATE
+  ... WHERE id IN (SELECT ... LIMIT)`, which PostgreSQL ran as a nested loop
+  that never reached the LIMIT, nor with a condition the lock already
+  holds, which it planned by a partial index read whole (#80). A check that
+  something big finishes checks its plans and its batches too: the 66,000
+  check passed at 36–58 s a run.
 - A keyset is written as a range and a filter, `created_at >= a AND
   (created_at > a OR id > b)`: as an OR of two, PostgreSQL's generic plan
   read every row the index holds (#78).
@@ -179,7 +203,7 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   those.
 - Ask before pushing, deleting, or anything that can't be undone.
 
-## Where it stands (v90, delivered 2026-12-06)
+## Where it stands (v91, delivered 2026-12-07)
 
 - v84: one statement a step on PostgreSQL (30.8 statements a turn, from 60.7).
 - v85: fewer reads a turn: slice in one statement, a read tool call as its
@@ -205,7 +229,8 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   text p50 1.01 s where it was 1.63 (stand-in 300,20), the turn unchanged;
   server CPU +15 ms a turn at 1 client, +3.7 at 16; at 64 clients and a piece
   every 5 ms one process does 69 turns/s where v86 did 115 (documented, not
-  fixed: roadmap item 7). Not streamed: unchanged.
+  fixed: the roadmap's "a stream read in fewer pieces"). Not streamed:
+  unchanged.
 - v88: a customer's own token. A storefront signs an HS256 JWT (`sub`, `aud`
   "pasarbench", `exp` at most `PASAR_TOKEN_MAX_SECONDS`, `kid`) with a token
   key the service derives from `PASAR_TOKEN_SECRET` and its `token_keys` row
@@ -232,7 +257,7 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   ids, a made-up tool name (`unknown`) and the kept answers of its keys
   (tagged with their conversation; 0005 tags those kept before it, in a
   statement after the columns commit) go; ids, counts, cost and the ledger
-  stay; the commerce world stays (roadmap item 2). SQLite `secure_delete`
+  stay; the commerce world stays (v91 erases it). SQLite `secure_delete`
   on. Replay leaves out a customer with an erased write. Measured beside
   v88 on the Mac: a turn unchanged (10.7 / 10.8 statements, CPU 2.4 / 3.2
   ms at 1 / 16 clients; with a key each turn 17.7 / 17.8); a sweep alone
@@ -263,20 +288,42 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   turns 402 → 5; a refusal still costs ~1 ms of server CPU there (a turn
   11). Three reviews (correctness, abuse, mutation): 4 + 2 defects fixed,
   114 mutants → 40 passed → 37 caught, 3 equivalent; WHAT_FAILED #79.
-- Tests: SQLite 325 passed, 3 skipped; with PostgreSQL 572 passed, 0
+- v91: erasing a customer's world (`erasure.py`, migration 0006). Her
+  name, email, phone, verification digits, addresses, card digits and the
+  reasons tools wrote (refunds, returns, escalations, seller messages,
+  credit grants, vouchers, and the tickets quoting them, found by
+  `outbox.user_id` or, written by a v90 process, by payload) replaced,
+  not deleted; `customers.erased_at`, no conversation opened for her after
+  (409 `customer-erased`). Her conversations closed in one transaction
+  (her row `FOR UPDATE`; an opening reads it `FOR KEY SHARE`), their text
+  erased after a batch at a time (`CHUNK` 1000, `ROWS` 20,000; chosen and
+  locked, then taken by id alone); a sweep finishes what one left. Every
+  erased call's result digest emptied (0006: those erased before it too).
+  `world_snapshots`: her world as an erasure of a write of hers left it,
+  from which replay starts her. Measured beside v90 on the Mac (in use):
+  a turn unchanged (10.7 / 10.8 statements, CPU 2.3 / 3.3 ms at 1 / 16
+  clients); a customer of 40,000 conversations and 2.52M messages erased
+  in 59–74 s with no transaction over 2.4 s, where v90 failed all three
+  big customers within 10 s; a sweep runs one statement a batch more
+  (~5% of its statement time), rates noisy; replay starts the 16
+  customers v90 left out. Reviews: privacy, correctness, mutation (118
+  mutants, 19 gaps given checks), then a second review of the fixes (the
+  take read every erasing row each batch, 97 s of 103; old digests; a
+  list scan; the metric); WHAT_FAILED #80.
+- Tests: SQLite 360 passed, 3 skipped; with PostgreSQL 650 passed, 0
   failed, 2 skipped (both for the platform); pyflakes 42 (as v89).
 - Decided by the user (v90): `cryptography` not added — tokens stay HS256
-  with derived keys; asymmetric keys are the roadmap's item 9.
+  with derived keys; asymmetric keys are the roadmap's item 8.
 
 ## Next
 
-v91 — **Erasing a customer's world** (roadmap item 1): her customer row,
-her orders' addresses and the reasons tools wrote replaced with
-placeholders the tools and replay both accept, replay from a snapshot of
-the world rather than its start, and a customer's erasure no longer bound
-by one request's transaction (close hers in one short transaction, erase
-their text after, a batch at a time). Before starting, read the roadmap in
-`docs/SERVICE.md` again (it is the source of truth for the order), and
-v90's "What it does not do" (many accounts are many customers, turns not
-money, a refusal's cost, a body read before its caller is known — items
-7 and 8).
+v92 — **An outbox relay** (roadmap item 1): deliver tickets to a helpdesk
+with retries, rather than an endpoint a relay polls. Before starting,
+read the roadmap in `docs/SERVICE.md` again (it is the source of truth
+for the order), and v91's "What it does not do" (a process before v91
+during an upgrade; her closing one statement over all hers; another
+process's caches) and v90's (many accounts are many customers, turns not
+money — item 6, a body read before its caller is known — item 7). A
+ticket now names its customer (`outbox.user_id`), and her erasure
+rewrites a ticket's quoted reason: a relay must not deliver one after
+it is erased, or must say what it delivered before.

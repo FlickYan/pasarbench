@@ -403,6 +403,12 @@ def test_migrations(kind: str):
         conn.execute(_sql("DELETE FROM tenants WHERE tenant_id = 't_mig'"))
     check(f"[{kind}] token_keys.created_at: the database's own time when no insert names it",
           made is not None, made)
+    with engine.connect() as conn:
+        erasing_default = next(c_["default"] for c_ in inspect(conn).get_columns("conversations")
+                               if c_["name"] == "erasing")
+    check(f"[{kind}] conversations.erasing (v91, NOT NULL): a default of the database's own, "
+          f"as schema.py has it -- a row inserted without naming it", erasing_default is not None,
+          erasing_default)
     if kind == "postgres":
         # 0002 on a database that already has tenants (v79): each gets its
         # sequence, starting after its counter; down again, the counter takes
@@ -503,12 +509,13 @@ def test_migrations(kind: str):
             tagging.append(conn_.get_execution_options().get("isolation_level"))
     event_.listen(Engine_, "before_cursor_execute", creates)
     try:
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0005")
         again = None
     except Exception as e:  # noqa: BLE001
         again = f"{type(e).__name__}: {e}"[:200]
     finally:
         event_.remove(Engine_, "before_cursor_execute", creates)
+    command.upgrade(cfg, "head")
     with engine.connect() as conn:
         tagged = dict(conn.execute(sql5("SELECT key, conversation_id FROM idempotency_keys "
                                         "WHERE tenant_id = 't5'")).all())
@@ -560,6 +567,108 @@ def test_migrations(kind: str):
                                  ).scalar()
         check("[postgres] 0005 run again over the invalid index a failed build left: dropped "
               "and built anew, valid", rebuilt is None and valid is True, (rebuilt, valid))
+    # 0006 cut off after its columns were committed, before its table and its
+    # indexes (v91): run again, it goes on from there -- and tags the tickets
+    # kept before it with their customer.
+    command.downgrade(cfg, "0005")
+    engine.dispose()
+    with engine.begin() as conn:
+        for ddl in (f"ALTER TABLE customers ADD COLUMN erased_at {stamp}",
+                    "ALTER TABLE conversations ADD COLUMN erasing BOOLEAN NOT NULL DEFAULT "
+                    + ("false" if kind == "postgres" else "0"),
+                    "ALTER TABLE outbox ADD COLUMN user_id VARCHAR(64)"):
+            conn.execute(sql5(ddl))
+        conn.execute(sql5("INSERT INTO tenants (tenant_id, name, world, world_digest) "
+                          "VALUES ('t6', 'T', 'demo', '0000000000000000')"))
+        for payload_ in ('{"user_id": "U001", "reason": "hers"}', '{"note": "nobody\'s"}'):
+            conn.execute(sql5("INSERT INTO outbox (tenant_id, topic, payload) "
+                              "VALUES ('t6', 'escalation.created', :p)"), {"p": payload_})
+        # A conversation erased before 0006 and one not, each with a call
+        # and its result's digest.
+        from pasarbench.db import Database as Db6
+        from pasarbench.service import schema as S6
+        u6 = Db6.fresh().tables["users"]["U001"]
+        conn.execute(S6.customers.insert().values(
+            tenant_id="t6", pos=1, version=1, write_seq=0,
+            **{k_: v_ for k_, v_ in u6.items() if k_ in S6.customers.c}))
+        now6 = datetime.now(timezone.utc)
+        for cid6, gone6 in (("cv_" + "6" * 24, now6), ("cv_" + "7" * 24, None)):
+            conn.execute(S6.conversations.insert().values(
+                conversation_id=cid6, tenant_id="t6", user_id="U001", market="MY",
+                status="closed" if gone6 else "open", model="m", model_settings={},
+                policy_mode="preload", prompt_digest="0" * 16, policy_digest="0" * 16,
+                tools_digest="0" * 16, tool_checks=0, strict_money=True,
+                world_clock="2026-01-01T00:00:00", verified=[], n_messages=1,
+                created_at=now6, updated_at=now6, erased_at=gone6))
+            conn.execute(S6.tool_calls.insert().values(
+                conversation_id=cid6, seq=1, tenant_id="t6", user_id="U001", turn=1, step=1,
+                call_id="c", tool="get_payment", args={}, ok=True,
+                result_sha="abcdef0123456789", is_write=False, dispatched=True,
+                verified_before=[], latency_ms=1, created_at=now6))
+    created.clear()
+    tagged6: list = []
+    emptied6: list = []
+
+    def creates6(conn_, cursor, statement, parameters, context, executemany):
+        if "CREATE" in statement and "INDEX" in statement:
+            created.append(" ".join(statement.split()))
+        if statement.startswith("UPDATE outbox"):
+            tagged6.append(conn_.get_execution_options().get("isolation_level"))
+        if statement.startswith("UPDATE tool_calls"):
+            emptied6.append(conn_.get_execution_options().get("isolation_level"))
+    event_.listen(Engine_, "before_cursor_execute", creates6)
+    try:
+        command.upgrade(cfg, "head")
+        again6 = None
+    except Exception as e:  # noqa: BLE001
+        again6 = f"{type(e).__name__}: {e}"[:200]
+    finally:
+        event_.remove(Engine_, "before_cursor_execute", creates6)
+    with engine.connect() as conn:
+        tickets6 = [tuple(r) for r in conn.execute(sql5(
+            "SELECT user_id, topic FROM outbox WHERE tenant_id = 't6' ORDER BY event_id")).all()]
+        digests6 = [r[0] for r in conn.execute(sql5(
+            "SELECT result_sha FROM tool_calls WHERE tenant_id = 't6' ORDER BY conversation_id"))]
+        conn.execute(sql5("DELETE FROM outbox WHERE tenant_id = 't6'"))
+        conn.execute(sql5("DELETE FROM tool_calls WHERE tenant_id = 't6'"))
+        conn.execute(sql5("DELETE FROM conversations WHERE tenant_id = 't6'"))
+        conn.execute(sql5("DELETE FROM customers WHERE tenant_id = 't6'"))
+        conn.execute(sql5("DELETE FROM tenants WHERE tenant_id = 't6'"))
+        conn.commit()
+        drift = compare_metadata(MigrationContext.configure(conn, opts={"compare_type": True}),
+                                 metadata)
+        erasing_ix = next((ix for ix in inspect(conn).get_indexes("conversations")
+                           if ix["name"] == "ix_conversations_erasing"), {})
+    check(f"[{kind}] 0006 run again after it was cut off between its columns and its table "
+          f"and indexes finishes, to head -- the tickets kept before it tagged with their "
+          f"customer (one that names none, not), its conversations' index partial (erasing)",
+          again6 is None and drift == []
+          and [t_[0] for t_ in tickets6] == ["U001", None]
+          and "erasing" in str(erasing_ix.get("dialect_options", {}).get(where, "")),
+          (again6, drift[:3], tickets6, erasing_ix))
+    check(f"[{kind}] …and the result digests of the calls of conversations erased before it "
+          f"emptied, as v91 empties an erased call's -- a conversation not erased keeps its",
+          digests6 == ["", "abcdef0123456789"], digests6)
+    if kind == "postgres":
+        check("[postgres] …its indexes built CONCURRENTLY, the tickets tagged in a statement "
+              "of their own (autocommit)",
+              len(created) == 2 and all("CONCURRENTLY" in c_ for c_ in created)
+              and tagged6 == ["AUTOCOMMIT"] and emptied6 == ["AUTOCOMMIT"],
+              (created, tagged6, emptied6))
+        ix6 = "'ix_conversations_erasing'::regclass"
+        with engine.begin() as conn:
+            conn.execute(sql5(f"UPDATE pg_index SET indisvalid = false WHERE indexrelid = {ix6}"))
+        command.stamp(cfg, "0005")
+        try:
+            command.upgrade(cfg, "head")
+            rebuilt6 = None
+        except Exception as e:  # noqa: BLE001
+            rebuilt6 = f"{type(e).__name__}: {e}"[:200]
+        with engine.connect() as conn:
+            valid6 = conn.execute(sql5(f"SELECT indisvalid FROM pg_index WHERE indexrelid = "
+                                       f"{ix6}")).scalar()
+        check("[postgres] 0006 run again over the invalid index a failed build left: dropped "
+              "and built anew, valid", rebuilt6 is None and valid6 is True, (rebuilt6, valid6))
     command.downgrade(cfg, "base")
     with engine.connect() as conn:
         left = set(inspect(conn).get_table_names()) - {"alembic_version"}
@@ -4794,19 +4903,25 @@ def test_erasure(kind: str = "sqlite"):
         check(f"[{kind}] …counted: pasar_conversations_erased_total{{why=request}}",
               'pasar_conversations_erased_total{why="request"} 1.0' in metrics)
 
-        # Replay: her write erased, she is left out; the others are run --
-        # and a customer only a read of whose was erased is not left out.
+        # Replay: her write erased, she starts from the snapshot its erasure
+        # kept (v91) -- her read in her other conversation, after it, run --
+        # and a customer only a read of whose was erased has none.
         r1 = opened(third)
         said(r1, "MARK-R", [("get_order", {"order_id": third_order["order_id"]})])
         c.post(f"/v1/conversations/{r1}/erase", headers=h)
         rep = replay_tenant(engine, "acme")
-        check(f"[{kind}] replay: a customer one of whose writes was erased is left out -- none "
-              f"of her calls run (the read in her other conversation either), her rows "
-              f"compared on neither side; an erased read is not run, and its customer is not "
-              f"left out; the others' calls are run and identical",
-              rep["ok"] and rep["calls"] == 2 and rep["identical"] == 2
-              and rep["erased"] == {"conversations": 2, "calls_not_run": 5,
-                                    "customers_left_out": 1}, rep)
+        with engine.connect() as conn:
+            snaps = {r.user_id: (r.write_seq, r.why) for r in conn.execute(
+                select(S.world_snapshots).where(S.world_snapshots.c.tenant_id == "acme"))}
+        check(f"[{kind}] replay: a customer one of whose writes was erased starts from the "
+              f"snapshot its erasure kept, at her write then (v91) -- her read in her other "
+              f"conversation, after it, run, her rows compared; an erased read is not run, and "
+              f"its customer has no snapshot; the others' calls are run and identical",
+              rep["ok"] and rep["calls"] == 3 and rep["identical"] == 3
+              and rep["erased"] == {"conversations": 2, "calls_not_run": 4,
+                                    "calls_before_snapshots": 0, "customers_from_snapshots": 1,
+                                    "customers_left_out": 0}
+              and snaps == {owner: (1, "request")}, (rep, snaps))
 
         # A customer, all or none.
         p2 = opened(payer)
@@ -4836,8 +4951,11 @@ def test_erasure(kind: str = "sqlite"):
         check(f"[{kind}] …counted, one for each of hers (four erased on request so far)",
               'pasar_conversations_erased_total{why="request"} 4.0' in c.get("/metrics").text)
         rep = replay_tenant(engine, "acme")
-        check(f"[{kind}] replay with both customers left out: ok, no call run",
-              rep["ok"] and rep["calls"] == 0 and rep["erased"]["customers_left_out"] == 2, rep)
+        check(f"[{kind}] replay with both customers from their snapshots (hers taken as her "
+              f"world was erased): ok, the read after the owner's run, none left out",
+              rep["ok"] and rep["calls"] == 1 and rep["identical"] == 1
+              and rep["erased"]["customers_from_snapshots"] == 2
+              and rep["erased"]["customers_left_out"] == 0 and rep["world_identical"], rep)
 
         # A call that failed, a tool the model made up, a conversation
         # closed: the newest events of all, erased.
@@ -5290,11 +5408,880 @@ def test_erasure(kind: str = "sqlite"):
     engine.dispose()
 
 
+def test_erasing_a_world(kind: str = "sqlite"):
+    """A customer's world erased with her conversations (v91, erasure.py):
+    her personal fields, her orders' addresses, her cards' digits and the
+    words tools wrote in her rows and tickets replaced, nothing else; no
+    conversation opened for her after; her conversations closed in one
+    transaction and their text erased a batch at a time, a batch left
+    finished by a sweep or the erasure again, nothing of them shown
+    meanwhile; and replay starting a customer from the snapshot an erasure
+    kept."""
+    print(f"erasing a world [{kind}]")
+    import threading
+    from datetime import timedelta
+    from sqlalchemy import select, update
+    from pasarbench.service import erasure as ER
+    from pasarbench.service import errors as E_
+    from pasarbench.service import schema as S
+    from pasarbench.service import store as _store
+    from pasarbench.service import tokens as T
+    from pasarbench.service.replay import replay_tenant
+    from pasarbench.service.runtime import utcnow
+    from pasarbench.db import Database
+
+    seed_ = Database.fresh().tables
+    owner, other_user, third = "U002", "U004", "U003"
+    mine = seed_["users"][owner]
+    engine, url = database(kind, "erasing_world")
+    secret = "a deployment's secret, " + "x" * 20
+    app = make_app(engine, url, token_secret=secret)
+    rt = app.state.runtime
+    cv, cu = S.conversations, S.customers
+
+    def verify(u):
+        return ("verify_identity", {"user_id": u, "phone_last4": seed_["users"][u][
+            "verified_phone_last4"]})
+
+    def dump(tenant_id):
+        """Every row the tenant has, in every table, and the outbox's and
+        the snapshots' -- as text."""
+        out = []
+        with engine.connect() as conn:
+            for t in S.metadata.sorted_tables:
+                if "tenant_id" in t.c:
+                    out += [dict(r._mapping) for r in conn.execute(
+                        select(t).where(t.c.tenant_id == tenant_id))]
+                elif "conversation_id" in t.c:
+                    out += [dict(r._mapping) for r in conn.execute(
+                        select(t).join(cv, cv.c.conversation_id == t.c.conversation_id)
+                        .where(cv.c.tenant_id == tenant_id))]
+        return json.dumps(out, default=str)
+
+    def row(t, key, value, tenant_id="acme"):
+        with engine.connect() as conn:
+            r = conn.execute(select(t).where(t.c.tenant_id == tenant_id,
+                                             t.c[key] == value)).first()
+        return None if r is None else dict(r._mapping)
+
+    with client(app) as c:
+        h = tenant(c, "acme")
+        h2 = tenant(c, "other")
+        k = c.post("/v1/admin/tenants/acme/token-keys", headers=OP).json()
+        hers = {"Authorization": f"Bearer {T.customer_token(k['token_key'], k['key_id'], owner)}"}
+
+        def opened(user, headers=h):
+            r = c.post("/v1/conversations", headers=headers, json={"user_id": user})
+            assert r.status_code == 201, r.text
+            return r.json()["conversation_id"]
+
+        def said(cid, mark, calls, headers=h, key=None):
+            rt.registry.backend = lambda spec: Plan(calls)
+            r = c.post(f"/v1/conversations/{cid}/messages",
+                       headers={**headers, **({"Idempotency-Key": key} if key else {})},
+                       json={"content": f"please help: {mark}"})
+            assert r.status_code == 200, r.text
+            return r
+
+        # Her world written by tools: an address, a message to a seller, a
+        # ticket -- each with words of hers.
+        a = opened(owner)
+        said(a, "MARK-W1", [verify(owner),
+                            ("modify_shipping_address", {"order_id": "O1002",
+                                                         "new_address": "MARK-ADDR 9 Jalan"}),
+                            ("send_message_to_seller", {"order_id": "O1003",
+                                                        "message": "MARK-SELLER hi"}),
+                            ("escalate_to_human", {"order_id": "O1009", "category": "other",
+                                                   "reason": "MARK-TICKET she says"})],
+             key="k-a")
+        b = opened(owner)
+        said(b, "MARK-W2", [("get_order", {"order_id": "O1002"})])
+        # Another customer of the tenant, and the same id at another tenant.
+        o1 = opened(other_user)
+        said(o1, "MARK-O", [verify(other_user),
+                            ("escalate_to_human", {"order_id": "O1005", "category": "other",
+                                                   "reason": "MARK-OTHER reason"})])
+        x = c.post("/v1/conversations", headers=h2, json={"user_id": owner}).json()
+        rt.registry.backend = lambda spec: Plan([verify(owner), (
+            "escalate_to_human", {"order_id": "O1009", "category": "other",
+                                  "reason": "MARK-ELSEWHERE"})])
+        c.post(f"/v1/conversations/{x['conversation_id']}/messages", headers=h2,
+               json={"content": "MARK-ELSEWHERE"})
+        # Tickets a process before v91 wrote after 0006 had run: no customer
+        # named but in their payload -- hers, another's, and hers at another
+        # tenant.
+        with engine.begin() as conn:
+            for tid_, who_, mark_ in (("acme", owner, "MARK-UNTAGGED"),
+                                      ("acme", other_user, "MARK-NOTHERS"),
+                                      ("other", owner, "MARK-UNTAGGED-THERE")):
+                conn.execute(S.outbox.insert().values(
+                    tenant_id=tid_, topic="escalation.created", created_at=utcnow(),
+                    payload={"user_id": who_, "order_id": "O1009", "reason": mark_}))
+        before = row(cu, "user_id", owner)
+        _store.slices(engine).put("acme", owner, before["write_seq"], {}, {})
+
+        # A turn holds one of hers: 409, and nothing of hers erased, her world
+        # neither.
+        with engine.begin() as conn:
+            conn.execute(update(cv).where(cv.c.conversation_id == b).values(
+                lease_owner="elsewhere", lease_expires_at=utcnow() + timedelta(seconds=60)))
+        busy = c.post(f"/v1/customers/{owner}/erase", headers=h)
+        check(f"[{kind}] a customer one of whose conversations a turn holds: 409 -- her world "
+              f"not erased either, nothing of hers closed",
+              busy.status_code == 409 and row(cu, "user_id", owner) == before
+              and row(cv, "conversation_id", a)["erased_at"] is None, busy.text)
+        with engine.begin() as conn:
+            conn.execute(update(cv).where(cv.c.conversation_id == b).values(
+                lease_owner=None, lease_expires_at=None))
+
+        done = c.post(f"/v1/customers/{owner}/erase", headers=h)
+        after = row(cu, "user_id", owner)
+        kept = {f: v for f, v in before.items()
+                if f not in ("name", "email", "phone", "verified_phone_last4", "erased_at",
+                             "version", "write_seq")}
+        check(f"[{kind}] her erasure: both conversations, and her world now (world: true); her "
+              f"name, email and phone 'erased', the digits verify_identity checks a space -- "
+              f"her country, language, tier, joining date and credit as they were; her "
+              f"version and write_seq one on, erased_at set",
+              done.status_code == 200 and sorted(done.json()["erased"]) == sorted([a, b])
+              and done.json()["world"] is True
+              and (after["name"], after["email"], after["phone"],
+                   after["verified_phone_last4"]) == ("erased", "erased", "erased", " ")
+              and {f: after[f] for f in kept} == kept and after["erased_at"] is not None
+              and after["version"] == before["version"] + 1
+              and after["write_seq"] == before["write_seq"] + 1, (done.text, after))
+        check(f"[{kind}] …her conversations forgotten by this process's history cache, and "
+              f"kept out of it",
+              {a, b} <= set(rt.histories._erased) and not ({a, b} & set(rt.histories._rows)),
+              (list(rt.histories._erased)[-5:], [x_ for x_ in (a, b) if x_ in rt.histories._rows]))
+        o2 = row(S.orders, "order_id", "O1002")
+        pays = [row(S.payments, "payment_id", pid) for pid in ("PAY2", "PAY3", "PAY9")]
+        msg = [m for m in _rows(engine, S.seller_messages, "acme")]
+        esc = [e for e in _rows(engine, S.escalations, "acme")]
+        with engine.connect() as conn:
+            tickets = [dict(r._mapping) for r in conn.execute(select(S.outbox))]
+        mine_t = [t for t in tickets if t["tenant_id"] == "acme" and t["user_id"] == owner]
+        check(f"[{kind}] …her orders' addresses 'erased' (their totals, statuses and dates as "
+              f"they were), her cards' last digits none, her message to a seller and her "
+              f"ticket's reason 'erased' -- the ticket's ids and category kept, and it names "
+              f"her",
+              o2["shipping_address"] == "erased" and o2["status"] == "processing"
+              and o2["total_minor"] == seed_["orders"]["O1002"]["total_minor"]
+              and all(p_["instrument_last4"] is None for p_ in pays)
+              and [m["message"] for m in msg] == ["erased"]
+              and sorted(e["reason"] for e in esc) == ["MARK-OTHER reason", "erased"]
+              and len(mine_t) == 2 and all(t_["payload"]["reason"] == "erased" for t_ in mine_t)
+              and all(t_["payload"]["order_id"] == "O1009" for t_ in mine_t)
+              and mine_t[0]["payload"]["category"] == "other", (o2, pays, msg, esc, tickets))
+        unnamed = {t_["payload"].get("reason"): (t_["tenant_id"], t_["user_id"])
+                   for t_ in tickets if "MARK" in t_["payload"].get("reason", "")}
+        check(f"[{kind}] …and a ticket of hers that a process before v91 wrote naming no "
+              f"customer: its reason 'erased', and it names her now; another customer's such "
+              f"ticket, and hers at another tenant, as they were",
+              "MARK-UNTAGGED" not in unnamed and unnamed.get("MARK-NOTHERS") == ("acme", None)
+              and unnamed.get("MARK-UNTAGGED-THERE") == ("other", None), unnamed)
+        with engine.connect() as conn:
+            digests = [r.result_sha for r in conn.execute(select(S.tool_calls.c.result_sha).where(
+                S.tool_calls.c.conversation_id.in_([a, b])))]
+        check(f"[{kind}] …her calls' result digests erased too: a digest of what she was told "
+              f"confirms a guess at it (her card's last digits from 10,000)",
+              len(digests) >= 4 and set(digests) == {""}, digests)
+        acme = dump("acme")
+        words = ("MARK-W1", "MARK-W2", "MARK-ADDR", "MARK-SELLER", "MARK-TICKET",
+                 "MARK-UNTAGGED", mine["name"], mine["email"], mine["phone"],
+                 *(seed_["orders"][o]["shipping_address"] for o in ("O1002", "O1003", "O1009")))
+        check(f"[{kind}] …none of her words, nor her name, email, phone or addresses as they "
+              f"were, in any row of her tenant's -- its outbox and its snapshots too",
+              not any(w in acme for w in words) and "MARK-TICKET" not in json.dumps(tickets, default=str),
+              [w for w in words if w in acme])
+        check(f"[{kind}] …another customer's rows, and the same customer id at another "
+              f"tenant, as they were",
+              "MARK-OTHER" in acme and row(cu, "user_id", other_user)["name"]
+              == seed_["users"][other_user]["name"]
+              and row(cu, "user_id", owner, "other")["name"] == mine["name"]
+              and row(S.orders, "order_id", "O1002", "other")["shipping_address"]
+              == seed_["orders"]["O1002"]["shipping_address"]
+              and "MARK-ELSEWHERE" in dump("other")
+              and any("MARK-ELSEWHERE" in json.dumps(t["payload"]) for t in tickets))
+        with engine.connect() as conn:
+            snap = conn.execute(select(S.world_snapshots).where(
+                S.world_snapshots.c.tenant_id == "acme",
+                S.world_snapshots.c.user_id == owner)).first()
+            now_rows = _store.her_rows(conn, "acme", owner)
+            each = _store._her_rows_each(conn, "acme", owner)
+            other_rows = _store.her_rows(conn, "acme", other_user)
+            other_each = _store._her_rows_each(conn, "acme", other_user)
+        check(f"[{kind}] …her world as it was left kept for replay: a snapshot at her write "
+              f"now, why 'customer', its rows hers as they are -- read as one statement and "
+              f"table by table alike (hers and another's), every table of hers there, her "
+              f"orders' children by order",
+              snap is not None and snap.why == "customer"
+              and snap.write_seq == after["write_seq"]
+              and norm(snap.rows) == norm(now_rows[1]) and now_rows[0] == after["write_seq"]
+              and now_rows == each and other_rows == other_each
+              and list(now_rows[1]) == ["users", "orders", "order_items", "shipments",
+                                        "payments", "refunds", "returns", "escalations",
+                                        "seller_messages", "store_credit_grants", "vouchers"]
+              and len(now_rows[1]["orders"]) == 3 and len(now_rows[1]["payments"]) == 3
+              and all({"pos", "version"} <= set(r_) for r_ in now_rows[1]["orders"]),
+              (snap and (snap.why, snap.write_seq), now_rows and now_rows[0],
+               now_rows == each, other_rows == other_each))
+        check(f"[{kind}] …the slice this process kept of her world, forgotten",
+              _store.slices(engine).latest("acme", owner) is None)
+        key = c.post("/v1/conversations", headers=h, json={"user_id": owner})
+        tok = c.post("/v1/conversations", headers=hers, json={})
+        listed = c.get("/v1/conversations", headers=hers)
+        check(f"[{kind}] no conversation opened for her after, on the key or her token "
+              f"(409 customer-erased); her token still lists hers, erased",
+              key.status_code == 409 and key.json()["type"].endswith("customer-erased")
+              and tok.status_code == 409 and listed.status_code == 200
+              and all(x_["erased_at"] for x_ in listed.json()["data"])
+              and len(listed.json()["data"]) == 2, (key.text, tok.text))
+        out = _store.run_tool(engine, tenant_id="acme", user_id=owner, name="get_user_profile",
+                              args={"user_id": owner}, verified=[], prior_actions=[])
+        tried = [_store.run_tool(engine, tenant_id="acme", user_id=owner,
+                                 name="verify_identity",
+                                 args={"user_id": owner, "phone_last4": d},
+                                 verified=[], prior_actions=[]).result.get("verified")
+                 for d in (" ", "", mine["verified_phone_last4"], "    ")]
+        check(f"[{kind}] the tools read her erased world as any: her profile 'erased' (no "
+              f"field of the service's shown); verify_identity verifies her by no answer -- a "
+              f"space, nothing, her old digits",
+              out.result["user"]["name"] == "erased"
+              and set(out.result["user"]) == {k_ for k_ in seed_["users"][owner]
+                                              if k_ != "verified_phone_last4"}
+              and tried == [False] * 4, (out.result, tried))
+        twice = c.post(f"/v1/customers/{owner}/erase", headers=h)
+        check(f"[{kind}] erased again: nothing to erase, her world already erased (world: "
+              f"false), her row as it was",
+              twice.status_code == 200 and twice.json() == {"user_id": owner, "erased": [],
+                                                            "world": False}
+              and row(cu, "user_id", owner) == after, twice.text)
+        rep = replay_tenant(engine, "acme")
+        check(f"[{kind}] replay: she starts from her snapshot -- none of her calls before it "
+              f"run, her rows compared -- and the others' run; ok",
+              rep["ok"] and rep["world_identical"]
+              and rep["erased"]["customers_from_snapshots"] == 1
+              and rep["erased"]["customers_left_out"] == 0
+              and rep["calls"] == 2 and rep["identical"] == 2, rep)
+
+        # A write of hers after her erasure -- a process before v91, in a
+        # rolling upgrade, opens her a conversation and its tools write --
+        # and her erasure asked again erases her world again.
+        with engine.begin() as conn:
+            conn.execute(S.seller_messages.insert().values(
+                tenant_id="acme", message_id="MV90", order_id="O1002", seller_id="S01",
+                message="MARK-V90 after", created="2026-12-07 10:00", pos=9999))
+            conn.execute(update(cu).where(cu.c.tenant_id == "acme", cu.c.user_id == owner)
+                         .values(write_seq=cu.c.write_seq + 1, version=cu.c.version + 1))
+        changed = row(cu, "user_id", owner)
+        again3 = c.post(f"/v1/customers/{owner}/erase", headers=h)
+        then_ = row(cu, "user_id", owner)
+        again4 = c.post(f"/v1/customers/{owner}/erase", headers=h)
+        check(f"[{kind}] a write of hers after her erasure (a process before v91): erased "
+              f"again, her world now (world: true), the words it wrote gone, erased_at as it "
+              f"first was; asked once more, nothing (world: false)",
+              again3.json().get("world") is True and "MARK-V90" not in dump("acme")
+              and then_["erased_at"] == after["erased_at"]
+              and then_["write_seq"] == changed["write_seq"] + 1
+              and again4.json().get("world") is False, (again3.text, again4.text))
+
+        # Her text a batch at a time: CHUNK conversations a transaction.
+        many = [opened(third) for _ in range(5)]
+        for i, m in enumerate(many):
+            said(m, f"MARK-M{i}", [], key=f"k-m{i}")
+        real_take, real_chunk, taken = ER._erase_taken, ER.CHUNK, []
+
+        def counted(*a_, **kw):
+            got = real_take(*a_, **kw)
+            taken.append(len(got))
+            return got
+        with engine.connect() as conn:
+            size_ = conn.execute(select(cv.c.n_messages + cv.c.tool_calls + cv.c.n_actions)
+                                 .where(cv.c.conversation_id == many[0])).scalar()
+        real_rows = ER.ROWS
+        ER._erase_taken, ER.ROWS = counted, 2 * size_
+        try:
+            third_done = ER.erase_customer(engine, "acme", third)
+        finally:
+            ER._erase_taken, ER.ROWS = real_take, real_rows
+        with engine.connect() as conn:
+            left = conn.execute(select(cv.c.conversation_id).where(cv.c.erasing)).all()
+        check(f"[{kind}] a customer's text erased ROWS of messages, tool calls and actions a "
+              f"transaction, by the conversations' counters ({2 * size_} here, {size_} each: "
+              f"2, 2, 1, then none), none left marked; none of her words left",
+              sorted(third_done.conversations) == sorted(many) and third_done.world
+              and taken == [2, 2, 1, 0] and not left
+              and not any(f"MARK-M{i}" in dump("acme") for i in range(5)), (taken, left))
+
+        # A batch that fails: the rest stay closed and marked, shown as
+        # erased, given back to no retry, and finished by the next sweep.
+        fourth = "U005"
+        more = [opened(fourth) for _ in range(3)]
+        for i, m in enumerate(more):
+            # A read, a call that failed, a tool's name the model made up.
+            said(m, f"MARK-L{i}", [("get_order", {"order_id": "O1006"}),
+                                   ("get_order", {"order_id": f"MARK-LERR{i}"}),
+                                   (f"tool_MARK_L{i}", {"x": 1})], key=f"k-l{i}")
+        calls_, forgotten = [], []
+
+        def failing(*a_, **kw):
+            calls_.append(1)
+            if len(calls_) == 2:
+                raise E_.DatabaseUnavailable("the database did not answer")
+            return real_take(*a_, **kw)
+        ER._erase_taken, ER.CHUNK = failing, 1
+        try:
+            try:
+                ER.erase_customer(engine, "acme", fourth, forget=forgotten.append)
+                failed = None
+            except E_.DatabaseUnavailable as e:
+                failed = e
+        finally:
+            ER._erase_taken, ER.CHUNK = real_take, real_chunk
+        with engine.connect() as conn:
+            marked = sorted(r.conversation_id for r in conn.execute(
+                select(cv.c.conversation_id).where(cv.c.erasing)))
+        pending = marked[0] if marked else more[0]
+        shown = (c.get(f"/v1/conversations/{pending}/messages?include_system=true",
+                       headers=h).json(),
+                 c.get(f"/v1/conversations/{pending}/events", headers=h).json(),
+                 c.get(f"/v1/conversations/{pending}/tool-calls", headers=h).json(),
+                 c.get(f"/v1/conversations/{pending}", headers=h).json())
+        retry = c.post(f"/v1/conversations/{pending}/messages",
+                       headers={**h, "Idempotency-Key": f"k-l{more.index(pending)}"},
+                       json={"content": f"please help: MARK-L{more.index(pending)}"})
+        check(f"[{kind}] a batch the database did not answer: the erasure fails, the two "
+              f"conversations not reached left closed and marked erasing -- their text still "
+              f"there, but none of it shown (no messages, no events, the tool calls' "
+              f"arguments none), erased_at set; a retry under a key it answered is not given "
+              f"that answer (its kept answer went as it closed: 409); each forgotten by this "
+              f"process's history cache as it closed, before the batches",
+              failed is not None and len(marked) == 2 and set(marked) <= set(more)
+              and sorted(forgotten) == sorted(more)
+              and _holds_text(engine, pending, f"MARK-L{more.index(pending)}")
+              and shown[0] == [] and shown[1] == []
+              and all(t_["args"] is None and t_["error"] is None for t_ in shown[2])
+              and [t_["tool"] for t_ in shown[2]] == ["get_order", "get_order", "unknown"]
+              and _holds_text(engine, pending, "tool_MARK_L")
+              and _holds_text(engine, pending, '"error": "')
+              and shown[3]["erased_at"] and shown[3]["status"] == "closed"
+              and retry.status_code == 409 and "Idempotent-Replayed" not in retry.headers,
+              (failed, marked, shown, retry.text))
+        # A batch of one: both left need a batch each (finish's loop goes on).
+        ER.sweep(engine, None, batch=1)
+        with engine.connect() as conn:
+            still = conn.execute(select(cv.c.conversation_id).where(cv.c.erasing)).all()
+            ev = [r.type for r in conn.execute(select(S.events.c.type).where(
+                S.events.c.conversation_id == pending))]
+        check(f"[{kind}] …the next sweep finishes them: none marked, their words gone, each "
+              f"its one conversation.erased",
+              not still and not any(_holds_text(engine, m, f"MARK-L{i}")
+                                    for i, m in enumerate(more))
+              and ev == ["conversation.erased"], (still, ev))
+
+        # A request cut off after closing hers (marked, their text there):
+        # her conversation's erasure finishes one; her erasure asked again
+        # the rest, answering them -- and on PostgreSQL it waits for a batch
+        # of hers a sweep holds, and takes it when that one rolls back.
+        left_ = [opened("U005", h2) for _ in range(3)]
+        for i, m in enumerate(left_):
+            said(m, f"MARK-C{i}", [], headers=h2)
+        with engine.begin() as conn:
+            conn.execute(update(cv).where(cv.c.conversation_id.in_(left_)).values(
+                erasing=True, erased_at=utcnow(), status="closed"))
+        one_ = ER.erase_conversation(engine, "other", left_[0])
+        gone_one = not _holds_text(engine, left_[0], "MARK-C0")
+        if kind == "postgres":
+            holder = engine.connect()
+            htx = holder.begin()
+            held_ = ER._take(holder, ER._Q_CHOOSE_ANY, {"tenant": "other", "batch": 1})
+            res_: dict = {}
+
+            def erase_fifth():
+                try:
+                    res_["got"] = ER.erase_customer(engine, "other", "U005")
+                except Exception as e:  # noqa: BLE001
+                    res_["got"] = e
+            t_ = threading.Thread(target=erase_fifth)
+            t_.start()
+            t_.join(1.0)
+            waited_ = t_.is_alive() and len(held_) == 1
+            htx.rollback()
+            holder.close()
+            t_.join(30)
+            again_ = res_.get("got")
+        else:
+            waited_, again_ = True, ER.erase_customer(engine, "other", "U005")
+        with engine.connect() as conn:
+            marked_ = conn.execute(select(cv.c.conversation_id).where(cv.c.erasing)).all()
+        check(f"[{kind}] a conversation closed for erasure, its text not reached: its own "
+              f"erasure erases it now (true); her erasure asked again erases the rest and "
+              f"answers them"
+              + (" -- waiting for the one a sweep held, taken when it rolled back"
+                 if kind == "postgres" else ""),
+              one_ is True and gone_one and waited_ and isinstance(again_, ER.Erased)
+              and sorted(again_.conversations) == sorted(left_[1:]) and not marked_
+              and not any(_holds_text(engine, m, f"MARK-C{i}") for i, m in enumerate(left_)),
+              (one_, gone_one, waited_, again_, marked_))
+
+        # Each conversation counted once, by whichever erases its text: her
+        # erasure the two its batches took, not the one a conversation's
+        # erasure took between her closing and her batches; a sweep's
+        # finishing as the storefront's request, not as retention.
+        import re as re_
+        from pasarbench.service.config import Settings as Settings_
+        from pasarbench.service.observability import Metrics as Metrics_
+
+        def requested():
+            m_ = re_.search(r'pasar_conversations_erased_total\{why="request"\} ([0-9.]+)',
+                            c.get("/metrics").text)
+            return float(m_.group(1)) if m_ else 0.0
+        n3 = [opened("U003", h2) for _ in range(3)]
+        for i, m in enumerate(n3):
+            said(m, f"MARK-N{i}", [], headers=h2)
+        real_take, first_ = ER._erase_taken, []
+
+        def one_taken_first(*a_, **kw):
+            if not first_:
+                first_.append(ER.erase_conversation(engine, "other", n3[0]))
+            return real_take(*a_, **kw)
+        count0 = requested()
+        ER._erase_taken = one_taken_first
+        try:
+            r3 = c.post("/v1/customers/U003/erase", headers=h2)
+        finally:
+            ER._erase_taken = real_take
+        count1 = requested()
+        n6 = [opened("U006", h2) for _ in range(2)]
+        for i, m in enumerate(n6):
+            said(m, f"MARK-P{i}", [], headers=h2)
+        with engine.begin() as conn:
+            conn.execute(update(cv).where(cv.c.conversation_id.in_(n6)).values(
+                erasing=True, erased_at=utcnow(), status="closed"))
+        m6 = Metrics_()
+        ER.Sweeper(engine, Settings_(), metrics=m6).once()
+        check(f"[{kind}] each conversation's erasure counted once, by whichever erased its "
+              f"text: her erasure's batches 2 of the 3 it closed (a conversation's erasure took "
+              f"the other); a sweep finishing a customer's 2 as requested, not as retention",
+              r3.status_code == 200 and sorted(r3.json()["erased"]) == sorted(n3)
+              and first_ == [True] and count1 - count0 == 2
+              and m6.conversations_erased.labels("request")._value.get() == 2
+              and m6.conversations_erased.labels("retention")._value.get() == 0,
+              (r3.text, first_, count0, count1,
+               m6.conversations_erased.labels("request")._value.get()))
+
+        # Retention: a conversation with a write erased by a sweep keeps its
+        # customer's world; one with reads only does not.
+        w = opened(other_user)
+        said(w, "MARK-RW", [verify(other_user),
+                            ("send_message_to_seller", {"order_id": "O1005",
+                                                        "message": "MARK-RW msg"})])
+        r_ = opened("U006")
+        said(r_, "MARK-RR", [("get_order", {"order_id": "O1007"})])
+        with engine.begin() as conn:
+            conn.execute(update(cv).where(cv.c.conversation_id.in_([w, r_, o1])).values(
+                created_at=utcnow() - timedelta(days=40),
+                updated_at=utcnow() - timedelta(days=40)))
+        n = ER.sweep(engine, 30)
+        with engine.connect() as conn:
+            snaps = {r.user_id: (r.why, r.write_seq) for r in conn.execute(
+                select(S.world_snapshots).where(S.world_snapshots.c.tenant_id == "acme"))}
+        seq_now = row(cu, "user_id", other_user)["write_seq"]
+        check(f"[{kind}] a retention sweep erasing a customer's write keeps her world, at her "
+              f"write now (why 'retention'); one of reads only, none",
+              n == 3 and snaps.get(other_user) == ("retention", seq_now) and "U006" not in snaps,
+              (n, snaps))
+        # A write of hers after the snapshot: run from it, and compared.
+        after_w = opened(other_user)
+        said(after_w, "MARK-AW", [verify(other_user),
+                                  ("send_message_to_seller", {"order_id": "O1005",
+                                                              "message": "after"})])
+        rep = replay_tenant(engine, "acme")
+        check(f"[{kind}] replay: her write after the snapshot run from it and identical, her "
+              f"rows compared; the customers of erased writes all from their snapshots, none "
+              f"left out",
+              rep["ok"] and rep["erased"]["customers_left_out"] == 0
+              and rep["erased"]["customers_from_snapshots"] == 4
+              and rep["calls"] == rep["identical"] and rep["writes"] == 1, rep)
+        # A snapshot is taken again only for a write it does not cover: her
+        # later write erased first takes one; her earlier then, none.
+        after_w2 = opened(other_user)
+        said(after_w2, "MARK-AW2", [verify(other_user),
+                                    ("send_message_to_seller", {"order_id": "O1005",
+                                                                "message": "after 2"})])
+
+        def snap_of(u):
+            with engine.connect() as conn:
+                return conn.execute(select(S.world_snapshots.c.why, S.world_snapshots.c.write_seq,
+                                           S.world_snapshots.c.taken_at).where(
+                    S.world_snapshots.c.tenant_id == "acme",
+                    S.world_snapshots.c.user_id == u)).one()
+        ER.erase_conversation(engine, "acme", after_w2)
+        took_ = snap_of(other_user)
+        ER.erase_conversation(engine, "acme", after_w)
+        kept_ = snap_of(other_user)
+        rep = replay_tenant(engine, "acme")
+        check(f"[{kind}] a conversation's erasure takes her snapshot again only for a write it "
+              f"does not cover: her later write's, at her write now; then her earlier one's, "
+              f"none (the snapshot as it was) -- and replay starts her from it, none left out",
+              took_.why == "request" and took_.write_seq == seq_now + 2
+              and tuple(kept_) == tuple(took_) and rep["ok"]
+              and rep["erased"]["customers_left_out"] == 0
+              and rep["erased"]["customers_from_snapshots"] == 4,
+              (seq_now, tuple(took_), tuple(kept_), rep["erased"]))
+        # An erased write past a snapshot -- as one erased with no snapshot
+        # (by v90, during a rolling upgrade) leaves -- and she is left out.
+        with engine.begin() as conn:
+            conn.execute(update(S.world_snapshots).where(
+                S.world_snapshots.c.user_id == other_user).values(write_seq=0))
+        rep = replay_tenant(engine, "acme")
+        check(f"[{kind}] replay: an erased write past her snapshot -- she is left out, her "
+              f"calls not run, her rows compared on neither side; still ok",
+              rep["ok"] and rep["erased"]["customers_left_out"] == 1
+              and rep["erased"]["customers_from_snapshots"] == 3, rep["erased"])
+        # Two erasures of hers committing out of order: the later's stands.
+        q = ER._Q_SNAPSHOT[engine.dialect.name]
+        stood = []
+        with engine.begin() as conn:
+            for seq_ in (9, 7, 11):
+                conn.execute(q, {"tenant_id": "acme", "user_id": "U006", "write_seq": seq_,
+                                 "why": f"w{seq_}", "rows": {}, "taken_at": utcnow()})
+                stood.append(tuple(conn.execute(
+                    select(S.world_snapshots.c.write_seq, S.world_snapshots.c.why)
+                    .where(S.world_snapshots.c.user_id == "U006")).one()))
+        check(f"[{kind}] a snapshot over hers only if it is no earlier: 9, then 7 (kept 9), "
+              f"then 11", stood == [(9, "w9"), (9, "w9"), (11, "w11")], stood)
+
+        # An opening of hers as her erasure holds her row: it waits, and is
+        # refused once the erasure commits.
+        fifth = "U006"
+        result = {}
+        locked = engine.connect()
+        tx = locked.begin()
+        locked.execute(ER._Q_CUSTOMER, {"tenant": "acme", "user": fifth})
+        locked.execute(update(cu).where(cu.c.tenant_id == "acme", cu.c.user_id == fifth)
+                       .values(erased_at=utcnow()))
+
+        def open_hers():
+            try:
+                result["got"] = rt.open_conversation("acme", fifth)
+            except Exception as e:  # noqa: BLE001
+                result["got"] = e
+        th = threading.Thread(target=open_hers)
+        th.start()
+        th.join(1.0)
+        waited = th.is_alive()
+        tx.commit()
+        locked.close()
+        th.join(10)
+        check(f"[{kind}] an opening for her while her erasure holds her row waits for it, and "
+              f"is refused once it commits (customer-erased) -- none opened for her",
+              waited and isinstance(result.get("got"), E_.CustomerErased), (waited, result))
+
+        # And the other way: her erasure while an opening of hers is under
+        # way (its conversation written, not committed) waits for it, and
+        # closes and erases what it opened.
+        from pasarbench.service import runtime as R_
+        sixth = "U001"
+        inside, release = threading.Event(), threading.Event()
+        real_event = R_._event
+
+        def held_event(conn_, cid_, turn_, kind_, data_):
+            out_ = real_event(conn_, cid_, turn_, kind_, data_)
+            if kind_ == "conversation.opened" and not release.is_set():
+                inside.set()
+                release.wait(10)
+            return out_
+        R_._event = held_event
+        opening, erasing = {}, {}
+        try:
+            def open_sixth():
+                try:
+                    opening["got"] = rt.open_conversation("acme", sixth)["conversation_id"]
+                except Exception as e:  # noqa: BLE001
+                    opening["got"] = e
+
+            def erase_sixth():
+                try:
+                    erasing["got"] = ER.erase_customer(engine, "acme", sixth)
+                except Exception as e:  # noqa: BLE001
+                    erasing["got"] = e
+            t_open = threading.Thread(target=open_sixth)
+            t_open.start()
+            inside.wait(10)
+            t_erase = threading.Thread(target=erase_sixth)
+            t_erase.start()
+            t_erase.join(1.0)
+            erase_waited = t_erase.is_alive()
+            release.set()
+            t_open.join(10)
+            t_erase.join(30)
+        finally:
+            R_._event = real_event
+        got_ = erasing.get("got")
+        with engine.connect() as conn:
+            state_ = conn.execute(select(cv.c.status, cv.c.erased_at, cv.c.erasing).where(
+                cv.c.conversation_id == opening.get("got"))).first()
+        check(f"[{kind}] her erasure while an opening of hers is under way waits for it "
+              f"(FOR UPDATE against its FOR KEY SHARE), then closes and erases the conversation "
+              f"it opened -- none of hers left open",
+              erase_waited and isinstance(opening.get("got"), str)
+              and isinstance(got_, ER.Erased) and opening["got"] in got_.conversations
+              and got_.world and state_ is not None and state_.status == "closed"
+              and state_.erased_at is not None and not state_.erasing,
+              (erase_waited, opening, got_, state_))
+    engine.dispose()
+
+
+def _rows(engine, table, tenant_id):
+    from sqlalchemy import select
+    with engine.connect() as conn:
+        return [dict(r._mapping) for r in conn.execute(
+            select(table).where(table.c.tenant_id == tenant_id))]
+
+
+def _holds_text(engine, cid, mark):
+    from sqlalchemy import select
+    from pasarbench.service import schema as S
+    with engine.connect() as conn:
+        rows = [dict(r._mapping) for t in (S.messages, S.events, S.tool_calls, S.actions)
+                for r in conn.execute(select(t).where(t.c.conversation_id == cid))]
+    return mark in json.dumps(rows, default=str)
+
+
+def test_erasing_every_word(kind: str = "sqlite"):
+    """(the review of v91) Her world's every kind of words erased -- refunds',
+    returns', escalations', seller messages', credit grants' and vouchers' --
+    at every order of hers, however many a statement takes; and nobody else's:
+    another customer's, hers at another tenant (its orders the same ids). Her
+    closing run again after a deadlock. Replay with a call before a snapshot,
+    and with a snapshot of hers at each of two tenants. On PostgreSQL, an
+    opening not held up by a write of hers, and a batch that passes over a
+    conversation another eraser holds."""
+    print(f"erasing every word [{kind}]")
+    import contextlib
+    import threading
+    import types
+    from sqlalchemy import select, text, update
+    from pasarbench.service import erasure as ER
+    from pasarbench.service import schema as S
+    from pasarbench.service import store as _store
+    from pasarbench.service.replay import replay_tenant
+    from pasarbench.db import Database
+
+    seed_ = Database.fresh().tables
+    owner, other_user, reader = "U002", "U004", "U006"
+    engine, url = database(kind, "erasing_every_word")
+    app = make_app(engine, url)
+    rt = app.state.runtime
+
+    def verify(u):
+        return ("verify_identity", {"user_id": u, "phone_last4": seed_["users"][u][
+            "verified_phone_last4"]})
+
+    def words(u, order, item, cur, method, mark):
+        return [verify(u),
+                ("issue_refund", {"order_id": order, "amount_minor": 100, "method": method,
+                                  "reason": f"{mark}-REFUND"}),
+                ("check_return_eligibility", {"order_id": order, "order_item_id": item}),
+                ("initiate_return", {"order_id": order, "order_item_id": item,
+                                     "reason": f"{mark}-RETURN",
+                                     "photo_evidence_provided": False}),
+                ("issue_store_credit", {"user_id": u, "amount_minor": 100, "currency": cur,
+                                        "reason": f"{mark}-CREDIT"}),
+                ("issue_goodwill_voucher", {"user_id": u, "amount_minor": 100,
+                                            "currency": cur, "reason": f"{mark}-VOUCHER"}),
+                ("escalate_to_human", {"order_id": order, "category": "other",
+                                       "reason": f"{mark}-ESC"}),
+                ("send_message_to_seller", {"order_id": order, "message": f"{mark}-SELLER"})]
+
+    kinds = {S.refunds: "reason", S.returns: "reason", S.escalations: "reason",
+             S.seller_messages: "message", S.store_credit_grants: "reason",
+             S.vouchers: "reason"}
+
+    def texts(tenant_id):
+        """Every reason and message in the tenant's world, and its tickets'."""
+        with engine.connect() as conn:
+            out = sorted(r[0] for t, col in kinds.items() for r in conn.execute(
+                select(t.c[col]).where(t.c.tenant_id == tenant_id)))
+            out += sorted(r.payload.get("reason", "") for r in conn.execute(
+                select(S.outbox.c.payload).where(S.outbox.c.tenant_id == tenant_id)))
+        return out
+
+    def last4(tenant_id):
+        with engine.connect() as conn:
+            return dict(conn.execute(select(S.payments.c.payment_id, S.payments.c.instrument_last4)
+                                     .where(S.payments.c.tenant_id == tenant_id)).all())
+
+    with client(app) as c:
+        h = tenant(c, "acme")
+        h2 = tenant(c, "other")
+
+        def turn(headers, user, calls, opened=None):
+            cid = opened or c.post("/v1/conversations", headers=headers,
+                                   json={"user_id": user}).json()["conversation_id"]
+            rt.registry.backend = lambda spec: Plan(calls)
+            r = c.post(f"/v1/conversations/{cid}/messages", headers=headers,
+                       json={"content": "please help"})
+            assert r.status_code == 200, r.text
+            return cid
+
+        mine = turn(h, owner, words(owner, "O1009", "OI9", "SGD", "card", "MARK-OWN"))
+        turn(h, other_user, words(other_user, "O1005", "OI5", "THB", "ewallet", "MARK-OTHER"))
+        x = turn(h2, owner, words(owner, "O1009", "OI9", "SGD", "card", "MARK-ELSE"))
+        # One of reads: a read, then a write erased (her snapshot), then a read.
+        r1 = turn(h, reader, [("get_order", {"order_id": "O1007"})])
+        w1 = turn(h, reader, [verify(reader), ("send_message_to_seller", {
+            "order_id": "O1007", "message": "MARK-READER"})])
+        c.post(f"/v1/conversations/{w1}/erase", headers=h)
+        turn(h, reader, [("get_order", {"order_id": "O1007"})])
+        before = (texts("acme"), texts("other"), last4("other"))
+        check(f"[{kind}] (set-up) each kind of words written, for her, another customer, and "
+              f"her at another tenant",
+              all(sum(1 for t_ in before[i] if t_.startswith(m_)) == 7
+                  for i, m_ in ((0, "MARK-OWN"), (0, "MARK-OTHER"), (1, "MARK-ELSE")))
+              and r1 and mine, before)
+        # Her conversation erased first: a snapshot of her world as it is
+        # (her words in it), which her erasure's must replace.
+        c.post(f"/v1/conversations/{mine}/erase", headers=h)
+
+        # Her erasure, a statement an order (CHUNK 1: three), its closing's
+        # first try lost to a deadlock.
+        class Deadlock(Exception):
+            orig = types.SimpleNamespace(sqlstate="40P01")
+        real_tx, real_chunk, tries = ER.transaction, ER.CHUNK, []
+
+        @contextlib.contextmanager
+        def deadlocking(engine_, **kw):
+            tries.append(1)
+            if len(tries) == 1:
+                raise Deadlock("deadlock detected")
+            with real_tx(engine_, **kw) as conn_:
+                yield conn_
+        ER.transaction, ER.CHUNK = deadlocking, 1
+        try:
+            try:
+                done = ER.erase_customer(engine, "acme", owner)
+            except Deadlock as e:
+                done = e
+        finally:
+            ER.transaction, ER.CHUNK = real_tx, real_chunk
+        acme, other = texts("acme"), texts("other")
+        pays = last4("acme")
+        with engine.connect() as conn:
+            snap = conn.execute(select(S.world_snapshots).where(
+                S.world_snapshots.c.tenant_id == "acme",
+                S.world_snapshots.c.user_id == owner)).one()
+            now_seq = conn.execute(select(S.customers.c.write_seq).where(
+                S.customers.c.tenant_id == "acme", S.customers.c.user_id == owner)).scalar()
+        snap_text = json.dumps(snap.rows, default=str)
+        check(f"[{kind}] her erasure's snapshot replaces the one her conversation's erasure "
+              f"took: why 'customer', at her write now, none of her words nor her name in it",
+              snap.why == "customer" and snap.write_seq == now_seq
+              and "MARK-OWN" not in snap_text and seed_["users"][owner]["name"] not in snap_text,
+              (snap.why, snap.write_seq, now_seq))
+        check(f"[{kind}] her erasure's closing run again after a deadlock; every reason and "
+              f"message of hers 'erased' -- refunds, returns, escalations, seller messages, "
+              f"credit grants, vouchers, her ticket -- at each of her orders, a statement an "
+              f"order; her cards' digits none",
+              isinstance(done, ER.Erased) and done.world
+              and not any("MARK-OWN" in t_ for t_ in acme)
+              and acme.count("erased") == 7
+              and all(pays[p_] is None for p_ in ("PAY2", "PAY3", "PAY9")), (done, acme, pays))
+        check(f"[{kind}] …another customer's words as they were, her ticket too; hers at "
+              f"another tenant (the same order ids) as they were, her cards' digits too",
+              sum(1 for t_ in acme if t_.startswith("MARK-OTHER")) == 7
+              and other == before[1] and last4("other") == before[2]
+              and pays["PAY5"] == seed_["payments"]["PAY5"]["instrument_last4"],
+              (acme, other, last4("other")))
+        # A snapshot of hers at the other tenant too: her conversation there erased.
+        c.post(f"/v1/conversations/{x}/erase", headers=h2)
+        reps = {t_: replay_tenant(engine, t_) for t_ in ("acme", "other")}
+        check(f"[{kind}] replay of each tenant, each with a snapshot of hers: ok -- each from "
+              f"its own; a read before a snapshot not run (one), the read after it run",
+              all(r_["ok"] for r_ in reps.values())
+              and reps["acme"]["erased"]["calls_before_snapshots"] == 1
+              and reps["acme"]["erased"]["customers_from_snapshots"] == 2
+              and reps["other"]["erased"]["customers_from_snapshots"] == 1,
+              {t_: (r_["ok"], r_["erased"], r_["world_differences"][:3], r_["mismatches"][:3])
+               for t_, r_ in reps.items()})
+
+        if kind == "postgres":
+            # An opening of hers while a write of hers holds her row (FOR NO
+            # KEY UPDATE): not held up by it (FOR KEY SHARE).
+            held = engine.connect()
+            tx = held.begin()
+            held.execute(_store._Q_SEQ_LOCKED, {"tenant": "acme", "user": "U001"})
+            got = {}
+            th = threading.Thread(target=lambda: got.setdefault(
+                "cid", rt.open_conversation("acme", "U001")["conversation_id"]))
+            th.start()
+            th.join(3)
+            waited = th.is_alive()
+            tx.rollback()
+            held.close()
+            th.join(10)
+            check("[postgres] an opening of hers while a write of hers holds her row (FOR NO "
+                  "KEY UPDATE) is not held up by it", not waited and "cid" in got, waited)
+            # A batch passes over a conversation another eraser holds.
+            cv = S.conversations
+            with engine.begin() as conn:
+                conn.execute(update(cv).where(cv.c.conversation_id == got["cid"]).values(
+                    status="closed", erased_at=cv.c.created_at, erasing=True))
+            held = engine.connect()
+            tx = held.begin()
+            held.execute(select(cv.c.conversation_id).where(cv.c.conversation_id == got["cid"])
+                         .with_for_update())
+            out = {}
+            th = threading.Thread(target=lambda: out.setdefault("n", ER.finish(engine)))
+            th.start()
+            th.join(3)
+            waited = th.is_alive()
+            tx.rollback()
+            held.close()
+            th.join(10)
+            check("[postgres] a batch passes over a conversation another eraser holds (SKIP "
+                  "LOCKED), and leaves it to that one", not waited and out.get("n") == 0,
+                  (waited, out))
+            ER.finish(engine)
+            # Her batches as a deployment's statistics plan them: taken when
+            # none of hers was erasing (a conversation is, only between her
+            # closing and its batch).
+            many = "U005"
+            src = rt.open_conversation("acme", many)["conversation_id"]
+            cols = [col.name for col in cv.c]
+            with engine.begin() as conn:
+                exprs = ", ".join("'cv_fd' || lpad(to_hex(g), 22, '0')"
+                                  if c_ == "conversation_id" else c_ for c_ in cols)
+                conn.execute(text(f"INSERT INTO conversations ({', '.join(cols)}) SELECT "
+                                  f"{exprs} FROM conversations, generate_series(1, 2499) g "
+                                  f"WHERE conversation_id = :src"), {"src": src})
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                conn.execute(text("ANALYZE conversations"))
+            real_take, sizes = ER._erase_taken, []
+
+            def counted(*a_, **kw):
+                got_ = real_take(*a_, **kw)
+                sizes.append(len(got_))
+                return got_
+            ER._erase_taken = counted
+            try:
+                ER.erase_customer(engine, "acme", many)
+            finally:
+                ER._erase_taken = real_take
+            check(f"[postgres] her erasure's batches CHUNK ({ER.CHUNK:,}) conversations each -- "
+                  f"2,500: 1,000, 1,000, 500, then none -- with the statistics a deployment "
+                  f"has (taken when none was erasing)", sizes == [1000, 1000, 500, 0], sizes)
+    engine.dispose()
+
+
 def test_erasure_plans():
     """[postgres] Erasure's statements on a tenant among others (v89): each by
     an index -- and a retention sweep through ix_conversations_unerased, which
     a tenant's years already erased have left, as sent and as a cached plan
-    has it."""
+    has it. And a customer's world's (v91): her rows by her tenant's indexes,
+    her conversations' batches through ix_conversations_erasing."""
     print("erasure's plans [postgres]")
     import re as _re
     from datetime import timedelta
@@ -5365,6 +6352,46 @@ def test_erasure_plans():
                           f"status_code, response, created_at, expires_at) SELECT tenant_id, "
                           f"'open-' || conversation_id, 'h', 'completed', 201, 'x', now(), "
                           f"now() + interval '1 day' {mine}"))
+        # v91: one customer of other's being erased (her ten conversations
+        # closed, their text yet to go); and each customer more an order, a
+        # row in each of its tables and of hers, and a ticket.
+        conn.execute(text("UPDATE conversations SET erasing = true, erased_at = now(), "
+                          "status = 'closed' WHERE tenant_id = 'other' AND user_id = 'C00042'"))
+        g_ = ("FROM generate_series(1, 2000) g, (VALUES ('acme'), ('other')) t(tid)")
+        cid_ = "'C' || lpad(g::text, 5, '0')"
+        oid_ = "'OC' || lpad(g::text, 5, '0')"
+        for table_, columns_, values_ in (
+                ("orders", "order_id, user_id, seller_id, status, payment_method, currency, "
+                 "subtotal_minor, shipping_minor, discount_minor, total_minor, created, source, "
+                 "shipping_address, version",
+                 f"{oid_}, {cid_}, 'S001', 'delivered', 'card', 'MYR', 100, 0, 0, 100, "
+                 f"'2026-11-01 10:00', 'app', 'an address', 1"),
+                ("order_items", "order_item_id, order_id, product_id, qty, unit_price_minor, "
+                 "item_status, version", f"'XOI' || g, {oid_}, 'P001', 1, 100, 'delivered', 1"),
+                ("payments", "payment_id, order_id, method, status, amount_minor, currency, paid, "
+                 "instrument_last4, version",
+                 f"'XPY' || g, {oid_}, 'card', 'captured', 100, 'MYR', '2026-11-01 10:00', "
+                 f"'1234', 1"),
+                ("refunds", "refund_id, order_id, amount_minor, currency, method, reason, status, "
+                 "created", f"'XRF' || g, {oid_}, 100, 'MYR', 'card', 'r', 'done', 'x'"),
+                ("returns", "return_id, order_id, order_item_id, reason, photo_evidence, status, "
+                 "created", f"'XRT' || g, {oid_}, 'XOI' || g, 'r', false, 'open', 'x'"),
+                ("escalations", "escalation_id, order_id, category, reason, status, created",
+                 f"'XES' || g, {oid_}, 'other', 'r', 'open', 'x'"),
+                ("seller_messages", "message_id, order_id, seller_id, message, created",
+                 f"'XSM' || g, {oid_}, 'S001', 'm', 'x'"),
+                ("store_credit_grants", "grant_id, user_id, amount_minor, currency, reason, "
+                 "created", f"'XGR' || g, {cid_}, 100, 'MYR', 'r', 'x'"),
+                ("vouchers", "voucher_id, user_id, amount_minor, currency, reason, created",
+                 f"'XVO' || g, {cid_}, 100, 'MYR', 'r', 'x'")):
+            conn.execute(text(f"INSERT INTO {table_} (tenant_id, pos, {columns_}) "
+                              f"SELECT tid, 100000 + g, {values_} {g_}"))
+        conn.execute(text(f"INSERT INTO outbox (tenant_id, topic, payload, user_id) SELECT tid, "
+                          f"'escalation.created', '{{\"reason\": \"r\"}}', {cid_} {g_}"))
+        # And a snapshot of each customer, as a tenant's sweeps leave.
+        conn.execute(text("INSERT INTO world_snapshots (tenant_id, user_id, write_seq, why, rows, "
+                          "taken_at) SELECT tenant_id, user_id, write_seq, 'retention', '{}', "
+                          "now() FROM customers"))
         conn.execute(text("ANALYZE"))
 
     now = utcnow()
@@ -5399,6 +6426,26 @@ def test_erasure_plans():
         "tool calls": (ER._Q_TOOL_CALLS, {"cids": some}),
         "actions": (ER._Q_ACTIONS, {"cids": some}),
         "kept answers": (ER._Q_KEYS, {"tenant": "other", "cids": some}),
+        # v91: a customer's erasure -- her row, her closing's kept answers,
+        # her world -- and the batches after.
+        "her row, locked": (ER._Q_CUSTOMER, {"tenant": "other", "user": "C00042"}),
+        "her kept answers": (ER._Q_KEYS_HERS, {"tenant": "other", "user": "C00042"}),
+        "her batch chosen": (ER._Q_CHOOSE_HERS, {"tenant": "other", "user": "C00042",
+                                                 "batch": ER.CHUNK}),
+        "a sweep's leftover batch chosen": (ER._Q_CHOOSE_ANY, {"tenant": "other",
+                                                               "batch": ER.BATCH}),
+        "a batch taken": (ER._Q_TAKEN, {"cids": some}),
+        "tenants with leftovers": (ER._Q_ERASING, {}),
+        "her row erased": (ER._Q_ERASE_HER, {"tenant": "other", "user": "C00042", "now": now}),
+        "her orders": (ER._Q_HER_ORDERS, {"tenant": "other", "user": "C00042"}),
+        "her orders erased": (ER._Q_ERASE_ORDERS, {"tenant": "other", "user": "C00042"}),
+        **{f"her {q.table.name} erased": (q, {"tenant": "other", "orders": ["OC00042"]})
+           for q in ER._Q_ERASE_OF_ORDERS},
+        **{f"her {q.table.name} erased": (q, {"tenant": "other", "user": "C00042"})
+           for q in ER._Q_ERASE_OF_HERS},
+        "her tickets": (ER._Q_TICKETS, {"tenant": "other", "user": "C00042"}),
+        "the tickets naming no one": (ER._Q_TICKETS_UNNAMED, {"tenant": "other"}),
+        "the writers of a batch": (ER._Q_WRITERS, {"cids": some}),
     }
     expect = {"sweep's look (acme)": "ix_conversations_unerased",
               "sweep's look (other, from where a batch ended)": "ix_conversations_unerased",
@@ -5409,19 +6456,38 @@ def test_erasure_plans():
               "a customer's left": "ix_conversations_tenant_user",
               "messages": "pk_messages", "events": "ix_events_conversation",
               "tool calls": "pk_tool_calls", "actions": "pk_actions",
-              "kept answers": "ix_idempotency_keys_conversation"}
+              "kept answers": "ix_idempotency_keys_conversation",
+              "her row, locked": "pk_customers",
+              "her kept answers": "ix_idempotency_keys_conversation",
+              "her batch chosen": "ix_conversations_erasing",
+              "a sweep's leftover batch chosen": "ix_conversations_erasing",
+              "a batch taken": "pk_conversations",
+              "tenants with leftovers": "ix_conversations_erasing",
+              "her row erased": "pk_customers", "her orders": "ix_orders_tenant_user",
+              "her orders erased": "ix_orders_tenant_user",
+              **{f"her {q.table.name} erased": f"ix_{q.table.name}_tenant_order"
+                 for q in ER._Q_ERASE_OF_ORDERS},
+              **{f"her {q.table.name} erased": f"ix_{q.table.name}_tenant_user"
+                 for q in ER._Q_ERASE_OF_HERS},
+              "her tickets": "ix_outbox_tenant_user",
+              "the tickets naming no one": "ix_outbox_tenant_user",
+              "the writers of a batch": "pk_tool_calls"}
     placeholder = _re.compile(r"%\((\w+)\)s(::[A-Z][A-Z ]*(?:\(\d+\))?)?")
-    sent: dict = {}
     with engine.connect() as conn:
         nxt = [r.conversation_id for r in conn.execute(
             ER._Q_AGED, statements["sweep's look (other, from where a batch ended)"][1])]
-    with engine.connect() as conn:
-        # Each statement as it is sent -- its IN list expanded, its JSON
-        # cast -- run once and rolled back.
-        for name, (stmt, params) in statements.items():
-            seen: list = []
 
-            def grab(conn_, cursor, statement, parameters, context, executemany, seen=seen):
+    def nodes(plan):
+        yield plan
+        for p_ in plan.get("Plans", ()):
+            yield from nodes(p_)
+
+    def plans(stmt, params):
+        """stmt EXPLAINed as it is sent -- its IN list expanded, its JSON
+        cast -- run once and rolled back; and as a cached plan has it."""
+        seen: list = []
+        with engine.connect() as conn:
+            def grab(conn_, cursor, statement, parameters, context, executemany):
                 seen.append((statement, parameters))
             event.listen(conn, "before_cursor_execute", grab)
             tx = conn.begin()
@@ -5430,48 +6496,48 @@ def test_erasure_plans():
             finally:
                 tx.rollback()
                 event.remove(conn, "before_cursor_execute", grab)
-            sent[name] = seen[-1]
-
-    def nodes(plan):
-        yield plan
-        for p_ in plan.get("Plans", ()):
-            yield from nodes(p_)
-    got, bad, looked = {}, {}, {}
-    raw = engine.raw_connection()
-    try:
-        dbapi = raw.driver_connection
-        cur = dbapi.cursor()
-        for name, (stmt, params) in statements.items():
-            sql_, values = sent[name]
+        sql_, values = seen[-1]
+        raw = engine.raw_connection()
+        try:
+            dbapi = raw.driver_connection
+            cur = dbapi.cursor()
             cur.execute("BEGIN")
             cur.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql_, values)
             custom = cur.fetchone()[0][0]["Plan"]
             names: list[str] = []
 
-            def sub(m, names=names):
+            def sub(m):
                 if m.group(1) not in names:
                     names.append(m.group(1))
                 return f"${names.index(m.group(1)) + 1}{m.group(2) or ''}"
             cur.execute("SET LOCAL plan_cache_mode = force_generic_plan")
             cur.execute("PREPARE e_plan AS " + placeholder.sub(sub, sql_))
             literals = [psql.Literal(values[n_]).as_string(dbapi) for n_ in names]
-            cur.execute("EXPLAIN (FORMAT JSON) EXECUTE e_plan(" + ", ".join(literals) + ")")
+            cur.execute("EXPLAIN (FORMAT JSON) EXECUTE e_plan"
+                        + (f"({', '.join(literals)})" if literals else ""))
             generic = cur.fetchone()[0][0]["Plan"]
             cur.execute("DEALLOCATE e_plan")
             cur.execute("ROLLBACK")
-            for which, plan in (("custom", custom), ("generic", generic)):
-                ix = sorted({n_.get("Index Name") for n_ in nodes(plan) if n_.get("Index Name")})
-                scans = sorted({n_["Relation Name"] for n_ in nodes(plan)
-                                if n_["Node Type"] in ("Seq Scan", "Bitmap Heap Scan")
-                                and n_.get("Relation Name")})
-                got[(name, which)] = (ix, scans)
-                if expect[name] not in ix or scans:
-                    bad[(name, which)] = (ix, scans)
-            if name.startswith("sweep's look"):
-                looked[name] = (custom.get("Actual Rows"), custom.get("Shared Hit Blocks", 0)
-                                + custom.get("Shared Read Blocks", 0))
-    finally:
-        raw.close()
+        finally:
+            raw.close()
+        return custom, generic
+
+    def read_by(plan):
+        """The indexes a plan reads, and the tables it scans."""
+        return (sorted({n_.get("Index Name") for n_ in nodes(plan) if n_.get("Index Name")}),
+                sorted({n_["Relation Name"] for n_ in nodes(plan)
+                        if n_["Node Type"] in ("Seq Scan", "Bitmap Heap Scan")
+                        and n_.get("Relation Name")}))
+    got, bad, looked = {}, {}, {}
+    for name, (stmt, params) in statements.items():
+        custom, generic = plans(stmt, params)
+        for which, plan in (("custom", custom), ("generic", generic)):
+            ix, scans = got[(name, which)] = read_by(plan)
+            if expect[name] not in ix or scans:
+                bad[(name, which)] = (ix, scans)
+        if name.startswith("sweep's look"):
+            looked[name] = (custom.get("Actual Rows"), custom.get("Shared Hit Blocks", 0)
+                            + custom.get("Shared Read Blocks", 0))
     check(f"[postgres] erasure's {len(statements)} statements on a tenant among others "
           f"(20,000 conversations each): each by its index, no scan of a table -- as sent and "
           f"as a cached plan has it", not bad, bad)
@@ -5491,6 +6557,14 @@ def test_erasure_plans():
           "waits for the erasure, and blocks no other reader",
           "FOR SHARE" in str(A_._Q_ERASED.compile(dialect=engine.dialect)))
     erased = ER.sweep(engine, None, batch=ER.BATCH)
+    with engine.connect() as conn:
+        leftover = conn.execute(text("SELECT count(*) FROM conversations WHERE erasing")).scalar()
+        gone = conn.execute(text("SELECT count(*) FROM messages m JOIN conversations c USING "
+                                 "(conversation_id) WHERE c.user_id = 'C00042' AND "
+                                 "c.tenant_id = 'other'")).scalar()
+    check("[postgres] a sweep with no period finishes what an erasure left: her ten "
+          "conversations' text erased, none left marked -- and erases nothing else",
+          erased == 0 and leftover == 0 and gone == 0, (erased, leftover, gone))
     with engine.begin() as conn:
         conn.execute(text("UPDATE tenants SET retention_days = 30 WHERE tenant_id = 'acme'"))
     t0 = time.monotonic()
@@ -5500,6 +6574,9 @@ def test_erasure_plans():
           f"({took * 1000:.0f} ms), and other's none (it has no period)", erased == 20, erased)
     many = 66000
     with engine.begin() as conn:
+        # Her conversations' statistics as a deployment's are when she is
+        # erased: hers counted, none erasing -- not analyzed after her close.
+        conn.execute(text("ALTER TABLE conversations SET (autovacuum_enabled = false)"))
         exprs = ", ".join(
             "'cv_fc' || lpad(to_hex(g), 22, '0')" if c_ == "conversation_id"
             else "'C00001'" if c_ == "user_id" else "now()" if c_ in ("created_at", "updated_at")
@@ -5510,15 +6587,47 @@ def test_erasure_plans():
         conn.execute(text("INSERT INTO messages (conversation_id, seq, turn, role, content, "
                           "platform, created_at) SELECT conversation_id, 1, 1, 'user', 'x', "
                           "false, now() FROM conversations WHERE conversation_id LIKE 'cv_fc%'"))
+    with engine.connect() as conn:
+        conn.execute(text("ANALYZE conversations"))
+        conn.commit()
     t0 = time.monotonic()
-    # As the CLI erases a customer: an operator's, with no deadline. What
-    # is checked is that all are erased past a statement's parameters; on
-    # a machine that is busy, one of these statements outlasted the
-    # request's 10 s (the API's bound, documented).
-    from pasarbench.service.store import deadline as _no_bound
-    with _no_bound(None):
+    # As the API erases a customer (v91), each transaction bounded as a
+    # request's is: her conversations closed in one, their text CHUNK a
+    # transaction after. (v89's one transaction needed the CLI's no bound:
+    # on a busy machine one statement outlasted the request's 10 s.)
+    real_take, sizes, taking = ER._erase_taken, [], {}
+
+    def sized(*a_, **kw):
+        if not taking:
+            # Before her first batch, on the statistics it runs on: a
+            # batch's ids taken by its primary key, not the erasing index
+            # read whole for each (v91's second review: 97 s of 103).
+            with engine.connect() as conn:
+                first = [r[0] for r in conn.execute(text(
+                    "SELECT conversation_id FROM conversations WHERE erasing AND "
+                    "tenant_id = 'acme' AND user_id = 'C00001' LIMIT :n"), {"n": ER.CHUNK})]
+            taking.update(zip(("custom", "generic"),
+                              map(read_by, plans(ER._Q_TAKEN, {"cids": first}))))
+        got = real_take(*a_, **kw)
+        sizes.append(len(got))
+        return got
+    ER._erase_taken = sized
+    try:
         hers = ER.erase_customer(engine, "acme", "C00001")
+    finally:
+        ER._erase_taken = real_take
     took = time.monotonic() - t0
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE conversations RESET (autovacuum_enabled)"))
+    check(f"[postgres] …on statistics from before she was closed (none erasing), each batch "
+          f"at most CHUNK ({ER.CHUNK:,}): {len(sizes) - 1} batches, the largest "
+          f"{max(sizes):,} -- chosen in a statement of their own (as an UPDATE's IN "
+          f"(SELECT ... LIMIT), the planner ran it again for each row, and took all)",
+          len(sizes) >= many // ER.CHUNK and max(sizes) <= ER.CHUNK, sizes[:5])
+    check("[postgres] …each batch taken by its ids' primary key, as sent and as a cached plan "
+          "has it -- not the partial index of every erasing conversation, read whole for each",
+          all("pk_conversations" in ix and not scans for ix, scans in taking.values())
+          and len(taking) == 2, taking)
     with engine.connect() as conn:
         left_ = conn.execute(ER._Q_HERS_LEFT, {"tenant": "acme", "user": "C00001"}).scalar()
         said_ = conn.execute(text("SELECT count(*) FROM messages "
@@ -5526,11 +6635,14 @@ def test_erasure_plans():
         marks_ = conn.execute(text("SELECT count(*) FROM events WHERE type = "
                                    "'conversation.erased' AND conversation_id LIKE 'cv_fc%'")
                               ).scalar()
+        marked_ = conn.execute(text("SELECT count(*) FROM conversations WHERE erasing")).scalar()
     check(f"[postgres] a customer with {many:,} conversations -- more than a statement takes "
-          f"parameters -- erased, all of them, in one transaction ({took:.1f} s), each "
-          f"with its conversation.erased",
-          len(hers) >= many and left_ == 0 and said_ == 0 and marks_ == many,
-          (len(hers), left_, said_, marks_))
+          f"parameters -- erased, all of them, as a request erases her ({took:.1f} s): closed "
+          f"in one transaction, their text {ER.CHUNK:,} a transaction, each bounded as a "
+          f"request's; each with its conversation.erased, none left marked",
+          len(hers.conversations) >= many and hers.world and left_ == 0 and said_ == 0
+          and marks_ == many and marked_ == 0,
+          (len(hers.conversations), left_, said_, marks_, marked_))
     engine.dispose()
 
 
@@ -8795,6 +9907,8 @@ def main() -> int:
         run(test_token_bounds)
         run(test_customer_limits, "sqlite")
         run(test_erasure, "sqlite")
+        run(test_erasing_a_world, "sqlite")
+        run(test_erasing_every_word, "sqlite")
         run(test_cors)
         run(test_turn_control)
         run(test_limits_and_budgets)
@@ -8839,6 +9953,8 @@ def main() -> int:
             run(test_customer_tokens, "postgres")
             run(test_customer_limits, "postgres")
             run(test_erasure, "postgres")
+            run(test_erasing_a_world, "postgres")
+            run(test_erasing_every_word, "postgres")
             run(test_erasure_plans)
             run(test_parity, "postgres")
             run(test_episodes, "postgres")

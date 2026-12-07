@@ -76,7 +76,7 @@ from fractions import Fraction
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
-from sqlalchemy import (Connection, Engine, bindparam, create_engine, event, func, insert,
+from sqlalchemy import (Connection, Engine, bindparam, create_engine, delete, event, func, insert,
                         literal_column, select, text, true, update)
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.exc import DataError, IntegrityError, OperationalError
@@ -1204,6 +1204,89 @@ def load_slice_at(conn: Any, tenant_id: str, user_id: str, cache: Catalog | None
     return int(r.write_seq), tables, versions
 
 
+# A customer's rows whole (v91), as erasure.py keeps them for replay: the
+# columns the tools see, where each row stands (pos) and its version -- what
+# the next writes to it read and write -- and her write_seq.
+_WHOLE = {table: (*(k for _i, k in _COLS[table]), "pos",
+                  *(("version",) if table in VERSIONED else ()),
+                  *(("write_seq",) if table == "users" else ()))
+          for table in _SLICE}
+
+
+def her_rows(conn: Any, tenant_id: str, user_id: str
+             ) -> tuple[int, dict[str, list[dict[str, Any]]]] | None:
+    """Every row of the customer's -- hers, her orders and theirs, her credit
+    grants and vouchers -- each table's in its order, as _WHOLE has them,
+    and her write_seq: one state of her world. On PostgreSQL one statement
+    (one snapshot, _Q_SLICE's), elsewhere one table a statement in the
+    caller's transaction. None if there is no such customer."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    if conn.dialect.name == "postgresql":
+        r = conn.execute(_Q_SLICE, {"tenant": tenant_id, "id": user_id}).one()
+        if r.write_seq is None:
+            return None
+        got = r._mapping
+        for table in _SLICE:
+            cols, floats = _WHOLE[table], _FLOATS[table]
+            out[table] = rows = []
+            for row in got[table] or ():
+                d = {k: row[k] for k in cols}
+                for k in floats:
+                    if d[k] is not None:
+                        d[k] = float(d[k])
+                rows.append(d)
+        return int(r.write_seq), out
+    return _her_rows_each(conn, tenant_id, user_id)
+
+
+def _her_rows_each(conn: Any, tenant_id: str, user_id: str
+                   ) -> tuple[int, dict[str, list[dict[str, Any]]]] | None:
+    """her_rows(), one table a statement: SQLite's, and the reference the
+    one statement is checked against (the tests)."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    seq = conn.execute(_Q_SEQ, {"tenant": tenant_id, "user": user_id}).scalar_one_or_none()
+    if seq is None:
+        return None
+
+    def put(table: str, rows: Any) -> list[dict[str, Any]]:
+        at = _AT[table]
+        out[table] = [{k: r[at[k]] for k in _WHOLE[table]} for r in rows]
+        return out[table]
+
+    who = {"tenant": tenant_id, "id": user_id}
+    put("users", conn.execute(_Q_USER["users"], who))
+    ids = [r["order_id"] for r in put("orders", conn.execute(_Q_USER["orders"], who))]
+    for table, q in _Q_ORDERS.items():
+        put(table, conn.execute(q, {"tenant": tenant_id, "ids": ids}) if ids else ())
+    for table in ("store_credit_grants", "vouchers"):
+        put(table, conn.execute(_Q_USER[table], who))
+    return int(seq), out
+
+
+def put_her_rows(conn: Any, tenant_id: str, user_id: str,
+                 rows: dict[str, list[dict[str, Any]]]) -> None:
+    """Her world made `rows` (her_rows()'s): every row of hers deleted, theirs
+    written -- replay's, on its scratch database, to start her where a
+    snapshot left her (v91). Deleted children first, written parents first,
+    for the foreign keys."""
+    o = S.orders
+    ids = [r.order_id for r in conn.execute(select(o.c.order_id).where(
+        o.c.tenant_id == tenant_id, o.c.user_id == user_id))]
+    for table in reversed(S.WORLD_ORDER):
+        if table not in _WHOLE:
+            continue
+        t = S.WORLD_TABLES[table][0]
+        if table in _BY_ORDER:
+            if ids:
+                conn.execute(delete(t).where(t.c.tenant_id == tenant_id, t.c.order_id.in_(ids)))
+        else:
+            conn.execute(delete(t).where(t.c.tenant_id == tenant_id, t.c.user_id == user_id))
+    for table in S.WORLD_ORDER:
+        if rows.get(table):
+            conn.execute(insert(S.WORLD_TABLES[table][0]),
+                         [{"tenant_id": tenant_id, **r} for r in rows[table]])
+
+
 def _with_catalog(conn: Any, cache: Catalog | None, tenant_id: str,
                   tables: dict[str, dict[str, dict[str, Any]]]) -> None:
     """The catalog rows a slice names: the products of her order items, the
@@ -1911,6 +1994,7 @@ def _run_once(engine: Engine, tenant_id: str, user_id: str, name: str, args: Any
                         # written with the escalation, or not at all.
                         for row in changes["insert"].get("escalations", {}).values():
                             conn.execute(_Q_OUTBOX, {"tenant_id": tenant_id,
+                                                     "user_id": user_id,
                                                      "topic": "escalation.created",
                                                      "payload": {"user_id": user_id, **row}})
                 except (IntegrityError, DataError) as e:

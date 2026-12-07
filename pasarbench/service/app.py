@@ -9,7 +9,8 @@ customers the agent.
     GET  /v1/conversations[/{id}[/messages|/events|/tool-calls]]
     POST /v1/conversations/{id}/close
     POST /v1/conversations/{id}/erase          what was said in it, erased (v89)
-    POST /v1/customers/{user_id}/erase         every conversation of hers, erased (v89)
+    POST /v1/customers/{user_id}/erase         every conversation of hers, erased (v89), and
+                                               her world (v91)
     GET|PUT /v1/retention                      how long what customers said is kept (v89)
     GET  /v1/usage                             the ledger, by model, day or conversation
     /v1/admin/...                              tenants, keys, replay, the outbox, a profile of
@@ -320,8 +321,11 @@ class TokenKeyCreated(BaseModel):
 
 class CustomerErased(BaseModel):
     user_id: str
-    erased: list[str] = Field(description="her conversations erased now -- none if every "
-                              "one of hers already was")
+    erased: list[str] = Field(description="her conversations erased now -- closed now, or "
+                              "their text erased now after a request before was cut off -- "
+                              "none if every one of hers already was")
+    world: bool = Field(description="whether her world was erased now (v91): false if an "
+                        "erasure before had and nothing of hers was written since")
 
 
 class Retention(BaseModel):
@@ -1081,16 +1085,23 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     @app.post("/v1/customers/{user_id}/erase", response_model=CustomerErased,
               tags=["erasure"], responses=TOKEN_ERRORS)
     def erase_customer(user_id: Annotated[str, Path(pattern=NAME)], tenant_id: Tenant) -> Any:
-        """Every conversation of the customer's, erased as one is -- all or
-        none: 409 while a turn runs in one of them (try again after it), 404
-        for a customer the tenant does not have. Her rows in the commerce
-        world -- her account, her orders -- are not erased (erasure.py)."""
-        cids = erasure.erase_customer(engine, tenant_id, user_id)
-        for c in cids:
-            runtime.histories.erased(c)
-        if cids:
-            metrics.conversations_erased.labels("request").inc(len(cids))
-        return {"user_id": user_id, "erased": cids}
+        """Every conversation of the customer's, erased as one is, and her
+        world (v91): her name, email and phone, her orders' addresses, her
+        cards' last digits, and the reasons and messages tools wrote in her
+        rows and the tickets that quote them -- all or none: 409 while a turn
+        runs in one of her conversations (try again after it), 404 for a
+        customer the tenant does not have. No conversation is opened for her
+        after (409 customer-erased). Her conversations are closed in one
+        transaction and their text erased after, a batch at a time; a 503
+        part way leaves the rest closed, for this asked again, or the next
+        sweep, to finish (erasure.py)."""
+        done = erasure.erase_customer(engine, tenant_id, user_id,
+                                      forget=runtime.histories.erased)
+        if done.texts:
+            # Those whose text it erased: one another eraser took is counted
+            # by it (each once).
+            metrics.conversations_erased.labels("request").inc(done.texts)
+        return {"user_id": user_id, "erased": done.conversations, "world": done.world}
 
     def retention_view(days: int | None) -> dict[str, Any]:
         return {"days": days, "deployment_days": settings.retention_days,

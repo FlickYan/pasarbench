@@ -77,6 +77,10 @@ class ConversationClosed(Conflict):
     kind, title = "conversation-closed", "The conversation is closed"
 
 
+class CustomerErased(Conflict):
+    kind, title = "customer-erased", "The customer has been erased"
+
+
 class IdempotencyMismatch(ServiceError):
     status, kind, title = 422, "idempotency-key-reused", \
         "The Idempotency-Key was used for a different request"
