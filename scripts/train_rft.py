@@ -394,7 +394,8 @@ def train(args) -> None:
             item = tokenize_example(tok, rows[i])
             if grpo:
                 item = {**item, "advantage": rows[i]["advantage"], "norm": rows[i]["norm"],
-                        "old_logprobs": rows[i].get("old_logprobs")}
+                        "old_logprobs": rows[i].get("old_logprobs"),
+                        "ref_logprobs": rows[i].get("ref_logprobs")}
             return item
 
     def collate(batch):
@@ -423,6 +424,8 @@ def train(args) -> None:
             out["norm"] = torch.tensor([float(batch[0]["norm"])])
             if batch[0].get("old_logprobs") is not None:
                 out["old_logprobs"] = torch.tensor([batch[0]["old_logprobs"]])
+            if batch[0].get("ref_logprobs") is not None:
+                out["ref_logprobs"] = torch.tensor([batch[0]["ref_logprobs"]])
         return out
 
     bf16 = torch.cuda.is_available() and not args.fp32
@@ -506,6 +509,10 @@ def train(args) -> None:
         # The ratio's denominator: each turn's log-probabilities under the
         # adapter this iteration starts from, by the forward pass training
         # uses, before the first step moves it.
+        clip = getattr(args, "clip", 0.2)
+        clip_high = getattr(args, "clip_high", None)
+        kl_beta = getattr(args, "kl_beta", 0.0)
+        kl_ref = getattr(args, "kl_ref", "init")
         model.eval()
         dev = next(model.parameters()).device
         # Under the autocast training runs in (the Trainer's bf16 wraps the
@@ -517,14 +524,20 @@ def train(args) -> None:
             for i, r in enumerate(rows):
                 b = collate([tokenize_example(tok, r)])
                 labels = b.pop("labels")
-                out = model(**{k: (v.to(dev) if torch.is_tensor(v) else v)
-                               for k, v in b.items()})
+                fwd = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in b.items()}
+                out = model(**fwd)
                 _, logp = grpo_loss(out.logits, labels.to(dev), 0.0, 1.0)
                 r["old_logprobs"] = logp.float().cpu().tolist()
+                if kl_beta > 0.0 and kl_ref == "base":
+                    # PEFT disables the LoRA weights in-place: true base-model
+                    # reference log-probabilities with zero extra GPU memory.
+                    with model.disable_adapter():
+                        ref_out = model(**fwd)
+                        _, ref_lp = grpo_loss(ref_out.logits, labels.to(dev), 0.0, 1.0)
+                    r["ref_logprobs"] = ref_lp.float().cpu().tolist()
                 if i and i % 200 == 0:
                     print(f"old log-probabilities: {i}/{len(rows)} turns", flush=True)
         model.train()
-        clip = getattr(args, "clip", 0.2)
 
         class GRPOTrainer(Trainer):
             def __init__(self, *a, **k):
@@ -538,10 +551,14 @@ def train(args) -> None:
                              num_items_in_batch=None):
                 adv, norm = inputs.pop("advantage"), inputs.pop("norm")
                 old = inputs.pop("old_logprobs", None)
+                ref = inputs.pop("ref_logprobs", None)
                 labels = inputs.pop("labels")
                 out = model(**inputs)
                 loss, _ = grpo_loss(out.logits, labels, float(adv[0]), float(norm[0]),
-                                    None if old is None else old[0], clip=clip)
+                                    None if old is None else old[0], clip=clip,
+                                    clip_high=clip_high,
+                                    ref=None if ref is None else ref[0],
+                                    kl_beta=kl_beta)
                 return (loss, out) if return_outputs else loss
         trainer_cls = GRPOTrainer
     trainer = trainer_cls(model=model, args=targs, train_dataset=Turns(),
@@ -551,6 +568,10 @@ def train(args) -> None:
     trainer.save_model(args.out)
     tok.save_pretrained(args.out)
     world = int(os.environ.get("WORLD_SIZE", 1))
+    clip_val = getattr(args, "clip", 0.2)
+    clip_hi_val = getattr(args, "clip_high", None)
+    kl_beta_val = getattr(args, "kl_beta", 0.0)
+    kl_ref_val = getattr(args, "kl_ref", "init")
     (Path(args.out) / "pasarbench_meta.json").write_text(json.dumps({
         "base_model": args.model, "data": args.data, "folds": sorted(folds),
         "examples": len(rows), "epochs": args.epochs, "lr": args.lr,
@@ -559,7 +580,10 @@ def train(args) -> None:
         "turns_per_step": world * args.grad_accum,
         "logits": "full" if args.full_logits else "turn only",
         "objective": "grpo" if grpo else "sft", "init": getattr(args, "init", "") or None,
-        **({"clip": getattr(args, "clip", 0.2),
+        **({"clip": clip_val,
+            "clip_high": clip_val if clip_hi_val is None else clip_hi_val,
+            "kl_beta": kl_beta_val,
+            "kl_ref": kl_ref_val if kl_beta_val > 0.0 else None,
             "mean_abs_advantage": round(sum(abs(r["advantage"]) for r in rows) / len(rows), 4)}
            if grpo else {})}, indent=2))
     stats = {"step_s": clock.steps, "peak_gib": 0.0, "total_gib": 0.0}
@@ -840,7 +864,13 @@ def main() -> None:
                         "`train_grpo.py build` (pasarbench/rl/grpo.py)")
     t.add_argument("--init", default="",
                    help="an adapter to continue from (GRPO starts from the RFT one)")
-    t.add_argument("--clip", type=float, default=0.2, help="GRPO's ratio clip")
+    t.add_argument("--clip", type=float, default=0.2, help="GRPO's lower (and default upper) ratio clip")
+    t.add_argument("--clip-high", type=float, default=None,
+                   help="DAPO asymmetric upper ratio clip (e.g. 0.28); defaults to --clip")
+    t.add_argument("--kl-beta", type=float, default=0.0,
+                   help="Schulman K3 KL regularisation weight (0: off)")
+    t.add_argument("--kl-ref", choices=["init", "base"], default="init",
+                   help="reference policy for K3 KL: iteration start (`init`) or base model (`base`)")
     t.set_defaults(fn=train)
 
     args = ap.parse_args()

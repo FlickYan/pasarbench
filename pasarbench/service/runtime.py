@@ -381,7 +381,8 @@ class Runtime:
         self.engine = engine
         self.settings = settings
         self.registry = registry or Registry(settings.models, settings.models_file,
-                                             settings.mock_latency_ms, settings.mock_jitter)
+                                             settings.mock_latency_ms, settings.mock_jitter,
+                                             settings.stream_coalesce_ms)
         self.gates = gates or Gates(settings.provider_concurrency,
                                     settings.provider_acquire_timeout)
         self.metrics = metrics

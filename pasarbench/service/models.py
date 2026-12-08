@@ -136,9 +136,10 @@ class Transport:
     One client per event loop (a client's connections belong to the loop that
     opened them): the server has one; a test client may run several."""
 
-    def __init__(self) -> None:
+    def __init__(self, stream_coalesce_seconds: float = 0.0) -> None:
         self._clients: dict[int, tuple[asyncio.AbstractEventLoop, Any]] = {}
         self._lock = threading.Lock()
+        self.stream_coalesce_seconds = max(0.0, float(stream_coalesce_seconds))
 
     def _client(self) -> Any:
         import httpx
@@ -176,7 +177,9 @@ class Transport:
         return json.loads(r.content.decode())
 
     async def stream(self, url: str, payload: dict, headers: dict,
-                     on_event: Callable[[str, str], bool], timeout: float = 120.0) -> Any:
+                     on_event: Callable[[str, str], bool], timeout: float = 120.0,
+                     *, coalesce_after: Callable[[], bool] | None = None,
+                     coalesce_seconds: float | None = None) -> Any:
         """post(), its answer read as Server-Sent Events as they come (v87):
         each event's name and data to `on_event`, until it says the answer is
         over (True). It fails as post() fails -- while it reads, too: a
@@ -187,6 +190,12 @@ class Transport:
         ended, read on for DRAIN_SECONDS at most, as the rest of an answer is:
         a response read to its end keeps its connection for the next call.
 
+        With `coalesce_seconds` > 0 (or `self.stream_coalesce_seconds` > 0,
+        v92, Roadmap #6), once `coalesce_after()` turns true (after the step's
+        first text delta has been emitted, preserving TTFT), pauses briefly
+        between socket reads so the kernel buffer batches multiple provider
+        SSE events per event-loop wakeup.
+
         A 2xx answer that is not an event stream (a provider that ignored
         "stream") is returned whole, as post() returns it."""
         import anyio
@@ -195,6 +204,8 @@ class Transport:
         from ..harness.backends import refused, unsent
         unsent(url)
         body = json.dumps(payload).encode()
+        gap = (self.stream_coalesce_seconds if coalesce_seconds is None
+               else max(0.0, float(coalesce_seconds)))
         failed: BaseException | None = None
         over = False                            # every event read: the rest is drained
         try:
@@ -224,11 +235,27 @@ class Transport:
                                 failed = e
                                 return True
                         return False
-                    async for chunk in chunks:
-                        if told(events.feed(chunk)):
+                    loop = asyncio.get_running_loop()
+                    woke_at = -1.0
+                    while True:
+                        try:
+                            chunk = await anext(chunks)
+                        except StopAsyncIteration:
+                            told(events.end(), last=True)
                             break
-                    else:
-                        told(events.end(), last=True)
+                        got = events.feed(chunk)
+                        if told(got):
+                            break
+                        if gap > 0.0 and (coalesce_after is None or coalesce_after()):
+                            # Drain single-event HTTP/1.1 chunks already buffered
+                            # in h11 right after waking (within 1 ms), then pause
+                            # `gap` so subsequent SSE events batch in the socket.
+                            # A chunk carrying multiple events already drained a
+                            # batch and can pause right away.
+                            now = loop.time()
+                            if woke_at < 0.0 or len(got) > 1 or (now - woke_at) >= 0.001:
+                                await asyncio.sleep(gap)
+                                woke_at = loop.time()
                     over = True
                     with anyio.move_on_after(DRAIN_SECONDS):
                         async for _chunk in chunks:
@@ -285,7 +312,8 @@ class _Events:
             if chunk:
                 self.parts.append(chunk)    # (a long line in many pieces: joined once)
             return []
-        lines = (b"".join(self.parts) + chunk).splitlines(keepends=True)
+        buf = chunk if not self.parts else b"".join(self.parts) + chunk
+        lines = buf.splitlines(keepends=True)
         self.parts = [lines.pop()] if not lines[-1].endswith((b"\n", b"\r")) else []
         self.cr = chunk.endswith(b"\r")
         out: list[tuple[str, str]] = []
@@ -520,11 +548,12 @@ class Registry:
     """The models this deployment offers (PASAR_MODELS) and how to call each."""
 
     def __init__(self, allowed: tuple[str, ...] = ("mock", "scripted:*"), models_file: str = "",
-                 mock_latency_ms: int = 0, mock_jitter: float = 0.0):
+                 mock_latency_ms: int = 0, mock_jitter: float = 0.0,
+                 stream_coalesce_ms: int = 0):
         self.allowed = tuple(allowed)
         self.mock_latency_ms = mock_latency_ms
         self.mock_jitter = mock_jitter
-        self.transport = Transport()
+        self.transport = Transport(stream_coalesce_seconds=stream_coalesce_ms / 1000.0)
         self.presets: dict[str, ModelSpec] = dict(BUILTIN)
         if models_file:
             for spec in load_models_file(models_file):
@@ -611,7 +640,7 @@ class _Unhalted:
         url, payload, headers = self.inner.request(messages, tools)
         if on_delta is None or not self.streams:
             return self.whole(url, await self.transport.post(url, payload, headers))
-        answer, held = STREAMED[self.api](url), [""]
+        answer, held, saw_text = STREAMED[self.api](url), [""], [False]
 
         def event(name: str, data: str) -> bool:
             if data.strip() == "[DONE]":
@@ -625,10 +654,16 @@ class _Unhalted:
                 raise
             text = _paired(answer.feed(name, got), held)
             if text:
+                saw_text[0] = True
                 on_delta(text)
             return answer.over
         try:
-            whole = await self.transport.stream(url, answer.payload(payload), headers, event)
+            if getattr(self.transport, "stream_coalesce_seconds", 0.0) > 0.0:
+                whole = await self.transport.stream(
+                    url, answer.payload(payload), headers, event,
+                    coalesce_after=lambda: saw_text[0])
+            else:
+                whole = await self.transport.stream(url, answer.payload(payload), headers, event)
         except ConnectionResetError:
             if not answer.finished():
                 raise

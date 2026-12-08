@@ -69,6 +69,10 @@ class Conflict(ServiceError):
     status, kind, title = 409, "conflict", "Conflict"
 
 
+class PayloadTooLarge(ServiceError):
+    status, kind, title = 413, "payload-too-large", "Request body is too large"
+
+
 class TurnInProgress(Conflict):
     kind, title = "turn-in-progress", "A turn is already running in this conversation"
 

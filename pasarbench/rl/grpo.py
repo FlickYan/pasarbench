@@ -58,12 +58,13 @@ the collection names every sampling parameter (scripts/train_grpo.py), and
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from .reward import RewardConfig, compute_reward, group_advantages
+from .reward import RewardConfig, centered_advantages, compute_reward, group_advantages
 from .sft import TemplateDrift, chat_kwargs, episode_examples, read_trace, tokenize_example
 
 # How a rollout must have been sampled for the policy gradient to be the
@@ -83,6 +84,41 @@ READINGS = ("checks", "policy")
 # The note an episode's reward carries when she declined the voucher and the
 # agent escalated, failing on the voucher's lines alone -- under either reading.
 VOUCHER_NOTE = "declined the voucher: P6.3 and P10 ask for the escalation (WHAT_FAILED #46)"
+
+# Group advantage and length-normalisation modes (v92):
+#   advantage_mode "std"     GRPO standard: (r - mean) / std
+#   advantage_mode "dr_grpo" Dr.GRPO unscaled: r - mean (no difficulty bias)
+#   norm_mode      "episode" divide each turn by its episode's trained tokens
+#   norm_mode      "dr_grpo" divide every turn by one constant (no length bias;
+#                            equal weight per token across episodes, as DAPO)
+ADVANTAGE_MODES = ("std", "dr_grpo")
+NORM_MODES = ("episode", "dr_grpo")
+
+
+def anchor_state_key(saved: list[dict[str, Any]], message_index: int) -> str:
+    """Canonical digest of the conversation state before assistant message
+    `message_index`, for GiGPO-style step-level anchor grouping (v92).
+
+    Strips server-generated `tool_call_id`s so rollouts of the same task that
+    executed identical prior tool calls and received identical tool outputs and
+    customer replies map to the same anchor state, while differing customer
+    replies or tool results remain distinct."""
+    canon: list[Any] = []
+    for m in saved[:message_index]:
+        role = m.get("role", "")
+        content = m.get("content") or ""
+        if role == "assistant":
+            calls = [
+                (tc.get("name", ""), json.dumps(tc.get("arguments", {}), sort_keys=True))
+                for tc in (m.get("tool_calls") or [])
+            ]
+            canon.append((role, content, calls))
+        elif role == "tool":
+            canon.append((role, m.get("name", ""), content))
+        else:
+            canon.append((role, content))
+    raw = json.dumps(canon, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def episode_reward(recs: list[dict], task, reference_steps: int | None,
@@ -125,15 +161,32 @@ def build(run_dir: str | Path, tasks: dict[str, Any], tokenizer,
           solutions: dict[str, list] | None = None, cfg: RewardConfig | None = None,
           server=None, max_len: int = 16384, expect_model: str | None = None,
           episodes: list[dict] | None = None,
-          reading: str = "checks") -> tuple[list[dict], dict[str, Any]]:
+          reading: str = "checks",
+          advantage_mode: str = "std",
+          norm_mode: str = "episode",
+          norm_const: float | None = None,
+          step_weight: float = 0.0) -> tuple[list[dict], dict[str, Any]]:
     """GRPO examples from one collection run, and the stats to read first.
 
     `episodes` stands in for reading `run_dir` (tests). `reading`: how the
-    reward reads the voucher trap (READINGS). Returns one row per agent turn,
-    each with its episode's `advantage` and `norm` (the token count of the
-    episode's turns together)."""
+    reward reads the voucher trap (READINGS). `advantage_mode`: "std" (GRPO)
+    or "dr_grpo" (unscaled `r - mean`). `norm_mode`: "episode" (divide by each
+    episode's trained tokens) or "dr_grpo" (divide every turn by one constant
+    `norm_const`, defaulting to the mean episode length -- removing length bias
+    and weighting tokens equally across episodes). `step_weight` > 0 adds
+    GiGPO-style step-level advantages over rollouts sharing the same canonical
+    anchor state prefix. Returns one row per agent turn."""
     if reading not in READINGS:
         raise ValueError(f"reading is one of {READINGS}, not {reading!r}")
+    if advantage_mode not in ADVANTAGE_MODES:
+        raise ValueError(f"advantage_mode is one of {ADVANTAGE_MODES}, not {advantage_mode!r}")
+    if norm_mode not in NORM_MODES:
+        raise ValueError(f"norm_mode is one of {NORM_MODES}, not {norm_mode!r}")
+    if norm_const is not None and norm_const <= 0:
+        raise ValueError(f"norm_const must be positive, not {norm_const!r}")
+    if step_weight < 0:
+        raise ValueError(f"step_weight must be non-negative, not {step_weight!r}")
+    adv_fn = group_advantages if advantage_mode == "std" else centered_advantages
     eps = episodes if episodes is not None else [
         read_trace(p) for p in sorted(Path(run_dir).glob("*.jsonl"))]
     if not eps:
@@ -195,13 +248,15 @@ def build(run_dir: str | Path, tasks: dict[str, Any], tokenizer,
 
     rows: list[dict] = []
     groups = []
+    anchor_groups = 0
+    anchor_turns_matched = 0
     for tid, members in sorted(by_task.items()):
         passed = [rb.passed for _, rb in members]
         # Her declined voucher, counted whichever way the reward reads it; the
         # checks' verdict is the reward's except where "policy" passed it.
         declined = sum(VOUCHER_NOTE in rb.notes for _, rb in members)
         mixed = 0 < sum(passed) < len(passed)
-        adv = group_advantages([rb.reward for _, rb in members]) if mixed else []
+        adv = adv_fn([rb.reward for _, rb in members]) if mixed else []
         groups.append({"task_id": tid, "trap": tasks[tid].trap, "k": len(members),
                        "passed": sum(passed),
                        "checked": sum(passed) - (declined if reading == "policy" else 0),
@@ -211,8 +266,13 @@ def build(run_dir: str | Path, tasks: dict[str, Any], tokenizer,
         if not mixed:
             skipped["episode in a degenerate group"] += len(members)
             continue
+        # Collect rendered turns for every active rollout in this task's group so
+        # GiGPO step-level anchor grouping (when step_weight > 0) can group turns
+        # sharing an identical conversation/tool prefix across rollouts.
+        task_turns: list[dict[str, Any]] = []
+        by_anchor: dict[str, list[int]] = defaultdict(list)
         for (e, rb), a in zip(members, adv):
-            if a == 0:
+            if step_weight == 0.0 and a == 0:
                 continue
             try:
                 exs, sk = episode_examples(e, tokenizer, kwargs, server)
@@ -233,10 +293,47 @@ def build(run_dir: str | Path, tasks: dict[str, Any], tokenizer,
                     continue
                 kept.append((ex, n_tok, sum(l != -100 for l in ids["labels"])))
             norm = sum(c for _, _, c in kept)
+            saved_msgs = e["messages"]["messages"]
             for ex, n_tok, _ in kept:
-                rows.append({"task_id": tid, "trap": tasks[tid].trap, "fold": "grpo",
-                             "tokens": n_tok, "advantage": a, "reward": rb.reward,
-                             "passed": rb.passed, "norm": norm, **ex})
+                idx = len(task_turns)
+                entry = {"ex": ex, "tokens": n_tok, "ep_adv": a, "reward": rb.reward,
+                         "passed": rb.passed, "norm": norm, "step_adv": 0.0, "anchor_size": 1}
+                task_turns.append(entry)
+                if step_weight > 0.0:
+                    key = anchor_state_key(saved_msgs, ex["message_index"])
+                    by_anchor[key].append(idx)
+        if step_weight > 0.0:
+            for idxs in by_anchor.values():
+                if len(idxs) < 2:
+                    continue
+                s_advs = adv_fn([task_turns[i]["reward"] for i in idxs])
+                if any(sa != 0.0 for sa in s_advs):
+                    anchor_groups += 1
+                    anchor_turns_matched += len(idxs)
+                for i, sa in zip(idxs, s_advs):
+                    task_turns[i]["step_adv"] = sa
+                    task_turns[i]["anchor_size"] = len(idxs)
+        for t in task_turns:
+            total_adv = (t["ep_adv"] if step_weight == 0.0
+                         else round(t["ep_adv"] + step_weight * t["step_adv"], 6))
+            if step_weight > 0.0 and total_adv == 0.0:
+                continue
+            row = {"task_id": tid, "trap": tasks[tid].trap, "fold": "grpo",
+                   "tokens": t["tokens"], "advantage": total_adv, "reward": t["reward"],
+                   "passed": t["passed"], "norm": t["norm"], **t["ex"]}
+            if step_weight > 0.0:
+                row["episode_advantage"] = t["ep_adv"]
+                row["step_advantage"] = t["step_adv"]
+                row["anchor_group_size"] = t["anchor_size"]
+            rows.append(row)
+
+    resolved_norm_const: float | None = None
+    if norm_mode == "dr_grpo" and rows:
+        ep_norms = {r["trace"]: r["norm"] for r in rows}
+        resolved_norm_const = (float(norm_const) if norm_const is not None
+                               else round(sum(ep_norms.values()) / len(ep_norms), 4))
+        for r in rows:
+            r["norm"] = resolved_norm_const
 
     dead = sum(g["degenerate"] for g in groups)
     bands = Counter("always" if g["pass_rate"] == 1 else "never" if g["pass_rate"] == 0
@@ -265,6 +362,12 @@ def build(run_dir: str | Path, tasks: dict[str, Any], tokenizer,
         "voucher_declined": sum(g["voucher_declined"] for g in groups),
         "pass_rate_rewarded": (round(sum(g["passed"] for g in groups) / scored, 4)
                                if scored else 0.0),
+        "advantage_mode": advantage_mode,
+        "norm_mode": norm_mode,
+        "norm_const": resolved_norm_const,
+        "step_weight": step_weight,
+        "anchor_groups": anchor_groups,
+        "anchor_turns_matched": anchor_turns_matched,
         "groups": len(groups),
         "degenerate_groups": dead,
         "degenerate_rate": round(dead / len(groups), 4) if groups else 0.0,
@@ -290,16 +393,28 @@ def build(run_dir: str | Path, tasks: dict[str, Any], tokenizer,
     return rows, stats
 
 
-def grpo_loss(logits, labels, advantage: float, norm: float, old=None, clip: float = 0.2):
+def grpo_loss(logits, labels, advantage: float, norm: float, old=None, clip: float = 0.2,
+              clip_high: float | None = None, ref=None, kl_beta: float = 0.0):
     """The clipped policy-gradient loss of one turn.
 
     logits [1, L, V] and labels [1, L] as the model returns and the collator
     builds them (-100 outside the turn); `old` the turn's per-token
     log-probabilities under the policy the iteration started from (None: this
     pass's own, detached -- the first step of an iteration, where the ratio is
-    1). Returns the loss and the per-token log-probabilities of the turn."""
+    1).
+
+    Supports DAPO asymmetric Clip-Higher (`clip_high`, defaulting to `clip`)
+    and optional Schulman unbiased non-negative K3 KL regularisation
+    (`kl_beta > 0`, anchored to `ref` or, when omitted, `old`). Returns the
+    loss and the per-token log-probabilities of the turn."""
     import torch
     import torch.nn.functional as F
+
+    hi = clip if clip_high is None else clip_high
+    if clip < 0 or hi < 0:
+        raise ValueError(f"clip bounds must be non-negative, got ({clip}, {hi})")
+    if kl_beta < 0:
+        raise ValueError(f"kl_beta must be non-negative, got {kl_beta}")
 
     logits = logits[:, :-1, :].float()
     targets = labels[:, 1:]
@@ -307,14 +422,23 @@ def grpo_loss(logits, labels, advantage: float, norm: float, old=None, clip: flo
     nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)),
                           targets.clamp(min=0).reshape(-1), reduction="none")
     logp = -nll.view_as(targets)[mask]
-    ref = logp.detach() if old is None else old.to(logp.device, logp.dtype)
-    if ref.shape != logp.shape:
-        raise ValueError(f"old log-probabilities for {ref.numel()} tokens, turn has "
+    old_lp = logp.detach() if old is None else old.to(logp.device, logp.dtype)
+    if old_lp.shape != logp.shape:
+        raise ValueError(f"old log-probabilities for {old_lp.numel()} tokens, turn has "
                          f"{logp.numel()}")
-    ratio = torch.exp(logp - ref)
+    ratio = torch.exp(logp - old_lp)
     a = torch.as_tensor(advantage, dtype=logp.dtype, device=logp.device)
-    objective = torch.minimum(ratio * a, torch.clamp(ratio, 1 - clip, 1 + clip) * a)
-    return -objective.sum() / max(float(norm), 1.0), logp.detach()
+    objective = torch.minimum(ratio * a, torch.clamp(ratio, 1.0 - clip, 1.0 + hi) * a)
+    loss = -objective.sum()
+    if kl_beta > 0.0:
+        ref_lp = old_lp if ref is None else ref.to(logp.device, logp.dtype)
+        if ref_lp.shape != logp.shape:
+            raise ValueError(f"ref log-probabilities for {ref_lp.numel()} tokens, turn has "
+                             f"{logp.numel()}")
+        delta = torch.clamp(ref_lp - logp, max=20.0)
+        k3 = torch.exp(delta) - delta - 1.0
+        loss = loss + float(kl_beta) * k3.sum()
+    return loss / max(float(norm), 1.0), logp.detach()
 
 
 def write(rows: list[dict], stats: dict, path: str | Path, stats_path: str | Path) -> Path:

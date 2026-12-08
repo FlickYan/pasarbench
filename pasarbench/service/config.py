@@ -95,6 +95,13 @@ registry (models.py), each from its own provider's variables only.
                                   their tenant's period, and erases them (1 or more);
                                   0: never -- the `gc` command does it (and forgets
                                   expired Idempotency-Keys, which a sweep does not)
+    PASAR_MAX_BODY_BYTES          65536 (64 KiB): maximum HTTP request body size enforced
+                                  before FastAPI buffers or parses it (413 past it; 0: no
+                                  cap). Fits a max-length 8,000-char UTF-8/escaped message
+    PASAR_STREAM_COALESCE_MS      0: milliseconds to coalesce provider SSE reads after the
+                                  first text delta of a step (0: read every chunk at once;
+                                  e.g. 25 cuts event-loop wakeups under high concurrency
+                                  without hurting TTFT; max 1000)
     PASAR_LOG_LEVEL               INFO
 """
 
@@ -185,6 +192,8 @@ class Settings:
     cors_origins: tuple[str, ...] = ()
     retention_days: int | None = None
     retention_sweep_seconds: float = 3600.0
+    max_body_bytes: int = 65_536
+    stream_coalesce_ms: int = 0
     log_level: str = "INFO"
     extra: dict[str, str] = field(default_factory=dict)
 
@@ -236,6 +245,8 @@ class Settings:
                                if o.strip()),
             retention_days=retention_days(_env("PASAR_RETENTION_DAYS", "")),
             retention_sweep_seconds=float(_env("PASAR_RETENTION_SWEEP_SECONDS", "3600")),
+            max_body_bytes=int(_env("PASAR_MAX_BODY_BYTES", "65536")),
+            stream_coalesce_ms=int(_env("PASAR_STREAM_COALESCE_MS", "0")),
             log_level=_env("PASAR_LOG_LEVEL", "INFO").upper(),
         )
         s.validate()
@@ -285,6 +296,8 @@ class Settings:
                 1 <= self.customer_turns_burst <= self.customer_turns_hour)):
             raise ValueError("PASAR_CUSTOMER_TURNS_HOUR / PASAR_CUSTOMER_TURNS_BURST: turns an "
                              "hour (0: none), and a burst of 1 to as many")
+        if not (0 <= self.stream_coalesce_ms <= 1000):
+            raise ValueError("PASAR_STREAM_COALESCE_MS: whole milliseconds, 0 to 1000")
         for f in fields(self):
             v = getattr(self, f.name)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0:

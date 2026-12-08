@@ -74,6 +74,17 @@ class KeyCache:
         self._cache: dict[str, tuple[float, tuple[str, str] | None]] = {}
         self._lock = threading.Lock()
 
+    def peek(self, secret: str) -> tuple[bool, tuple[str, str] | None]:
+        """Non-blocking cache probe: `(hit, value)`. Lets ASGI pre-auth avoid
+        a worker-thread hop on cached keys."""
+        h = hash_key(secret)
+        now = time.monotonic()
+        with self._lock:
+            hit = self._cache.get(h)
+        if hit and hit[0] > now:
+            return True, hit[1]
+        return False, None
+
     def lookup(self, secret: str) -> tuple[str, str] | None:
         """(tenant_id, key_id) for a live key; None otherwise."""
         h = hash_key(secret)
