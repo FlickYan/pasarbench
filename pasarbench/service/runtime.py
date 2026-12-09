@@ -49,13 +49,13 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 import anyio
 import anyio.to_thread
-from sqlalchemy import (Connection, Engine, Float, String, bindparam, func, literal,
-                        literal_column, or_, select, update)
+from sqlalchemy import (Connection, Engine, Float, String, bindparam, case, func, literal,
+                        literal_column, null, or_, select, update)
 from sqlalchemy import insert as sql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
@@ -143,9 +143,8 @@ _Q_LEASE = (update(_cv).where(
     or_(_cv.c.lease_owner.is_(None), _cv.c.lease_expires_at < bindparam("now")))
     .values(lease_owner=bindparam("owner"), lease_expires_at=bindparam("expires"))
     .returning(*_cv.c, _Q_DAILY.scalar_subquery().label("pasar_daily")))
-_u = S.usage_ledger
-_Q_SPENT = select(func.coalesce(func.sum(_u.c.cost_picousd), 0)).where(
-    _u.c.tenant_id == bindparam("tenant"), _u.c.created_at >= bindparam("day_start"))
+# The day's spend from spend_days (v94), where it summed the day's ledger.
+_Q_SPENT = costs.Q_SPENT
 # The lease standing alone (v85), taken only if a turn may run: the
 # conversation has turns and budget left, and the tenant its day's -- so a
 # turn refused never holds it, not even for the statement that would give it
@@ -162,7 +161,11 @@ _Q_LEASE_ADMIT = (update(_cv).where(
     or_(_Q_DAILY.scalar_subquery().is_(None),
         _Q_SPENT.scalar_subquery() < _Q_DAILY.scalar_subquery()))
     .values(lease_owner=bindparam("owner"), lease_expires_at=bindparam("expires"))
-    .returning(*_cv.c, _Q_DAILY.scalar_subquery().label("pasar_daily")))
+    .returning(*_cv.c, _Q_DAILY.scalar_subquery().label("pasar_daily"),
+               # What the tenant had spent today as the lease was taken (v94):
+               # the turn's first check of its daily budget, no statement more.
+               case((_Q_DAILY.scalar_subquery().is_(None), null()),
+                    else_=_Q_SPENT.scalar_subquery()).label("pasar_spent")))
 # A customer's turn on her own token (v90): the lease, and with it one of
 # her turns from her bucket (limits.py) -- the bucket's row written only if
 # the lease was had, and only while it has room; `pasar_took` 0 with a
@@ -763,7 +766,7 @@ class Runtime:
                     raise self._her_turns(wait)
             owed = self._owed(cid)
             if self.batched and not owed:
-                row, spec, daily = self._lease_alone(tenant_id, cid, owner, who, bucket)
+                row, spec, daily, day = self._lease_alone(tenant_id, cid, owner, who, bucket)
             else:
                 with transaction(self.engine, write=True) as conn:
                     for old in owed:
@@ -782,7 +785,7 @@ class Runtime:
                     if row is None:
                         self._refused(conn, tenant_id, cid, who=who)
                     # Any refusal below rolls the lease back with the transaction.
-                    daily = row.pasar_daily
+                    daily, day = row.pasar_daily, None
                     spec = self._admissible(row, tenant_id, conn, daily)
                 if owed:                        # committed: given back
                     with self._lock:
@@ -790,7 +793,7 @@ class Runtime:
                             self._unreleased.pop(("lease", cid, old), None)
                 if bucket is not None:
                     self._her_turn(bucket, cid, owner, self.turns.take(bucket))
-            turn = Turn(self, tenant_id, row, owner, spec, daily)
+            turn = Turn(self, tenant_id, row, owner, spec, daily, day)
         except BaseException as e:
             self.admission.release()
             if unavailable(e):
@@ -803,7 +806,7 @@ class Runtime:
         return turn
 
     def _lease_alone(self, tenant_id: str, cid: str, owner: str, who: str | None = None,
-                     bucket: str | None = None) -> tuple[Any, ModelSpec, int | None]:
+                     bucket: str | None = None) -> tuple[Any, ModelSpec, int | None, date]:
         """_lease()'s statement standing alone, in autocommit (v85): one round
         trip where a transaction was three, taken only if a turn may run
         (_Q_LEASE_ADMIT). No row: why, read after. A model withdrawn since
@@ -820,7 +823,7 @@ class Runtime:
             "cid": cid, "tenant": tenant_id, "who": who, "owner": owner,
             "max_turns": s.max_turns,
             "max_cost": s.conversation_budget_picousd, "max_tokens": s.conversation_max_tokens,
-            "day_start": utcnow().replace(hour=0, minute=0, second=0, microsecond=0)}
+            "spend_day": utcnow().date()}
         together = bucket is not None and self.turns.asks()
         row = None
         if together:
@@ -857,7 +860,7 @@ class Runtime:
             self._her_turn(bucket, cid, owner,
                            (None if row.pasar_took else self.turns.refusal(bucket))
                            if together else self.turns.take(bucket))
-        return row, spec, row.pasar_daily
+        return row, spec, row.pasar_daily, params["spend_day"]
 
     def _her_turn(self, bucket: str, cid: str, owner: str, wait: float | None) -> None:
         """A customer's turn her bucket refused (`wait`, not None) after its
@@ -993,10 +996,18 @@ class Turn:
     returns (or release() is called without running it)."""
 
     def __init__(self, rt: Runtime, tenant_id: str, row: Any, owner: str, spec: ModelSpec,
-                 daily_budget: int | None):
+                 daily_budget: int | None, spent_day: date | None = None):
         self.rt, self.tenant_id, self.row, self.owner, self.spec = rt, tenant_id, row, owner, spec
         self.cid, self.user_id = row.conversation_id, row.user_id
         self.daily_budget = daily_budget
+        # The tenant's spend today as the turn's last statement found it, on
+        # PostgreSQL (v94): its lease's, then each step's own -- the budget
+        # checked by it before each step, with no statement of its own. None:
+        # read (SQLite, or a lease that did not say). It is of one UTC day
+        # (`_spent_day`): once the day has turned, read.
+        self._spent: int | None = (row._mapping.get("pasar_spent")
+                                   if rt.batched and daily_budget is not None else None)
+        self._spent_day = spent_day
         self.number = row.turns + 1
         self._released = False
         self._lease_cleared = False     # the turn's last transaction gave the lease back
@@ -1135,8 +1146,10 @@ class Turn:
             if spent >= s.conversation_budget_picousd or tokens >= s.conversation_max_tokens:
                 stop = "conversation_budget"
                 break
-            if self.daily_budget is not None and await thread(self._spent_today) >= \
-                    self.daily_budget:
+            if self.daily_budget is not None and (
+                    self._spent if self._spent is not None
+                    and self._spent_day == utcnow().date()
+                    else await thread(self._spent_today)) >= self.daily_budget:
                 stop = "tenant_budget"
                 break
 
@@ -1384,7 +1397,9 @@ class Turn:
                 "completion_tokens": u.completion_tokens, "estimated": estimated,
                 "cost_picousd": call_cost, "tool_calls": [tc.name for tc in msg.tool_calls],
                 **({"content": msg.content} if msg.content else {}), **(streamed or {})}
-        row = self.rt.alone(B.STEP, {
+        budget = self.daily_budget is not None
+        day = utcnow().date()               # the day the step's spend is read for
+        row = self.rt.alone(B.STEP_SPENT if budget else B.STEP, {
             "cid": self.cid, "owner": self.owner, "l_tenant": self.tenant_id,
             "l_turn": self.number, "l_step": step, "l_provider": spec.provider,
             "l_model": spec.model, "l_price": price.price_id if price else None,
@@ -1393,9 +1408,11 @@ class Turn:
             "l_latency": int(seconds * 1000), "l_served": served_model, "m_seq": self.next_seq,
             "m_content": msg.content or "",
             "m_tool_calls": [tc.to_dict() for tc in msg.tool_calls] or None,
-            "e_payload": data})
+            "e_payload": data, **({"s_day": day} if budget else {})})
         if row is None:                     # no row: the lease is no longer this turn's
             return True, None
+        if budget:                          # as the step found it, and this call
+            self._spent, self._spent_day = int(row.pasar_spent) + call_cost, day
         if self._stored is not None:
             # As _message() reads it back: its tool calls as JSONB holds them.
             self._keep(Message(role="assistant", content=msg.content or "",

@@ -21,9 +21,12 @@ epoch on the database's clock, which one statement does arithmetic on.
 
 from __future__ import annotations
 
-from sqlalchemy import (DDL, JSON, BigInteger, Boolean, CheckConstraint, Column, DateTime,
-                        Float, ForeignKeyConstraint, Index, Integer, MetaData, String, Table,
-                        Text, event, false, func, text)
+from typing import Any
+
+from sqlalchemy import (DDL, JSON, BigInteger, Boolean, CheckConstraint, Column, Date,
+                        DateTime, Float, ForeignKeyConstraint, Index, Integer, MetaData,
+                        PrimaryKeyConstraint, SmallInteger, String, Table, Text, event, false,
+                        func, text)
 from sqlalchemy.dialects.postgresql import JSONB
 
 # Stable constraint names, so a migration names what it creates the same way on
@@ -662,6 +665,102 @@ usage_ledger = Table(
 )
 Index("ix_usage_ledger_tenant_created", usage_ledger.c.tenant_id, usage_ledger.c.created_at)
 Index("ix_usage_ledger_conversation", usage_ledger.c.conversation_id)
+
+# The ledger summed by tenant, UTC day and model (v94), kept by the database
+# itself: a trigger on the ledger adds each row as it is written, whichever
+# process -- of any version -- wrote it, in the writer's own statement. What
+# a tenant spent today, which a daily budget reads before every turn and
+# every step, and the usage report by model or by day read these rows --
+# tens, where they read the ledger's. A day and model of a tenant is
+# SPEND_SHARDS rows at most, so that a busy tenant's calls do not all wait
+# on one row's lock: on PostgreSQL by the writing session (pg_backend_pid),
+# so that a transaction writing several rows of one day and model takes one
+# row's lock, never two in an order another takes them (by the ledger row's
+# id, eight writers of 25 rows a transaction deadlocked); on SQLite, one
+# writer at a time, by the ledger row's id. The ledger kept before the
+# trigger was made is summed into shard 0 (SPEND_BACKFILL). The ledger is
+# written alone -- never updated, never deleted but with its tenant, whose
+# rows here go with it.
+SPEND_SHARDS = 16
+spend_days = Table(
+    "spend_days", metadata,
+    Column("tenant_id", String(64), nullable=False),
+    Column("day", Date, nullable=False),
+    Column("model", String(200), nullable=False),
+    Column("shard", SmallInteger, nullable=False),
+    Column("calls", BigInteger, nullable=False),
+    Column("prompt_tokens", BigInteger, nullable=False),
+    Column("cached_tokens", BigInteger, nullable=False),
+    Column("completion_tokens", BigInteger, nullable=False),
+    Column("cost_picousd", BigInteger, nullable=False),
+    PrimaryKeyConstraint("tenant_id", "day", "model", "shard", name="pk_spend_days"),
+    _tenant_fk("spend_days"),
+)
+
+_SPEND_COLUMNS = ("tenant_id, day, model, shard, calls, prompt_tokens, cached_tokens, "
+                  "completion_tokens, cost_picousd")
+_SPEND_SET = {
+    # The row there as itself: PostgreSQL's by the insert's alias, SQLite's by
+    # the bare names (a trigger's insert there takes no alias).
+    prefix: f"calls = {prefix}calls + 1, " + ", ".join(
+        f"{c} = {prefix}{c} + EXCLUDED.{c}"
+        for c in ("prompt_tokens", "cached_tokens", "completion_tokens", "cost_picousd"))
+    for prefix in ("s.", "")}
+_SPEND_DAY = {"postgresql": "(created_at AT TIME ZONE 'UTC')::date",
+              "sqlite": "date(created_at)"}
+# Each statement alone, with no placeholder in it: they are given to the
+# driver as they are (exec_driver_sql), and psycopg takes no `%` there. A
+# day is UTC's, whatever the session's zone.
+SPEND_TRIGGER = {
+    "postgresql": (
+        "CREATE OR REPLACE FUNCTION pasar_spend() RETURNS trigger LANGUAGE plpgsql AS $$ "
+        "BEGIN "
+        f"INSERT INTO spend_days AS s ({_SPEND_COLUMNS}) VALUES (NEW.tenant_id, "
+        "(NEW.created_at AT TIME ZONE 'UTC')::date, NEW.model, "
+        f"mod(pg_backend_pid(), {SPEND_SHARDS})::smallint, 1, NEW.prompt_tokens, "
+        "NEW.cached_tokens, NEW.completion_tokens, NEW.cost_picousd) "
+        f"ON CONFLICT (tenant_id, day, model, shard) DO UPDATE SET {_SPEND_SET['s.']}; "
+        "RETURN NULL; END $$",
+        "DROP TRIGGER IF EXISTS pasar_spend ON usage_ledger",
+        "CREATE TRIGGER pasar_spend AFTER INSERT ON usage_ledger FOR EACH ROW "
+        "EXECUTE FUNCTION pasar_spend()"),
+    "sqlite": (
+        "DROP TRIGGER IF EXISTS pasar_spend",
+        "CREATE TRIGGER pasar_spend AFTER INSERT ON usage_ledger BEGIN "
+        f"INSERT INTO spend_days ({_SPEND_COLUMNS}) VALUES (NEW.tenant_id, "
+        f"date(NEW.created_at), NEW.model, NEW.entry_id % {SPEND_SHARDS}, 1, "
+        "NEW.prompt_tokens, NEW.cached_tokens, NEW.completion_tokens, NEW.cost_picousd) "
+        f"ON CONFLICT (tenant_id, day, model, shard) DO UPDATE SET {_SPEND_SET['']}; END"),
+}
+SPEND_DROP = {
+    "postgresql": ("DROP TRIGGER IF EXISTS pasar_spend ON usage_ledger",
+                   "DROP FUNCTION IF EXISTS pasar_spend()"),
+    "sqlite": ("DROP TRIGGER IF EXISTS pasar_spend",),
+}
+# The ledger there before the trigger, summed: run after the trigger is made,
+# in its transaction -- on PostgreSQL the trigger's making waits for the
+# ledger's writers and holds the next off until it commits, so that no row
+# is summed twice or missed.
+SPEND_BACKFILL = {
+    dialect: (f"INSERT INTO spend_days ({_SPEND_COLUMNS}) SELECT tenant_id, {day}, model, 0, "
+              f"count(*), sum(prompt_tokens), sum(cached_tokens), sum(completion_tokens), "
+              f"sum(cost_picousd) FROM usage_ledger GROUP BY tenant_id, {day}, model")
+    for dialect, day in _SPEND_DAY.items()}
+
+
+def _spend_trigger(target: Any, connection: Any, **kw: Any) -> None:
+    """The trigger, made again by every create_all -- in the same
+    transaction as the tables --; and the ledger summed when it made
+    spend_days, beside a ledger already written."""
+    dialect = connection.dialect.name
+    for statement in SPEND_TRIGGER.get(dialect, ()):
+        connection.exec_driver_sql(statement)
+    if dialect in SPEND_BACKFILL and spend_days in kw.get("tables", ()):
+        connection.exec_driver_sql(SPEND_BACKFILL[dialect])
+
+
+# Once every table is there: the trigger is the ledger's, its body spend_days'.
+event.listen(metadata, "after_create", _spend_trigger)
 
 # ---------------------------------------------------------------------------
 # Outbox: what the world's changes tell the outside, written in the same

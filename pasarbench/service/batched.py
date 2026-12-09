@@ -57,8 +57,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import (BigInteger, Boolean, DateTime, Integer, String, Text, and_, bindparam,
-                        case, cast, exists, func, insert, null, or_, select)
+from sqlalchemy import (BigInteger, Boolean, Date, DateTime, Integer, String, Text, and_,
+                        bindparam, case, cast, exists, func, insert, null, or_, select)
 from sqlalchemy import column as col
 from sqlalchemy import literal_column as sql
 from sqlalchemy import update
@@ -92,7 +92,12 @@ def _gated(table: Any, names: list[str], held: Any, *values: Any, cte: str,
     return (stmt.returning(*returning) if returning else stmt).cte(cte)
 
 
-def _step() -> Any:
+def _step(spent: bool = False) -> Any:
+    """A model call's step. `spent` (v94): with the tenant's spend since
+    `s_day` (UTC) as the statement found it -- spend_days in the statement's
+    snapshot, without this call, whose ledger row its trigger sums as the
+    statement ends: the step's turn checks its daily budget by it, not by a
+    statement of its own."""
     lg = S.usage_ledger
     ledger = insert(lg).values(
         tenant_id=_p("l_tenant", String), conversation_id=_p("cid", String),
@@ -123,7 +128,13 @@ def _step() -> Any:
                _p("e_payload", _e.c.payload.type), _p("now", _NOW))
     ).returning(_e.c.event_id).cte("ev")
     stored = select(msg.c.tool_calls).scalar_subquery().label("tool_calls")
-    return select(ev.c.event_id, stored).add_cte(ledger)
+    out = [ev.c.event_id, stored]
+    if spent:
+        sd = S.spend_days
+        out.append(select(func.coalesce(func.sum(sd.c.cost_picousd), 0)).where(
+            sd.c.tenant_id == _p("l_tenant", String), sd.c.day >= _p("s_day", Date))
+            .scalar_subquery().label("pasar_spent"))
+    return select(*out).add_cte(ledger)
 
 
 def _finish(fallback: bool) -> Any:
@@ -344,12 +355,14 @@ def _open() -> Any:
 
 
 STEP = _step()
+STEP_SPENT = _step(spent=True)               # a tenant with a daily budget's (v94)
 FINISH = {fb: _finish(fb) for fb in (False, True)}
 RECORD = {v: _record(v) for v in (False, True)}
 READ = {v: _record(v, "read") for v in (False, True)}
 WRITE = {v: _record(v, "write") for v in (False, True)}
 OPEN = _open()
-ALL = {"step": STEP, "finish": FINISH[False], "finish, fallback": FINISH[True],
+ALL = {"step": STEP, "step, spent": STEP_SPENT, "finish": FINISH[False],
+       "finish, fallback": FINISH[True],
        "record": RECORD[False], "record, verified": RECORD[True],
        "read": READ[False], "read, verified": READ[True],
        "write": WRITE[False], "write, verified": WRITE[True], "open": OPEN}

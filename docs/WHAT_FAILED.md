@@ -3808,6 +3808,100 @@ order or a cap needs more than one batch's worth: two tenants at five
 each is exactly ten, and the rotation and the cap were never tested at
 all.
 
+## 83. A budget that doubled a turn's statements
+
+**What happened.** v94 timed every endpoint, looking for what was slow. The
+request path was not: a turn 2.6 ms at the median, 2.3 ms of the server's
+CPU, a few round trips each. What was slow was what nobody had measured,
+because the load test never set it: a tenant with a daily budget. Before
+every turn, in its lease's statement, and before every step the service
+summed the tenant's ledger of the day. The load test, given a budget
+(`--daily-budget`, added for this), showed 20.0 statements a turn where a
+turn without one ran 10.7 — each step's sum was a connection of its own,
+BEGIN, the sum, ROLLBACK — 120 turns a second where 195, and the sum grew
+with the day: a turn 164 ms with a million ledger rows that day. Every
+version since v84 had counted its statements on tenants with no budget;
+v84's "one statement a step" had never been true of a tenant with one.
+
+The rewrite failed twice on its way:
+
+- **A summary that deadlocked.** The first `spend_days` kept 16 rows a
+  tenant, day and model, a ledger row adding to the row its id chose
+  (`entry_id % 16`), so that a busy tenant's calls would not wait on one
+  row. Eight writers inserting 25 ledger rows a transaction deadlocked at
+  once: each transaction's ids cycled through the same 16 rows in an order
+  of its own. A session's own row (`pg_backend_pid() % 16`) is the same
+  row for all of a transaction's inserts; on SQLite, which has one writer,
+  the id stays.
+- **A relay sent at once to a helpdesk that took five.** Fifteen tickets
+  at once to the test's stand-in helpdesk delivered ten: Python's
+  `socketserver` listens with a backlog of 5, and the kernel refused the
+  rest. The stand-ins (the test's and the load test's) listen with 128. A
+  real helpdesk that refuses connections fails those tickets as before,
+  and is paused as for one failure.
+
+And one change measured and taken out: keeping fifty connections where
+httpx keeps twenty sent fewer tickets a second (1,217–1,226 where
+1,315–1,334), not more.
+
+Then two reviews tried to break it. The correctness review reproduced
+seven defects:
+
+- **A statement that waited stopped every tenant's sends.** The relay ran
+  its statements on its event loop. One tenant's outcome waited on a row
+  her erasure held; when the loop came back, another tenant's send, whose
+  helpdesk had answered 2xx at 5 s of a 10 s bound, was cut at its bound,
+  recorded a Timeout, tried again — sent twice — and its helpdesk paused.
+  v93, one send at a time, never had two in flight. The statements now run
+  on a thread of the relay's own, one at a time.
+- **Hung lookups starved a healthy helpdesk.** A name's lookup runs on the
+  loop's default executor, 14 threads here: three tenants whose resolver
+  hung took them all with their 15 lookups, and a fourth tenant's tickets,
+  to a helpdesk that answered, timed out and paused it. The relay's loop
+  has an executor of twice a claim's sends.
+- **0008 counted rows twice on SQLite.** Alembic's SQLite connection
+  commits DDL that no DML has begun a transaction for: the trigger was
+  committed before the sum began, and a row written between was summed by
+  both (6 runs of 68 with a writer at once). The sum now runs first,
+  holding the write lock; the trigger is made inside it.
+- **A turn across midnight stopped on yesterday's spend.** The spend a
+  turn carries from its last statement was of the day it was read for; at
+  00:00:05 the turn stopped on what it had spent at 23:59:50. It is kept
+  with its day, and read again once the day has turned.
+- **A failed helpdesk sent four at once.** Its first ticket alone, the rest
+  if it was delivered — but if the first was no longer the claim's
+  (acknowledged by the operator), the rest went at once to a helpdesk that
+  was down. Now one at a time until one is delivered.
+- **A v94 process before `migrate` answered ready and failed every turn**
+  (`UndefinedTable spend_days`). `/readyz` asks for spend_days.
+- **One call more past a budget than v93.** A turn checks against what its
+  last statement said: another turn's call that ended between is seen a
+  step later. Documented, not changed — it is the statement a step v94
+  saved.
+
+The mutation review wrote 146 mutants of the new code: 101 failed a
+check, 10 make no difference a check could see, 35 passed every check of
+the suite on both databases. Among them: the lease a bound shorter or
+longer; a ticket that fails while another relay has claimed it written as
+the first relay's retry, over the second's lease; the delivery time taken
+before the helpdesk answered; a new event loop each claim — no test's
+helpdesk kept a connection open, so none saw the pooled connection bound
+to the loop before; every shard 0 on PostgreSQL — the eight writers
+checked deadlocks, which one row never has; schema.py's sum of a ledger
+already written never run by any test; and a daily budget whose every
+edge — spent equal to it, a call that reaches it exactly, yesterday's
+spend, another tenant's — no test came near, because each test's budget
+was far from what was spent. Each has a check now (`test_v94_gaps`),
+ported from the review's own and seen to fail with its mutant.
+
+**What was learned.** A measurement covers what its runs set. The load test
+had every knob of a turn but the one a paying tenant would set; a
+benchmark of the path every request takes said nothing of the path a
+budget adds. The load test now has `--daily-budget`, and the suite checks
+that a turn with a budget runs the statements of one without. And doing
+things at once moves what one thing can do to the others: a statement, a
+lookup, a thread pool that one send at a time never filled.
+
 ## What this list is for
 
 Two things.

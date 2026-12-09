@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Connection, func, insert, select
+from sqlalchemy import Connection, Date, bindparam, func, insert, select
 
 from . import schema as S
 
@@ -117,37 +117,54 @@ def price_for(conn: Connection, provider: str, model: str, on: str | None = None
                  r.cached_microusd_per_mtok, r.output_microusd_per_mtok)
 
 
+_sd = S.spend_days
+# What a tenant has spent since `spend_day` began, UTC (v94): its rows of
+# spend_days -- a day's are SPEND_SHARDS a model, by the primary key.
+Q_SPENT = select(func.coalesce(func.sum(_sd.c.cost_picousd), 0)).where(
+    _sd.c.tenant_id == bindparam("tenant"), _sd.c.day >= bindparam("spend_day", type_=Date))
+
+
 def spent_today(conn: Connection, tenant_id: str) -> int:
-    """What the tenant's calls have cost since midnight UTC, in picodollars."""
-    start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    u = S.usage_ledger
-    return int(conn.execute(select(func.coalesce(func.sum(u.c.cost_picousd), 0))
-                            .where(u.c.tenant_id == tenant_id, u.c.created_at >= start))
+    """What the tenant's calls have cost since midnight UTC, in picodollars:
+    its rows of spend_days from today (v94), which the ledger's trigger
+    keeps -- tens of rows, where the day's ledger was summed."""
+    return int(conn.execute(Q_SPENT, {"tenant": tenant_id,
+                                      "spend_day": datetime.now(timezone.utc).date()})
                .scalar_one())
 
 
 def usage_report(conn: Connection, tenant_id: str, group_by: str,
                  since: datetime | None = None, until: datetime | None = None) -> list[dict[str, Any]]:
-    """The tenant's ledger, summed by model, by day or by conversation."""
-    u = S.usage_ledger
-    if group_by == "model":
-        key = u.c.model
+    """The tenant's ledger, summed by model, by day or by conversation. By
+    model or by day, from spend_days (v94): the ledger as its trigger summed
+    it, by UTC day -- `since` and `until` are midnights, which a day's rows
+    are wholly before or after. By conversation, from the ledger."""
+    if group_by in ("model", "day"):
+        t = S.spend_days
+        key = t.c.model if group_by == "model" else t.c.day
+        calls = func.sum(t.c.calls)
     elif group_by == "conversation":
-        key = u.c.conversation_id
-    elif group_by == "day":
-        key = func.date(u.c.created_at)          # UTC days: every timestamp here is UTC
+        t = S.usage_ledger
+        key = t.c.conversation_id
+        calls = func.count()
     else:
         raise ValueError("group_by is model, day or conversation")
-    q = (select(key.label("key"), func.count().label("calls"),
-                func.sum(u.c.prompt_tokens).label("prompt_tokens"),
-                func.sum(u.c.cached_tokens).label("cached_tokens"),
-                func.sum(u.c.completion_tokens).label("completion_tokens"),
-                func.sum(u.c.cost_picousd).label("cost_picousd"))
-         .where(u.c.tenant_id == tenant_id).group_by(key).order_by(key))
-    if since is not None:
-        q = q.where(u.c.created_at >= since)
-    if until is not None:
-        q = q.where(u.c.created_at < until)
+    q = (select(key.label("key"), calls.label("calls"),
+                func.sum(t.c.prompt_tokens).label("prompt_tokens"),
+                func.sum(t.c.cached_tokens).label("cached_tokens"),
+                func.sum(t.c.completion_tokens).label("completion_tokens"),
+                func.sum(t.c.cost_picousd).label("cost_picousd"))
+         .where(t.c.tenant_id == tenant_id).group_by(key).order_by(key))
+    if t is S.spend_days:
+        if since is not None:
+            q = q.where(t.c.day >= since.date())
+        if until is not None:
+            q = q.where(t.c.day < until.date())
+    else:
+        if since is not None:
+            q = q.where(t.c.created_at >= since)
+        if until is not None:
+            q = q.where(t.c.created_at < until)
     out = []
     for r in conn.execute(q):
         cost = int(r.cost_picousd or 0)

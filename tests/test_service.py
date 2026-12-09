@@ -1522,7 +1522,7 @@ def test_database_errors():
     check("[sqlite] a database without the schema is not an outage: a request is answered "
           "500, not 503 to come back to; /readyz says what is missing",
           asked.status_code == 500 and ready.status_code == 503
-          and "schema" in ready.json().get("detail", ""),
+          and "migrate" in ready.json().get("detail", ""),
           (asked.status_code, ready.status_code, ready.json().get("detail")))
     bare.dispose()
 
@@ -10095,12 +10095,24 @@ class _Helpdesk:
         self.delay = 0.0
         self.drip = 0.0                 # seconds between the bytes of its answer, if any
         self.slow_body = 0.0            # a 200 at once, then its body's bytes this far apart
+        self.inflight = self.most = 0   # requests being answered; the most at once (v94)
+        self.lock = threading.Lock()
         me = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
+                with me.lock:
+                    me.inflight += 1
+                    me.most = max(me.most, me.inflight)
+                try:
+                    self._post()
+                finally:
+                    with me.lock:
+                        me.inflight -= 1
+
+            def _post(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                me.got.append({"path": self.path, "body": body,
+                me.got.append({"path": self.path, "body": body, "at": time.monotonic(),
                                "headers": {k.lower(): v for k, v in self.headers.items()}})
                 if me.delay:
                     time.sleep(me.delay)
@@ -10139,7 +10151,11 @@ class _Helpdesk:
             def log_message(self, *a):
                 pass
 
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Server(ThreadingHTTPServer):
+            # A relay sends a claim's tickets at once (v94): more connections
+            # at once than socketserver's backlog of 5, which refuses the rest.
+            request_queue_size = 128
+        self.srv = Server(("127.0.0.1", 0), Handler)
         self.srv.daemon_threads = True
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.url = (f"http://127.0.0.1:{self.srv.server_port}/hooks/T0SECRETPATH"
@@ -10330,13 +10346,19 @@ def test_relay(kind: str = "sqlite"):
                   and desk_row("acme").paused_until is None,
                   (done, desk.got[-1]["headers"], tuple(desk_row("acme"))))
             # --- the rest of a failed helpdesk's batch put back -----------------
+            # One that has failed since it last delivered is sent its first
+            # ticket alone (v94: a helpdesk that has not is sent all at once).
             t3, t4 = _tickets(engine, "acme", 2)
+            with engine.begin() as conn:
+                conn.execute(update(S.helpdesks).where(S.helpdesks.c.tenant_id == "acme")
+                             .values(failures=1))
             desk.answers = [(500, {}, b"")]
             n_before = len(desk.got)
             done = relay.once()
             r3, r4 = row(t3), row(t4)
-            check(f"[{kind}] a helpdesk that fails: the rest of its tickets in the batch put "
-                  f"back untried -- no attempt counted, due when the failed one is next tried",
+            check(f"[{kind}] a helpdesk that has failed, and fails again: the rest of its "
+                  f"tickets in the batch put back untried -- no attempt counted, due when the "
+                  f"failed one is next tried",
                   done == {"retry": 1, "put_back": 1} and len(desk.got) == n_before + 1
                   and r3.attempts == 1 and r4.attempts == 0 and r4.last_error is None
                   and aware(r4.due_at) == aware(desk_row("acme").paused_until)
@@ -10522,32 +10544,60 @@ def test_relay(kind: str = "sqlite"):
             for r_ in relays:
                 r_.stop()
             # --- a statement that fails mid-batch -----------------------------
+            # acme's helpdesk has failed since it last delivered: its first
+            # ticket alone, then the rest at once (v94). The statement that
+            # writes the first one delivered fails; beta's go on.
             mids = _tickets(engine, "acme", 3)
+            bs = _tickets(engine, "beta", 2)
             due_now()
+            with engine.begin() as conn:
+                conn.execute(update(S.helpdesks).where(S.helpdesks.c.tenant_id == "acme")
+                             .values(failures=1))
             batch, lease = relay.claim()
 
             class _Fails(R.Relay):
-                calls = 0
+                def _alone(self):
+                    real = super()._alone()
 
-                def _one(self, t, *a):
-                    _Fails.calls += 1
-                    if _Fails.calls == 2:
-                        raise RuntimeError("the database went away")
-                    return super()._one(t, *a)
-            raised = None
+                    class _Conn:
+                        def __init__(self, conn):
+                            self.conn = conn
+
+                        def execute(self, stmt, params=None):
+                            if stmt is R._Q_DELIVERED and mids[0] in params["ids"]:
+                                raise RuntimeError("the database went away")
+                            return self.conn.execute(stmt, params)
+
+                    class _Cm:
+                        def __enter__(self):
+                            return _Conn(real.__enter__())
+
+                        def __exit__(self, *exc):
+                            return real.__exit__(*exc)
+                    return _Cm()
+            raised, n_sent = None, len(desk.got)
+            failing = _Fails(engine, settings)
             try:
-                _Fails(engine, settings).send(batch, lease, _Counter())
+                failing.send(batch, lease, _Counter())
             except RuntimeError as e:
                 raised = e
+            failing.close()
             rs = [row(e_) for e_ in mids]
-            check(f"[{kind}] a statement that fails mid-batch: what was delivered stays so, the "
-                  f"ticket it was about left to its lease (it may have been sent), the rest "
-                  f"put back untried -- no attempt counted, due at once",
-                  raised is not None and [t_.event_id for t_ in batch] == mids
-                  and rs[0].delivered_at is not None and rs[1].delivered_at is None
-                  and rs[1].attempts == 1 and aware(rs[1].due_at) == lease
-                  and rs[2].attempts == 0 and aware(rs[2].due_at) <= utc()
-                  and rs[2].delivered_at is None, [tuple(r_)[6:] for r_ in rs])
+            check(f"[{kind}] a statement that fails mid-batch: what it was to write left to its "
+                  f"lease (it was sent), the rest of that tenant's put back untried -- no "
+                  f"attempt counted, due at once -- and the other tenant's sends go on to "
+                  f"their end, delivered; then it is raised",
+                  raised is not None and sorted(t_.event_id for t_ in batch) == sorted(mids + bs)
+                  and desk.ids()[n_sent:].count(mids[0]) == 1
+                  and rs[0].delivered_at is None and rs[0].attempts == 1
+                  and aware(rs[0].due_at) == lease
+                  and all(r_.attempts == 0 and aware(r_.due_at) <= utc()
+                          and r_.delivered_at is None for r_ in rs[1:])
+                  and mids[1] not in desk.ids() and mids[2] not in desk.ids()
+                  and all(row(e_).delivered_at is not None for e_ in bs),
+                  [tuple(r_)[6:] for r_ in rs])
+            with engine.begin() as conn:
+                conn.execute(update(S.helpdesks).values(failures=0))
             due_now(*mids)
             relay.once()
             # --- a lease nearly spent before its sends begin --------------------
@@ -10775,8 +10825,9 @@ def test_relay_gaps(kind: str = "sqlite"):
     the helpdesk's counts, the listings, the relay stopped with its process."""
     print(f"an outbox relay's gaps [{kind}]")
     from collections import Counter as _Counter
+    from dataclasses import replace as _replace
     from datetime import timedelta, timezone
-    from sqlalchemy import select, update
+    from sqlalchemy import insert, select, update
     from pasarbench.service import erasure as ER
     from pasarbench.service import relay as R
     from pasarbench.service import schema as S
@@ -10804,19 +10855,30 @@ def test_relay_gaps(kind: str = "sqlite"):
             hs = {t_: tenant(c, t_) for t_ in ("ta", "tb", "tc")}
             for t_ in hs:
                 c.put(f"/v1/admin/tenants/{t_}/helpdesk", headers=OP, json={"url": desk.url})
-            # --- three tenants due: the cap, and the turn after ---------------
-            for t_ in hs:
+            # --- eleven tenants due: the cap, and the turn after --------------
+            # More than a claim's worth (v94: BATCH 50, PER_TENANT 5): ten
+            # tenants fill one; the eleventh is the next claim's first.
+            more = [f"t{chr(c_)}" for c_ in range(ord("d"), ord("l"))]
+            with engine.begin() as conn:
+                for t_ in more:
+                    conn.execute(insert(S.tenants).values(tenant_id=t_, name=t_, world="demo",
+                                                          world_digest="x"))
+            for t_ in more:
+                R.set_helpdesk(engine, secret, t_, desk.url)
+            every = sorted([*hs, *more])
+            for t_ in every:
                 _tickets(engine, t_, 6)
             relay = R.Relay(engine, settings)
             b1, l1 = relay.claim()
             b2, l2 = relay.claim()
             per1 = _Counter(t_.tenant_id for t_ in b1)
-            check(f"[{kind}] three tenants with six due each: a claim takes {R.BATCH} at most, "
-                  f"{R.PER_TENANT} of a tenant, the first tenants in turn; the next claim "
+            check(f"[{kind}] {len(every)} tenants with six due each: a claim takes {R.BATCH} at "
+                  f"most, {R.PER_TENANT} of a tenant, the first tenants in turn; the next claim "
                   f"starts with the tenant after the last it served",
-                  len(b1) == R.BATCH and per1 == {"ta": R.PER_TENANT, "tb": R.PER_TENANT}
-                  and [t_.tenant_id for t_ in b2][:1] == ["tc"],
-                  (per1, [t_.tenant_id for t_ in b2]))
+                  len(every) * R.PER_TENANT > R.BATCH and len(b1) == R.BATCH
+                  and per1 == {t_: R.PER_TENANT for t_ in every[:R.BATCH // R.PER_TENANT]}
+                  and [t_.tenant_id for t_ in b2][:1] == [every[R.BATCH // R.PER_TENANT]],
+                  (per1, [t_.tenant_id for t_ in b2][:3]))
             relay.send(b1, l1, _Counter())
             relay.send(b2, l2, _Counter())
             relay.once()
@@ -10880,9 +10942,9 @@ def test_relay_gaps(kind: str = "sqlite"):
             e = _tickets(engine, "ta")[0]
 
             class _Acked(R.Relay):
-                def _deliver(self, t):
+                async def _deliver(self, t):
                     c.post("/v1/admin/outbox/ack", headers=OP, json={"event_ids": [t.event_id]})
-                    return super()._deliver(t)
+                    return await super()._deliver(t)
             acked = _Acked(engine, settings)
             n_before = len(desk.got)
             done = acked.once()
@@ -10912,30 +10974,32 @@ def test_relay_gaps(kind: str = "sqlite"):
                   f"s), the ticket as for its first attempt (5-10 s)",
                   done == {"retry": 1} and hd_.failures == 5 and 79 <= paused <= 161
                   and 4 <= own <= 11, (dict(done), tuple(hd_), paused, own))
-            # --- a lease that runs out mid-batch (a clock of the test's own) -----
+            # --- a lease that runs out between a tenant's stages (v94) ---------
+            # A helpdesk that has failed: its first ticket alone, then the
+            # rest. The lease ends two bounds and one second after the claim:
+            # the first stage begun; the second, after the first's answer
+            # (1.5 s), has less than two bounds left -- not begun, put back.
             clear()
-            for t_ in ("ta", "tb"):
-                _tickets(engine, t_, 5)
-            fresh = R.Relay(engine, settings)
-            batch, lease = fresh.claim()
-            clock = [lease - timedelta(seconds=fresh.lease)]
-            real_now = R.utcnow
-
-            def ticking():
-                clock[0] += timedelta(seconds=fresh.timeout * 0.5)   # two looks a send
-                return clock[0]
-            R.utcnow = ticking
+            with engine.begin() as conn:
+                conn.execute(update(S.helpdesks).where(S.helpdesks.c.tenant_id == "ta")
+                             .values(failures=1))
+            staged = _tickets(engine, "ta", 3)
+            slow = R.Relay(engine, _replace(settings, relay_timeout=2.0))
+            batch, lease = slow.claim(now=utc() - timedelta(seconds=slow.lease - 2 * 2.0 - 1.0))
+            desk.delay = 1.5
+            done = _Counter()
             try:
-                done = _Counter()
-                fresh.send(batch, lease, done)
+                slow.send(batch, lease, done)
             finally:
-                R.utcnow = real_now
-            check(f"[{kind}] a batch whose lease runs out as it is sent (each send a bound): "
-                  f"none begun less than two bounds before it ends -- 9 sent, the last put "
-                  f"back",
-                  done == {"delivered": 9, "put_back": 1}, dict(done))
-            fresh.once()
-            fresh.close()
+                desk.delay = 0.0
+            slow.close()
+            check(f"[{kind}] a lease of {R.STAGES} + 2 bounds; one that runs out between a "
+                  f"tenant's stages: the first sent, the second not begun with less than two "
+                  f"bounds left -- put back untried",
+                  slow.lease == (R.STAGES + 2) * 2.0 and done == {"delivered": 1, "put_back": 2}
+                  and row(staged[0]).delivered_at is not None
+                  and all(row(e_).attempts == 0 for e_ in staged[1:]), dict(done))
+            relay.once()
             # --- her notice after every lease of hers, in every chunk ----------
             clear()
             sent = _tickets(engine, "ta", user="U002")[0]
@@ -11030,6 +11094,1453 @@ def test_relay_gaps(kind: str = "sqlite"):
     finally:
         desk.close()
         engine.dispose()
+
+
+def test_relay_at_once(kind: str = "sqlite"):
+    """v94: a claim's tenants sent to at once, a tenant's tickets in stages --
+    at once to a helpdesk that has not failed, the first alone to one that
+    has; a failure paused for once; a helpdesk that hangs holds no other
+    tenant up."""
+    print(f"a relay that sends to several helpdesks at once [{kind}]")
+    from collections import Counter as _Counter
+    from datetime import timezone
+    from sqlalchemy import select, update
+    from pasarbench.service import relay as R
+    from pasarbench.service import schema as S
+    secret = "relay-once-" + "o" * 32
+    o = S.outbox
+    desk, hang = _Helpdesk(), _Helpdesk()
+    engine, url = database(kind, "relay-at-once")
+
+    def row(e):
+        with engine.connect() as conn:
+            return conn.execute(select(o).where(o.c.event_id == e)).first()
+
+    def desk_row(t_):
+        with engine.connect() as conn:
+            return conn.execute(select(S.helpdesks).where(
+                S.helpdesks.c.tenant_id == t_)).first()
+
+    def aware(t):
+        return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
+
+    def utc():
+        return R.utcnow()
+
+    def clear(failures: int = 0):
+        with engine.begin() as conn:
+            conn.execute(update(o).where(o.c.delivered_at.is_(None)).values(delivered_at=utc()))
+            conn.execute(update(S.helpdesks).values(paused_until=None, failures=failures))
+        desk.got.clear()
+        desk.most = 0
+        desk.answers = []
+
+    def timed(relay, batch, lease):
+        done = _Counter()
+        t0 = time.monotonic()
+        relay.send(batch, lease, done)
+        return done, time.monotonic() - t0
+    try:
+        app = make_app(engine, url, relay_secret=secret, relay_timeout=1.0, relay_attempts=5)
+        settings = app.state.settings
+        with client(app) as c:
+            for t_ in ("ta", "tb", "tc"):
+                tenant(c, t_)
+                c.put(f"/v1/admin/tenants/{t_}/helpdesk", headers=OP, json={"url": desk.url})
+            relay = R.Relay(engine, settings)
+            # --- tenants at once, a tenant's tickets at once ------------------
+            clear()
+            ids = [e_ for t_ in ("ta", "tb", "tc") for e_ in _tickets(engine, t_, 5)]
+            desk.delay = 0.4
+            batch, lease = relay.claim()
+            done, took = timed(relay, batch, lease)
+            desk.delay = 0.0
+            check(f"[{kind}] three tenants' five tickets each, to helpdesks that answer after "
+                  f"0.4 s: all fifteen sent at once -- in under 1.2 s, where one after another "
+                  f"took 6 -- each delivered once",
+                  done == {"delivered": 15} and desk.most == 15 and took < 1.2
+                  and sorted(desk.ids()) == sorted(ids)
+                  and all(row(e_).delivered_at is not None for e_ in ids),
+                  (dict(done), desk.most, round(took, 2)))
+            # --- a helpdesk that has failed: its first alone, then the rest ---
+            clear(failures=2)
+            ids = _tickets(engine, "ta", 5)
+            desk.delay = 0.4
+            batch, lease = relay.claim()
+            done, took = timed(relay, batch, lease)
+            desk.delay = 0.0
+            firsts = sorted(desk.got, key=lambda g: g["at"])
+            check(f"[{kind}] a helpdesk that has failed since it last delivered: its first "
+                  f"ticket sent alone, the other four at once once it is delivered (0.8-1.6 s), "
+                  f"and its failures cleared",
+                  done == {"delivered": 5} and desk.most == 4 and 0.75 <= took < 1.6
+                  and int(firsts[0]["headers"]["pasar-event-id"]) == ids[0]
+                  and firsts[1]["at"] - firsts[0]["at"] >= 0.35
+                  and desk_row("ta").failures == 0,
+                  (dict(done), desk.most, round(took, 2), desk_row("ta").failures))
+            # --- ... whose first fails: the rest put back untried --------------
+            clear(failures=2)
+            ids = _tickets(engine, "ta", 5)
+            desk.answers = [(500, {}, b"")]
+            batch, lease = relay.claim()
+            at_ = utc()
+            done, _took = timed(relay, batch, lease)
+            hd_ = desk_row("ta")
+            paused = (aware(hd_.paused_until) - at_).total_seconds()
+            check(f"[{kind}] ... whose first ticket fails: the other four not sent -- put back "
+                  f"untried, due when the helpdesk is next tried (its third failure: 20-40 s)",
+                  done == {"retry": 1, "put_back": 4} and desk.ids() == ids[:1]
+                  and hd_.failures == 3 and 19 <= paused <= 41
+                  and all(row(e_).attempts == 0 and aware(row(e_).due_at) == aware(
+                      hd_.paused_until) for e_ in ids[1:]),
+                  (dict(done), desk.ids(), hd_.failures, paused))
+            # --- a helpdesk that fails two of five at once: one failure more ---
+            clear()
+            ids = _tickets(engine, "ta", 5)
+            desk.answers = [(500, {}, b""), (503, {"Retry-After": "300"}, b"")]
+            desk.delay = 0.1
+            batch, lease = relay.claim()
+            at_ = utc()
+            done, _took = timed(relay, batch, lease)
+            desk.delay = 0.0
+            hd_ = desk_row("ta")
+            paused = (aware(hd_.paused_until) - at_).total_seconds()
+            errors = sorted(row(e_).last_error or "" for e_ in ids)
+            check(f"[{kind}] a helpdesk that fails two of five sent at once: three delivered, "
+                  f"two tried again; the helpdesk paused as for one failure more, not two -- "
+                  f"for the longest Retry-After its failures said (300 s)",
+                  done == {"delivered": 3, "retry": 2} and desk.most == 5
+                  and hd_.failures == 1 and 295 <= paused <= 301
+                  and errors == ["", "", "", "HTTP 500", "HTTP 503"],
+                  (dict(done), hd_.failures, paused, errors))
+            # --- a helpdesk that hangs holds no other tenant up ----------------
+            clear()
+            c.put("/v1/admin/tenants/tb/helpdesk", headers=OP, json={"url": hang.url})
+            hang.delay = 3.0
+            quick = _tickets(engine, "ta", 3)
+            stuck = _tickets(engine, "tb", 3)
+            batch, lease = relay.claim()
+            t0 = utc()
+            done, took = timed(relay, batch, lease)
+            quick_at = max((aware(row(e_).delivered_at) - t0).total_seconds() for e_ in quick)
+            check(f"[{kind}] a helpdesk that hangs past the bound (1 s) holds no other tenant "
+                  f"up: the other's tickets delivered within 0.5 s, the hung ones tried again "
+                  f"(Timeout) as the bound ends, the claim's sends over in under 2.5 s",
+                  done == {"delivered": 3, "retry": 3} and quick_at < 0.5 and took < 2.5
+                  and all(row(e_).last_error == "Timeout" for e_ in stuck),
+                  (dict(done), round(quick_at, 2), round(took, 2)))
+            hang.delay = 0.0
+            c.put("/v1/admin/tenants/tb/helpdesk", headers=OP, json={"url": desk.url})
+            # --- a failed helpdesk's first gone: the next alone (review) -------
+            clear(failures=2)
+            ids = _tickets(engine, "ta", 5)
+            desk.answers = [(503, {}, b"")] * 10
+            batch, lease = relay.claim()
+            acked = c.post("/v1/admin/outbox/ack", headers=OP, json={"event_ids": [ids[0]]})
+            done, _took = timed(relay, batch, lease)
+            check(f"[{kind}] a helpdesk that has failed, its first ticket acknowledged after "
+                  f"the claim: the next sent alone in its place, and, failing, the other three "
+                  f"put back untried -- not four sent at once to a helpdesk that is down",
+                  acked.status_code == 200 and done == {"gone": 1, "retry": 1, "put_back": 3}
+                  and desk.ids() == ids[1:2] and desk.most == 1,
+                  (acked.status_code, dict(done), desk.ids(), desk.most))
+            # --- a statement that waits holds up no other tenant's sends -------
+            clear()
+            c.put("/v1/admin/tenants/tb/helpdesk", headers=OP, json={"url": hang.url})
+            hang.delay = 0.6
+            hang.got.clear()
+            slow = _tickets(engine, "ta", 1)
+            other = _tickets(engine, "tb", 1)
+
+            class _Waits(R.Relay):
+                """ta's outcome's statement held 1.5 s -- a lock her erasure
+                holds, a pool's wait --, past the bound (1 s)."""
+                def _alone(self):
+                    real = super()._alone()
+
+                    class _Conn:
+                        def __init__(self, conn):
+                            self.conn = conn
+
+                        def execute(self, stmt, params=None):
+                            if stmt is R._Q_DELIVERED and slow[0] in params["ids"]:
+                                time.sleep(1.5)
+                            return self.conn.execute(stmt, params)
+
+                    class _Cm:
+                        def __enter__(self):
+                            return _Conn(real.__enter__())
+
+                        def __exit__(self, *exc):
+                            return real.__exit__(*exc)
+                    return _Cm()
+            waits = _Waits(engine, settings)
+            batch, lease = waits.claim()
+            done, took = timed(waits, batch, lease)
+            waits.close()
+            hb = desk_row("tb")
+            check(f"[{kind}] one tenant's statement held past the bound: another tenant's send, "
+                  f"answered meanwhile, delivered -- not cut at its bound, counted a failure, "
+                  f"sent again, its helpdesk paused (the review's: the statements ran on the "
+                  f"loop)",
+                  done == {"delivered": 2} and row(other[0]).delivered_at is not None
+                  and row(other[0]).last_error is None and len(hang.got) == 1
+                  and hb.failures == 0 and hb.paused_until is None,
+                  (dict(done), row(other[0]).last_error, len(hang.got), hb.failures))
+            hang.delay = 0.0
+            c.put("/v1/admin/tenants/tb/helpdesk", headers=OP, json={"url": desk.url})
+            # --- a read that waited past the lease's last two bounds -----------
+            clear()
+            late_ = _tickets(engine, "ta", 1)
+
+            class _ReadWaits(R.Relay):
+                def _alone(self):
+                    real = super()._alone()
+
+                    class _Conn:
+                        def __init__(self, conn):
+                            self.conn = conn
+
+                        def execute(self, stmt, params=None):
+                            if stmt is R._Q_NOW:
+                                time.sleep(2.5)     # of a lease of 4 s: 1.5 left
+                            return self.conn.execute(stmt, params)
+
+                    class _Cm:
+                        def __enter__(self):
+                            return _Conn(real.__enter__())
+
+                        def __exit__(self, *exc):
+                            return real.__exit__(*exc)
+                    return _Cm()
+            reads = _ReadWaits(engine, settings)
+            batch, lease = reads.claim()
+            done, took = timed(reads, batch, lease)
+            reads.close()
+            check(f"[{kind}] a stage whose read waited until less than two bounds of its lease "
+                  f"were left sends nothing: put back untried, its attempt given back",
+                  done == {"put_back": 1} and not desk.got and row(late_[0]).attempts == 0
+                  and row(late_[0]).delivered_at is None,
+                  (dict(done), len(desk.got), row(late_[0]).attempts))
+            # --- names whose lookups hang hold up no other tenant's ------------
+            import socket as _socket
+            clear()
+            hung = [f"h{i_}" for i_ in range(R.BATCH // R.PER_TENANT - 1)]
+            with engine.begin() as conn:
+                for t_ in [*hung, "zz"]:
+                    conn.execute(S.tenants.insert().values(tenant_id=t_, name=t_, world="demo",
+                                                           world_digest="x"))
+            for t_ in hung:
+                R.set_helpdesk(engine, secret, t_, f"https://{t_}.hang.test/hook")
+            R.set_helpdesk(engine, secret, "zz", desk.url.replace("127.0.0.1", "localhost"))
+            for t_ in hung:
+                _tickets(engine, t_, R.PER_TENANT)
+            healthy = _tickets(engine, "zz", R.PER_TENANT)
+            real_lookup = _socket.getaddrinfo
+
+            def lookup(host, *a, **k):
+                if (host.decode() if isinstance(host, bytes) else str(host)).endswith(
+                        ".hang.test"):
+                    time.sleep(2.0)     # a resolver waiting on a server that does not answer
+                    raise _socket.gaierror(_socket.EAI_AGAIN, "timed out")
+                return real_lookup(host, *a, **k)
+            _socket.getaddrinfo = lookup
+            try:
+                dns = R.Relay(engine, settings)
+                batch, lease = dns.claim()
+                done, took = timed(dns, batch, lease)
+                time.sleep(2.2)         # the hung lookups' threads end
+            finally:
+                _socket.getaddrinfo = real_lookup
+            dns.close()
+            hz = desk_row("zz")
+            check(f"[{kind}] {len(hung)} helpdesks whose names' lookups hang beside one that "
+                  f"answers, a claim's worth at once: the healthy one's tickets delivered, its "
+                  f"helpdesk not failed -- its lookups not left waiting behind the hung ones' "
+                  f"for threads (the review's: 15 hung took the default's 14)",
+                  len(batch) == R.BATCH and done.get("delivered") == R.PER_TENANT
+                  and all(row(e_).delivered_at is not None for e_ in healthy)
+                  and hz.failures == 0,
+                  (len(batch), dict(done), hz.failures))
+            relay.close()
+    finally:
+        desk.close()
+        hang.close()
+        engine.dispose()
+
+
+def test_spend_days(kind: str = "sqlite"):
+    """v94: the ledger summed by tenant, UTC day and model (spend_days), kept
+    by a trigger on the ledger whoever writes it; what a daily budget and
+    the usage report by model or day read. Migration 0008 sums the ledger
+    already written."""
+    print(f"the ledger summed by day [{kind}]")
+    import importlib.util
+    from datetime import date, datetime, timedelta, timezone
+    from alembic import command
+    from sqlalchemy import Date, func, literal, select, text
+    from pasarbench.service import costs as CO
+    from pasarbench.service import schema as S
+    from pasarbench.service.__main__ import alembic_config
+    from pasarbench.service.costs import seed_prices
+    from pasarbench.service.store import make_engine, transaction
+    if kind == "postgres":
+        wipe_postgres()
+        url = PG
+    else:
+        url = sqlite_url("spend-days")
+    cfg = alembic_config(url)
+    command.upgrade(cfg, "head")
+    engine = make_engine(url)
+    with transaction(engine, write=True) as conn:
+        seed_prices(conn)
+    u, sd = S.usage_ledger, S.spend_days
+    day_of = (func.date(u.c.created_at) if kind == "sqlite"
+              else func.date(func.timezone("UTC", u.c.created_at)))
+
+    def from_ledger():
+        """The ledger summed as v93 summed it, by tenant, day and model."""
+        with engine.connect() as conn:
+            return sorted((r[0], str(r[1]), r[2], int(r[3]), int(r[4]), int(r[5]), int(r[6]),
+                           int(r[7])) for r in conn.execute(
+                select(u.c.tenant_id, day_of, u.c.model, func.count(),
+                       func.sum(u.c.prompt_tokens), func.sum(u.c.cached_tokens),
+                       func.sum(u.c.completion_tokens), func.sum(u.c.cost_picousd))
+                .group_by(u.c.tenant_id, day_of, u.c.model)))
+
+    def from_days():
+        with engine.connect() as conn:
+            return sorted((r[0], str(r[1]), r[2], int(r[3]), int(r[4]), int(r[5]), int(r[6]),
+                           int(r[7])) for r in conn.execute(
+                select(sd.c.tenant_id, sd.c.day, sd.c.model, func.sum(sd.c.calls),
+                       func.sum(sd.c.prompt_tokens), func.sum(sd.c.cached_tokens),
+                       func.sum(sd.c.completion_tokens), func.sum(sd.c.cost_picousd))
+                .group_by(sd.c.tenant_id, sd.c.day, sd.c.model)))
+
+    def copy_rows(n: int, created: str | None = None, model: str | None = None):
+        """n rows more of the ledger, as a process of another version writes
+        them: plain SQL, the first row's copied."""
+        at = f"'{created}'" if created else "created_at"
+        mdl = f"'{model}'" if model else "model"
+        with engine.begin() as conn:
+            first = conn.execute(text("SELECT min(entry_id) FROM usage_ledger")).scalar()
+            for _ in range(n):
+                conn.execute(text(
+                    f"INSERT INTO usage_ledger (tenant_id, conversation_id, turn, step, provider, "
+                    f"model, price_id, prompt_tokens, cached_tokens, completion_tokens, estimated, "
+                    f"cost_picousd, latency_ms, created_at) SELECT tenant_id, conversation_id, "
+                    f"turn, step, provider, {mdl}, price_id, prompt_tokens + 1, cached_tokens, "
+                    f"completion_tokens, estimated, cost_picousd + 7, latency_ms, {at} "
+                    f"FROM usage_ledger WHERE entry_id = :e"), {"e": first})
+    try:
+        app = make_app(engine, url)
+        with client(app) as c:
+            hs = {"sa": tenant(c, "sa"), "sb": tenant(c, "sb")}
+            for t_, h in hs.items():
+                for _ in range(3):
+                    cid = c.post("/v1/conversations", headers=h, json={"user_id": "U001"}).json()[
+                        "conversation_id"]
+                    c.post(f"/v1/conversations/{cid}/messages", headers=h,
+                           json={"content": "where is my order O1001?"})
+            ledger = from_ledger()
+            check(f"[{kind}] each call's ledger row summed into spend_days as it is written: "
+                  f"its sums by tenant, UTC day and model the ledger's own",
+                  ledger and from_days() == ledger, (ledger[:2], from_days()[:2]))
+            with engine.connect() as conn:
+                shards = conn.execute(select(func.count(), func.max(sd.c.shard))).first()
+                spent = {t_: CO.spent_today(conn, t_) for t_ in hs}
+                summed = {t_: int(conn.execute(select(func.coalesce(func.sum(u.c.cost_picousd),
+                                                                    0)).where(
+                    u.c.tenant_id == t_)).scalar_one()) for t_ in hs}
+            check(f"[{kind}] a day and model are {S.SPEND_SHARDS} rows at most (by the writing "
+                  f"session on PostgreSQL, the ledger row's id on SQLite); what a tenant spent "
+                  f"today, the sum of its ledger's",
+                  shards[1] < S.SPEND_SHARDS and spent == summed and all(spent.values()),
+                  (tuple(shards), spent, summed))
+            # Rows another version writes, on other days and models.
+            yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).strftime(
+                "%Y-%m-%d 23:59:59")
+            copy_rows(3)
+            copy_rows(2, created=yesterday)
+            copy_rows(2, model="another-model")
+            ledger = from_ledger()
+            days = sorted({d_ for _, d_, *_ in ledger})
+            utc_today = literal(datetime.now(timezone.utc).date(), Date)
+            with engine.connect() as conn:
+                spent = {t_: CO.spent_today(conn, t_) for t_ in hs}
+                today_ = {t_: int(conn.execute(select(func.coalesce(func.sum(u.c.cost_picousd),
+                                                                    0)).where(
+                    u.c.tenant_id == t_, day_of == utc_today)).scalar_one()) for t_ in hs}
+            check(f"[{kind}] rows written by plain SQL (a process of v93's) summed too: a day "
+                  f"before (23:59:59 UTC is that day's), another model; today's spend leaves "
+                  f"yesterday's out",
+                  from_days() == ledger and len(days) == 2 and spent == today_,
+                  (days, spent, today_))
+            # The usage report, as v93's ledger gave it.
+            first = days[0]
+            got = {g: c.get(f"/v1/usage?group_by={g}", headers=hs["sa"]).json()
+                   for g in ("model", "day")}
+            since = c.get(f"/v1/usage?group_by=day&since={days[1]}", headers=hs["sa"]).json()
+            until_ = c.get(f"/v1/usage?group_by=model&until={days[1]}",
+                           headers=hs["sa"]).json()
+            mine = [r_ for r_ in ledger if r_[0] == "sa"]
+
+            def by(i, rows):
+                out = {}
+                for r_ in rows:
+                    k = r_[i]
+                    out[k] = [a + b for a, b in zip(out.get(k, [0] * 5), r_[3:])]
+                return {k: v for k, v in sorted(out.items())}
+
+            def shown(rows):
+                return {r_["key"]: [r_["calls"], r_["prompt_tokens"], r_["cached_tokens"],
+                                    r_["completion_tokens"], r_["cost_picousd"]] for r_ in rows}
+            check(f"[{kind}] the usage report by model and by day: the ledger's sums, a day "
+                  f"its UTC date; since and until by whole days",
+                  shown(got["model"]) == by(2, mine) and shown(got["day"]) == by(1, mine)
+                  and shown(since) == by(1, [r_ for r_ in mine if r_[1] >= days[1]])
+                  and shown(until_) == by(2, [r_ for r_ in mine if r_[1] == first])
+                  and [r_["key"] for r_ in got["day"]] == days,
+                  (shown(got["day"]), by(1, mine), shown(until_)))
+            if kind == "postgres":
+                # A turn of a tenant with a daily budget: the lease and each
+                # step say what it had spent (v94) -- no statement more than
+                # a turn without one.
+                from sqlalchemy import event as _event
+                hc = tenant(c, "sc", budget="1000000")
+                sent: list = []
+
+                def counted(conn_, cursor, statement, *a):
+                    sent.append(statement)
+
+                def statements(h):
+                    cid_ = c.post("/v1/conversations", headers=h, json={"user_id": "U003"}
+                                  ).json()["conversation_id"]
+                    sent.clear()
+                    _event.listen(engine, "before_cursor_execute", counted)
+                    try:
+                        r_ = c.post(f"/v1/conversations/{cid_}/messages", headers=h,
+                                    json={"content": "where is my order O1003?"}).json()
+                    finally:
+                        _event.remove(engine, "before_cursor_execute", counted)
+                    return len(sent), r_.get("usage", {}).get("model_calls"), list(sent)
+                statements(hc)              # each customer's slice and catalog read once
+                statements(hs["sa"])
+                plain, plain_calls, _ = statements(hs["sa"])
+                budgeted, budget_calls, seen_ = statements(hc)
+                check("[postgres] a turn of a tenant with a daily budget runs the statements "
+                      "one without does: its lease and each step say what was spent today",
+                      plain == budgeted and plain_calls == budget_calls and plain_calls >= 2
+                      and not any("spend_days" in q_ and "INSERT" not in q_[:60]
+                                  and "WITH" not in q_[:10] and "UPDATE" not in q_[:10]
+                                  for q_ in seen_),
+                      (plain, budgeted, plain_calls, budget_calls, [q_[:70] for q_ in seen_]))
+            if kind == "postgres":
+                # A turn whose day turns between its steps (the review's): the
+                # spend its last statement said is of the day before -- read
+                # again, as v93 read each step, and not stopped on it.
+                from pasarbench.service import runtime as RT
+                hm = tenant(c, "sm", budget="1000000")
+                with engine.begin() as conn:     # a picodollar a day: one call passes it
+                    conn.execute(S.tenants.update().where(S.tenants.c.tenant_id == "sm").values(
+                        daily_budget_picousd=1))
+                real_now, real_dt, real_step = RT.utcnow, CO.datetime, RT.Turn._step
+
+                def calls(midnight: bool, d_: int):
+                    cid_ = c.post("/v1/conversations", headers=hm, json={"user_id": "U004"}
+                                  ).json()["conversation_id"]
+                    t0_ = time.monotonic()
+                    clock = {"at": datetime(2027, 1, d_, 23, 59, 50, tzinfo=timezone.utc)}
+
+                    def now_():
+                        return clock["at"] + timedelta(seconds=time.monotonic() - t0_)
+
+                    class _Dt(datetime):
+                        @classmethod
+                        def now(cls, tz=None):
+                            return now_()
+
+                    def stepped(self_, *a, **k):
+                        out = real_step(self_, *a, **k)
+                        if midnight:            # the step written, the day turns
+                            clock["at"] = datetime(2027, 1, d_ + 1, 0, 0, 5, tzinfo=timezone.utc) \
+                                - timedelta(seconds=time.monotonic() - t0_)
+                        return out
+                    RT.utcnow, CO.datetime, RT.Turn._step = now_, _Dt, stepped
+                    try:
+                        r_ = c.post(f"/v1/conversations/{cid_}/messages", headers=hm,
+                                    json={"content": "where is my order O1004?"}).json()
+                    finally:
+                        RT.utcnow, CO.datetime, RT.Turn._step = real_now, real_dt, real_step
+                    return r_.get("stop_reason"), r_.get("usage", {}).get("model_calls")
+                same_day, past_midnight = calls(False, 1), calls(True, 5)   # days apart
+                check("[postgres] a turn that passes a daily budget at 23:59:50 UTC stops there; "
+                      "one whose next step comes at 00:00:05 runs it, as v93 did -- the day's "
+                      "spend read again, not the day before's",
+                      same_day == ("tenant_budget", 1) and past_midnight[1] == 2,
+                      (same_day, past_midnight))
+            # A daily budget, on spend_days: the lease's own statement on
+            # PostgreSQL, the transaction's on SQLite.
+            with engine.begin() as conn:
+                conn.execute(S.tenants.update().where(S.tenants.c.tenant_id == "sb").values(
+                    daily_budget_picousd=summed["sb"] + 1))
+            cid = c.post("/v1/conversations", headers=hs["sb"], json={"user_id": "U002"}).json()[
+                "conversation_id"]
+            ok = c.post(f"/v1/conversations/{cid}/messages", headers=hs["sb"],
+                        json={"content": "where is my order O1002?"}).json()
+            refused = c.post(f"/v1/conversations/{cid}/messages", headers=hs["sb"],
+                             json={"content": "thanks"})
+            check(f"[{kind}] a daily budget read from spend_days: the turn that passes it stops "
+                  f"there; the next is refused, 429 scope tenant",
+                  ok.get("stop_reason") == "tenant_budget" and refused.status_code == 429
+                  and refused.json().get("scope") == "tenant",
+                  (ok.get("stop_reason"), refused.status_code))
+        # Migration 0008 on a ledger already written: down to 0007 and up.
+        command.downgrade(cfg, "0007")
+        with engine.connect() as conn:
+            gone = "spend_days" not in __import__("sqlalchemy").inspect(conn).get_table_names()
+        with client(make_app(engine, url)) as c:
+            behind = c.get("/readyz")
+        check(f"[{kind}] a process of v94's on a database at 0007 is not ready: /readyz 503, "
+              f"saying to migrate -- where it said ready and failed every turn (the review's)",
+              behind.status_code == 503 and "migrate" in behind.json().get("detail", ""),
+              (behind.status_code, behind.text[:120]))
+        copy_rows(4)                    # written with no trigger: 0007's
+        made: list = []
+
+        def making(conn_, cursor, statement, *a):
+            if kind == "sqlite" and ("spend_days" in statement or "pasar_spend" in statement):
+                made.append((statement.split("(")[0].strip()[:40],
+                             cursor.connection.in_transaction))
+        from sqlalchemy import event as _ev
+        from sqlalchemy.engine import Engine as _Engine
+        _ev.listen(_Engine, "before_cursor_execute", making)
+        try:
+            command.upgrade(cfg, "head")
+        finally:
+            _ev.remove(_Engine, "before_cursor_execute", making)
+        backfilled = from_days() == from_ledger()
+        if kind == "sqlite":
+            # Alembic's SQLite connection commits DDL no DML has begun a
+            # transaction for: the sum first, the trigger made inside its
+            # transaction -- no row written between them summed twice (the
+            # review's: 6 runs of 68 with a writer at once).
+            summed_at = next((i_ for i_, (q_, _) in enumerate(made)
+                              if q_.startswith("INSERT INTO spend_days")), None)
+            trigger_at = next((i_ for i_, (q_, _) in enumerate(made)
+                               if q_.startswith("CREATE TRIGGER pasar_spend")), None)
+            check("[sqlite] 0008 sums the ledger before it makes the trigger, and makes it "
+                  "inside the sum's transaction (SQLite's write lock held from the sum to the "
+                  "commit)",
+                  summed_at is not None and trigger_at is not None and summed_at < trigger_at
+                  and made[trigger_at][1] is True, made)
+        copy_rows(2)                    # and the trigger there again
+        check(f"[{kind}] migration 0008 on a ledger already written: its table and trigger gone "
+              f"down, and up again the ledger summed -- rows written meanwhile included -- and "
+              f"the trigger summing the next",
+              gone and backfilled and from_days() == from_ledger(), (gone, backfilled))
+        spec = importlib.util.spec_from_file_location("m0008", os.path.join(
+            os.path.dirname(S.__file__), "migrations/versions/0008_the_ledger_summed_by_day.py"))
+        m8 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m8)
+        check("migration 0008's trigger is schema.py's, word for word",
+              m8.TRIGGER == S.SPEND_TRIGGER and m8.DROP == S.SPEND_DROP
+              and m8.SHARDS == S.SPEND_SHARDS, None)
+        if kind == "postgres":
+            # Writers at once on one tenant's day: no deadlock, nothing lost.
+            import threading as _th
+            before = from_ledger()
+            errors: list = []
+
+            def writer():
+                try:
+                    copy_rows(25)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(repr(e)[:200])
+            ws = [_th.Thread(target=writer) for _ in range(8)]
+            for w in ws:
+                w.start()
+            for w in ws:
+                w.join(120)
+            after = from_ledger()
+            check("[postgres] eight writers of one tenant's ledger at once, 25 rows a "
+                  "transaction: none deadlocks, every row summed (a session's own shard)",
+                  not errors and sum(r_[3] for r_ in after) == sum(r_[3] for r_ in before) + 200
+                  and from_days() == after, errors[:2])
+            # A session in another zone: the day is UTC's.
+            with engine.begin() as conn:
+                conn.execute(text("SET LOCAL timezone = 'Pacific/Kiritimati'"))
+                conn.execute(text(
+                    "INSERT INTO usage_ledger (tenant_id, conversation_id, turn, step, provider, "
+                    "model, prompt_tokens, cached_tokens, completion_tokens, estimated, "
+                    "cost_picousd, latency_ms, created_at) SELECT tenant_id, conversation_id, "
+                    "1, 1, provider, 'zone-model', 1, 0, 1, true, 1, 1, "
+                    "TIMESTAMPTZ '2026-03-01 23:30:00+00' FROM usage_ledger LIMIT 1"))
+            with engine.connect() as conn:
+                zday = conn.execute(select(sd.c.day).where(sd.c.model == "zone-model")).scalar()
+            check("[postgres] a row written in a session fourteen hours ahead of UTC is summed "
+                  "on its UTC day", str(zday) == "2026-03-01", zday)
+            # The spend's plan, on a tenant among 2,000 with 30 days each.
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "INSERT INTO tenants (tenant_id, name, world, world_digest) SELECT "
+                    "'pl' || g, 'p', 'demo', 'x' FROM generate_series(1, 2000) g"))
+                conn.execute(text(
+                    "INSERT INTO spend_days (tenant_id, day, model, shard, calls, prompt_tokens, "
+                    "cached_tokens, completion_tokens, cost_picousd) SELECT 'pl' || g, "
+                    "DATE '2026-01-01' + d, 'm', s, 1, 1, 0, 1, 1 FROM generate_series(1, 2000) "
+                    "g, generate_series(0, 29) d, generate_series(0, 3) s"))
+                conn.execute(text("ANALYZE spend_days"))
+            import re as _re
+            from psycopg import sql as _psql
+            compiled = CO.Q_SPENT.compile(engine)
+            sql_ = str(compiled)
+            values = {**compiled.params, "tenant": "pl7", "spend_day": date(2026, 1, 20)}
+            names: list = []
+
+            def numbered(m):
+                if m.group(1) not in names:
+                    names.append(m.group(1))
+                return f"${names.index(m.group(1)) + 1}"
+            raw = engine.raw_connection()
+            try:
+                dbapi = raw.driver_connection
+                cur = dbapi.cursor()
+                cur.execute("EXPLAIN (FORMAT JSON) " + sql_, values)
+                custom = json.dumps(cur.fetchone()[0])
+                cur.execute("BEGIN")
+                cur.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+                cur.execute("PREPARE q_spent AS " + _re.sub(r"%\((\w+)\)s", numbered, sql_))
+                cur.execute("EXPLAIN (FORMAT JSON) EXECUTE q_spent(" + ", ".join(
+                    _psql.Literal(values[n_]).as_string(dbapi) for n_ in names) + ")")
+                generic = json.dumps(cur.fetchone()[0])
+                cur.execute("ROLLBACK")
+            finally:
+                raw.close()
+            check("[postgres] what a tenant spent today, among 2,000 tenants of 30 days: read "
+                  "by spend_days' key, custom plan and generic, never a scan",
+                  all("pk_spend_days" in p_ and "Seq Scan" not in p_ for p_ in (custom, generic)),
+                  (custom[:300], generic[:300]))
+    finally:
+        engine.dispose()
+
+
+def test_v94_gaps(kind: str = "sqlite"):
+    """v94's mutation review: a check for each mutant of the new code the
+    suite let pass (35 of 146), ported from the review's own; each was seen
+    to fail with its mutant and to pass without it."""
+    print(f"what v94's mutants found [{kind}]")
+    import logging as _logging
+    from collections import Counter
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import event, func, select, text, update
+    from pasarbench.service import batched as B
+    from pasarbench.service import costs as CO
+    from pasarbench.service import relay as R
+    from pasarbench.service import runtime as RT
+    from pasarbench.service import schema as S
+    _logging.getLogger("pasar").setLevel(_logging.ERROR)
+    OP_ = OP
+    o = S.outbox
+    _G_SECRET = "gaps94-" + "k" * 40
+
+    def _g_aware(t):
+        return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
+
+
+    def _g_row(engine, e):
+        with engine.connect() as conn:
+            return conn.execute(select(o).where(o.c.event_id == e)).first()
+
+
+    def _g_desk_row(engine, t_):
+        with engine.connect() as conn:
+            return conn.execute(select(S.helpdesks).where(S.helpdesks.c.tenant_id == t_)).first()
+
+
+    _G_N = [0]
+
+
+    def _g_relay_setup(kind, timeout=1.0, attempts=5, metrics=None):
+        desk = _Helpdesk()
+        _G_N[0] += 1
+        engine, url = database(kind, f"killer-relay-{_G_N[0]}")
+        app = make_app(engine, url, relay_secret=_G_SECRET, relay_timeout=timeout,
+                         relay_attempts=attempts)
+        c = client(app)
+        c.__enter__()
+        tenant(c, "ta")
+        c.put("/v1/admin/tenants/ta/helpdesk", headers=OP_, json={"url": desk.url})
+        relay = R.Relay(engine, app.state.settings, metrics)
+        return desk, engine, app, c, relay
+
+
+    def _g_relay_close(desk, engine, c, *relays):
+        for r_ in relays:
+            r_.close()
+        c.__exit__(None, None, None)
+        desk.close()
+        engine.dispose()
+
+
+    def _g_set_failures(engine, n):
+        with engine.begin() as conn:
+            conn.execute(update(S.helpdesks).values(failures=n, paused_until=None))
+
+
+    # --- relay ---------------------------------------------------------------------
+    def _g_retry_after_longest(kind):
+        """R28: two of five fail with Retry-After 100 and 300: the helpdesk waits 300."""
+        desk, engine, app, c, relay = _g_relay_setup(kind)
+        try:
+            _tickets(engine, "ta", 5)
+            desk.answers = [(503, {"Retry-After": "100"}, b""), (503, {"Retry-After": "300"}, b"")]
+            desk.delay = 0.1
+            batch, lease = relay.claim()
+            at_ = R.utcnow()
+            done = Counter()
+            relay.send(batch, lease, done)
+            paused = (_g_aware(_g_desk_row(engine, "ta").paused_until) - at_).total_seconds()
+            return done == {"delivered": 3, "retry": 2} and 295 <= paused <= 302, (dict(done), paused)
+        finally:
+            _g_relay_close(desk, engine, c, relay)
+
+
+    def _g_lease_four_bounds(kind):
+        """R04/R05: a claim's lease is 4 bounds: (a) a claim whose sends begin half a
+        bound late, to a helpdesk that has failed answering in 0.6 bound, sends all
+        its tickets in the claim; (b) another relay claims it again 4 bounds and a
+        bit later, not before."""
+        desk, engine, app, c, relay = _g_relay_setup(kind, timeout=1.0)
+        try:
+            _g_set_failures(engine, 1)
+            _tickets(engine, "ta", 3)
+            desk.delay = 0.6
+            batch, lease = relay.claim(now=R.utcnow() - timedelta(seconds=0.5))
+            done = Counter()
+            relay.send(batch, lease, done)
+            desk.delay = 0.0
+            a = done == {"delivered": 3}
+            # (b)
+            _g_set_failures(engine, 0)
+            e = _tickets(engine, "ta", 1)[0]
+            now = R.utcnow()
+            b1, l1 = relay.claim(now=now)
+            before, _ = R.Relay(engine, app.state.settings).claim(now=now + timedelta(seconds=3.9))
+            after, _ = R.Relay(engine, app.state.settings).claim(now=now + timedelta(seconds=4.1))
+            b = ([t_.event_id for t_ in b1] == [e] and before == []
+                 and [t_.event_id for t_ in after] == [e])
+            return a and b, (dict(done), len(before), len(after), relay.lease)
+        finally:
+            _g_relay_close(desk, engine, c, relay)
+
+
+    def _g_probe_gone(kind):
+        """R26: a helpdesk that has failed, its first ticket acknowledged by the
+        operator before the send: that one gone, the other two sent (not put back)."""
+        desk, engine, app, c, relay = _g_relay_setup(kind)
+        try:
+            _g_set_failures(engine, 1)
+            ids = _tickets(engine, "ta", 3)
+            batch, lease = relay.claim()
+            c.post("/v1/admin/outbox/ack", headers=OP_, json={"event_ids": [ids[0]]})
+            done = Counter()
+            relay.send(batch, lease, done)
+            return done == {"gone": 1, "delivered": 2}, dict(done)
+        finally:
+            _g_relay_close(desk, engine, c, relay)
+
+
+    def _g_failed_gone(kind):
+        """R38: a ticket on its last attempt that fails while the operator
+        acknowledges it: counted gone, not failed; failed_at not written."""
+        desk, engine, app, c, relay = _g_relay_setup(kind, attempts=1)
+        try:
+            e = _tickets(engine, "ta", 1)[0]
+            desk.answers = [(500, {}, b"")]
+
+            class Acked(R.Relay):
+                async def _deliver(self, t):
+                    c.post("/v1/admin/outbox/ack", headers=OP_, json={"event_ids": [t.event_id]})
+                    return await super()._deliver(t)
+            r2 = Acked(engine, app.state.settings)
+            done = r2.once()
+            r2.close()
+            rr = _g_row(engine, e)
+            return done == {"gone": 1} and rr.failed_at is None, (dict(done), rr.failed_at)
+        finally:
+            _g_relay_close(desk, engine, c, relay)
+
+
+    def _g_retry_gone(kind):
+        """R39/R59: a ticket whose send fails while another relay has claimed it
+        again (its lease over): counted gone; the other claim's lease left as it is."""
+        desk, engine, app, c, relay = _g_relay_setup(kind, attempts=5)
+        try:
+            e = _tickets(engine, "ta", 1)[0]
+            desk.answers = [(500, {}, b"")]
+            held = {}
+
+            class Reclaimed(R.Relay):
+                async def _deliver(self, t):
+                    other = R.Relay(engine, app.state.settings)
+                    b2, l2 = other.claim(now=held["lease"] + timedelta(seconds=1))
+                    held["l2"], held["b2"] = l2, [x.event_id for x in b2]
+                    return await super()._deliver(t)
+            r1 = Reclaimed(engine, app.state.settings)
+            batch, lease = r1.claim()
+            held["lease"] = lease
+            done = Counter()
+            r1.send(batch, lease, done)
+            r1.close()
+            rr = _g_row(engine, e)
+            return (done == {"gone": 1} and held["b2"] == [e]
+                    and _g_aware(rr.due_at) == held["l2"] and rr.last_error is None,
+                    (dict(done), held.get("b2"), rr.due_at, held.get("l2"), rr.last_error))
+        finally:
+            _g_relay_close(desk, engine, c, relay)
+
+
+    def _g_delay_metric(kind):
+        """R55: the delivery delay is observed for each delivered ticket alone."""
+        from pasarbench.service.observability import Metrics
+        mt = Metrics()
+        desk, engine, app, c, relay = _g_relay_setup(kind, metrics=mt)
+        try:
+            _tickets(engine, "ta", 2)
+            desk.answers = [(500, {}, b""), (204, {}, b"")]
+            done = relay.once()
+            n = mt.registry.get_sample_value("pasar_outbox_delay_seconds_count")
+            return done == {"delivered": 1, "retry": 1} and n == 1, (dict(done), n)
+        finally:
+            _g_relay_close(desk, engine, c, relay)
+
+
+    def _g_delivered_at(kind):
+        """R66: a ticket's delivered_at (and a failure's due time) from when the
+        helpdesk answered: a helpdesk answering after 0.5 s, delivered_at at least
+        0.45 s after the send began."""
+        desk, engine, app, c, relay = _g_relay_setup(kind)
+        try:
+            e = _tickets(engine, "ta", 1)[0]
+            desk.delay = 0.5
+            batch, lease = relay.claim()
+            t0 = R.utcnow()
+            relay.send(batch, lease, Counter())
+            took = (_g_aware(_g_row(engine, e).delivered_at) - t0).total_seconds()
+            return took >= 0.45, round(took, 3)
+        finally:
+            _g_relay_close(desk, engine, c, relay)
+
+
+    def _g_bound(kind):
+        """R54: a send ends within PASAR_RELAY_TIMEOUT: 0.5 s, a helpdesk hanging 3 s
+        -- the claim's send over in under 0.9 s."""
+        desk, engine, app, c, relay = _g_relay_setup(kind, timeout=0.5)
+        try:
+            e = _tickets(engine, "ta", 1)[0]
+            desk.delay = 3.0
+            batch, lease = relay.claim()
+            t0 = time.monotonic()
+            relay.send(batch, lease, Counter())
+            took = time.monotonic() - t0
+            return took < 0.9 and _g_row(engine, e).last_error == "Timeout", round(took, 3)
+        finally:
+            desk.delay = 0
+            _g_relay_close(desk, engine, c, relay)
+
+
+    def _g_no_unpause_when_well(kind):
+        """R45: a stage to a helpdesk that has not failed runs its two statements
+        (read again, delivered), not the unpause."""
+        desk, engine, app, c, relay = _g_relay_setup(kind)
+        try:
+            _tickets(engine, "ta", 3)
+            seen = []
+
+            def grab(conn_, clause, multiparams, params, opts):
+                seen.append(clause)
+            event.listen(engine, "before_execute", grab)
+            try:
+                batch, lease = relay.claim()
+                seen.clear()
+                done = Counter()
+                relay.send(batch, lease, done)
+            finally:
+                event.remove(engine, "before_execute", grab)
+            mine = [s_ for s_ in seen if s_ in (R._Q_NOW, R._Q_DELIVERED, R._Q_UNPAUSE, R._Q_PAUSE)]
+            return (done == {"delivered": 3} and mine == [R._Q_NOW, R._Q_DELIVERED],
+                    [str(s_)[:30] for s_ in mine])
+        finally:
+            _g_relay_close(desk, engine, c, relay)
+
+
+    # --- spend ---------------------------------------------------------------------
+    def _g_pg_zone(zone):
+        from sqlalchemy import create_engine
+        return create_engine(PG, connect_args={"options": f"-c timezone={zone}"})
+
+
+    def _g_shards_apart(kind):
+        """S02: two sessions writing one tenant's day and model at once do not wait
+        on each other's row (a shard a session)."""
+        assert kind == "postgres"
+        from sqlalchemy import create_engine
+        engine, url = database("postgres", "")
+        with engine.begin() as conn:
+            _g_seed(conn, 'sh')
+        e2 = create_engine(PG, pool_size=40, max_overflow=0)
+        conns = []
+        try:
+            ins = text("INSERT INTO usage_ledger (tenant_id, conversation_id, turn, step, provider, "
+                       "model, prompt_tokens, cached_tokens, completion_tokens, estimated, "
+                       "cost_picousd, latency_ms, created_at) VALUES ('sh', 'c-sh', 1, 1, 'p', 'm', 1, 0, "
+                       "1, false, 1, 1, now())")
+            a = e2.connect()
+            conns.append(a)
+            pa = a.execute(text("SELECT pg_backend_pid()")).scalar()
+            a.rollback()
+            b = None
+            for _ in range(30):
+                x = e2.connect()
+                conns.append(x)
+                px = x.execute(text("SELECT pg_backend_pid()")).scalar()
+                x.rollback()
+                if px % 16 != pa % 16:
+                    b = x
+                    break
+            ta = a.begin()
+            a.execute(ins)
+            tb = b.begin()
+            b.execute(text("SET LOCAL lock_timeout = '2s'"))
+            err = None
+            try:
+                b.execute(ins)
+            except Exception as e:  # noqa: BLE001
+                err = type(e).__name__
+            tb.rollback()
+            ta.rollback()
+            return err is None, err
+        finally:
+            for x in conns:
+                x.close()
+            e2.dispose()
+            engine.dispose()
+
+
+    def _g_seed(conn, tenant):
+        """A tenant, a customer and a conversation of hers: what a ledger row's
+        foreign keys ask for."""
+        from sqlalchemy import Boolean, DateTime, Integer, BigInteger, SmallInteger, String, insert
+        def fill(table, **given):
+            vals = {}
+            for col in table.c:
+                if col.name in given:
+                    vals[col.name] = given[col.name]
+                elif (not col.nullable and col.server_default is None and col.default is None
+                      and not col.autoincrement is True):
+                    t_ = col.type
+                    if isinstance(t_, Boolean):
+                        vals[col.name] = False
+                    elif isinstance(t_, (Integer, BigInteger, SmallInteger)):
+                        vals[col.name] = 0
+                    elif isinstance(t_, DateTime):
+                        vals[col.name] = datetime.now(timezone.utc)
+                    elif isinstance(t_, String):
+                        vals[col.name] = "x"
+                    else:
+                        vals[col.name] = {}
+            conn.execute(insert(table).values(**vals))
+        fill(S.tenants, tenant_id=tenant, name=tenant, world="demo", world_digest="x")
+        fill(S.customers, tenant_id=tenant, user_id="U1")
+        fill(S.conversations, conversation_id="c-" + tenant, tenant_id=tenant, user_id="U1",
+             status="open")
+
+
+    def _g_ledger_rows(conn, tenant, rows, cv=None):
+        for created, model, cached, cost in rows:
+            conn.execute(text(
+                "INSERT INTO usage_ledger (tenant_id, conversation_id, turn, step, provider, model, "
+                "prompt_tokens, cached_tokens, completion_tokens, estimated, cost_picousd, latency_ms, "
+                "created_at) VALUES (:t, :cv, 1, 1, 'p', :m, 10, :ca, 3, false, :co, 1, :cr)"),
+                {"t": tenant, "cv": cv or ("c-" + tenant), "m": model, "ca": cached, "co": cost, "cr": created})
+
+
+    def _g_sums(engine, kind):
+        u, sd = S.usage_ledger, S.spend_days
+        day_of = (func.date(u.c.created_at) if kind == "sqlite"
+                  else func.date(func.timezone("UTC", u.c.created_at)))
+        with engine.connect() as conn:
+            led = sorted((r[0], str(r[1]), r[2], *map(int, r[3:])) for r in conn.execute(
+                select(u.c.tenant_id, day_of, u.c.model, func.count(), func.sum(u.c.prompt_tokens),
+                       func.sum(u.c.cached_tokens), func.sum(u.c.completion_tokens),
+                       func.sum(u.c.cost_picousd)).group_by(u.c.tenant_id, day_of, u.c.model)))
+            days = sorted((r[0], str(r[1]), r[2], *map(int, r[3:])) for r in conn.execute(
+                select(sd.c.tenant_id, sd.c.day, sd.c.model, func.sum(sd.c.calls),
+                       func.sum(sd.c.prompt_tokens), func.sum(sd.c.cached_tokens),
+                       func.sum(sd.c.completion_tokens), func.sum(sd.c.cost_picousd))
+                .group_by(sd.c.tenant_id, sd.c.day, sd.c.model)))
+        return led, days
+
+
+    def _g_near_midnight():
+        y = (datetime.now(timezone.utc) - timedelta(days=1)).replace(hour=23, minute=30, second=0,
+                                                                    microsecond=0)
+        return y
+
+
+    def _g_create_all_backfill(kind):
+        """S15-S19, S23: create_all beside a ledger already written (spend_days and
+        its trigger not there, as v93 left the database): the ledger summed -- cached
+        tokens, cost, UTC days, on an engine whose session is not in UTC --; and
+        create_all again leaves the sums as they are."""
+        from sqlalchemy import create_engine
+        from pasarbench.service.store import create_all
+        engine, url = database(kind, "killer-ca")
+        if kind == "postgres":
+            plain = _g_pg_zone("Pacific/Kiritimati")
+        else:
+            plain = create_engine(url)
+        try:
+            with engine.begin() as conn:
+                _g_seed(conn, 'bk')
+                for st in S.SPEND_DROP[kind if kind == "sqlite" else "postgresql"]:
+                    conn.exec_driver_sql(st)
+                conn.exec_driver_sql("DROP TABLE spend_days")
+                y = _g_near_midnight()
+                _g_ledger_rows(conn, "bk", [(y, "m1", 4, 1000), (y, "m1", 6, 500),
+                                          (datetime.now(timezone.utc), "m1", 2, 70)])
+            create_all(plain)
+            led, days = _g_sums(engine, kind)
+            first = led == days and len(led) == 2
+            create_all(plain)
+            led2, days2 = _g_sums(engine, kind)
+            return first and led2 == days2, (led, days, days2)
+        finally:
+            plain.dispose()
+            engine.dispose()
+
+
+    def _g_tenant_fk(kind):
+        """S22 / M12: a tenant deleted takes its spend_days rows with it, on a
+        database made by create_all and on one migrated."""
+        from alembic import command
+        from pasarbench.service.__main__ import alembic_config
+        from pasarbench.service.store import make_engine
+        out = []
+        for how in ("create_all", "migrated"):
+            if how == "create_all":
+                engine, url = database(kind, "killer-fk")
+            else:
+                if kind == "postgres":
+                    wipe_postgres()
+                    url = PG
+                else:
+                    url = sqlite_url("killer-fk-mig")
+                command.upgrade(alembic_config(url), "head")
+                engine = make_engine(url)
+            err = None
+            try:
+                with engine.begin() as conn:
+                    _g_seed(conn, 'fk')
+                    _g_ledger_rows(conn, "fk", [(datetime.now(timezone.utc), "m", 0, 5)])
+                with engine.begin() as conn:
+                    conn.execute(text("DELETE FROM usage_ledger WHERE tenant_id = 'fk'"))
+                    conn.execute(text("DELETE FROM tenants WHERE tenant_id = 'fk'"))
+                with engine.connect() as conn:
+                    left = conn.execute(text("SELECT count(*) FROM spend_days WHERE tenant_id = 'fk'")
+                                        ).scalar()
+            except Exception as e:  # noqa: BLE001
+                err, left = type(e).__name__, None
+            out.append((how, err, left))
+            engine.dispose()
+        return all(e_ is None and l_ == 0 for _, e_, l_ in out), out
+
+
+    def _g_migration_existing(kind):
+        """M02/M15: 0008 run over a database whose spend_days is already there (made
+        by create_all, stamped 0007): the ledger summed once."""
+        from alembic import command
+        from pasarbench.service.__main__ import alembic_config
+        engine, url = database(kind, "killer-mx")
+        try:
+            with engine.begin() as conn:
+                _g_seed(conn, 'mx')
+                now = datetime.now(timezone.utc)
+                _g_ledger_rows(conn, "mx", [(now, "m", 1, 10)] * 20)
+            cfg = alembic_config(url)
+            command.stamp(cfg, "0007")
+            err = None
+            try:
+                command.upgrade(cfg, "head")
+            except Exception as e:  # noqa: BLE001
+                err = type(e).__name__
+            led, days = _g_sums(engine, kind)
+            return err is None and led == days, (err, led, days)
+        finally:
+            engine.dispose()
+
+
+    def _g_migration_cached_zone(kind):
+        """M06/M07: 0008 sums a ledger written before it -- cached tokens too, by
+        UTC day whatever the migrating session's zone."""
+        from alembic import command
+        from pasarbench.service.__main__ import alembic_config
+        if kind == "postgres":
+            wipe_postgres()
+            url = PG
+        else:
+            url = sqlite_url("killer-mz")
+        cfg = alembic_config(url)
+        command.upgrade(cfg, "0007")
+        from pasarbench.service.store import make_engine
+        engine = make_engine(url)
+        try:
+            with engine.begin() as conn:
+                _g_seed(conn, 'mz')
+                _g_ledger_rows(conn, "mz", [(_g_near_midnight(), "m", 7, 10),
+                                          (datetime.now(timezone.utc), "m", 5, 3)])
+            if kind == "postgres":
+                with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                    db = conn.execute(text("SELECT current_database()")).scalar()
+                    conn.execute(text(f"ALTER DATABASE {db} SET timezone = 'Pacific/Kiritimati'"))
+            engine.dispose()
+            command.upgrade(cfg, "head")
+            led, days = _g_sums(engine, kind)
+            return led == days and len(led) == 2, (led, days)
+        finally:
+            if kind == "postgres":
+                with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                    db = conn.execute(text("SELECT current_database()")).scalar()
+                    conn.execute(text(f"ALTER DATABASE {db} RESET timezone"))
+            engine.dispose()
+
+
+    def _g_trigger_cached(kind):
+        """S08: two calls of one session on one day and model: spend_days' cached
+        tokens their sum."""
+        engine, url = database(kind, "killer-tc")
+        try:
+            with engine.begin() as conn:
+                _g_seed(conn, 'tc')
+                now = datetime.now(timezone.utc)
+                # SQLite's shard is the row's id: 17 rows put two in one shard
+                _g_ledger_rows(conn, "tc", [(now, "m", 3, 1)] * 17)
+            led, days = _g_sums(engine, kind)
+            return led == days, (led, days)
+        finally:
+            engine.dispose()
+
+
+    def _g_analyzed(kind):
+        """M08: 0008 leaves spend_days analyzed (PostgreSQL)."""
+        from alembic import command
+        from pasarbench.service.__main__ import alembic_config
+        wipe_postgres()
+        command.upgrade(alembic_config(PG), "head")
+        from sqlalchemy import create_engine
+        e = create_engine(PG)
+        with e.connect() as conn:
+            n = conn.execute(text("SELECT coalesce(analyze_count, 0) + coalesce(autoanalyze_count, 0) "
+                                  "FROM pg_stat_user_tables WHERE relname = 'spend_days'")).scalar()
+            last = conn.execute(text("SELECT last_analyze FROM pg_stat_user_tables "
+                                     "WHERE relname = 'spend_days'")).scalar()
+        e.dispose()
+        return last is not None, (n, last)
+
+
+    def _g_spent_today_zone(kind):
+        """C05: what a tenant spent today is UTC's day's, whatever the process's
+        own zone (TZ)."""
+        engine, url = database(kind, "killer-tz")
+        import time as _t
+        old = os.environ.get("TZ")
+        try:
+            with engine.begin() as conn:
+                _g_seed(conn, 'tz')
+                _g_ledger_rows(conn, "tz", [(datetime.now(timezone.utc), "m", 0, 77)])
+            h = datetime.now(timezone.utc).hour
+            os.environ["TZ"] = "Pacific/Kiritimati" if h >= 10 else "Pacific/Pago_Pago"
+            _t.tzset()
+            with engine.connect() as conn:
+                got = CO.spent_today(conn, "tz")
+            return got == 77, (got, os.environ["TZ"])
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            _t.tzset()
+            engine.dispose()
+
+
+    # --- a daily budget's turns (PostgreSQL's lease and steps) ----------------------
+    def _g_budget_app(kind):
+        engine, url = database(kind, "killer-budget")
+        app = make_app(engine, url)
+        c = client(app)
+        c.__enter__()
+        return engine, app, c
+
+
+    def _g_set_budget(engine, t_, v):
+        with engine.begin() as conn:
+            conn.execute(S.tenants.update().where(S.tenants.c.tenant_id == t_).values(
+                daily_budget_picousd=v))
+
+
+    def _g_turn(c, h, user="U001", content="where is my order O1001?"):
+        cid = c.post("/v1/conversations", headers=h, json={"user_id": user}).json()["conversation_id"]
+        r = c.post(f"/v1/conversations/{cid}/messages", headers=h, json={"content": content})
+        return r, cid
+
+
+    def _g_costs_of(engine, cid):
+        with engine.connect() as conn:
+            return [int(x) for x in conn.execute(select(S.usage_ledger.c.cost_picousd).where(
+                S.usage_ledger.c.conversation_id == cid).order_by(S.usage_ledger.c.step)).scalars()]
+
+
+    def _g_budget_edges(kind):
+        """T01/T09/T11/T14/T15/B01: a daily budget's edges.
+        (1) spent == budget: the next turn refused, 429 tenant;
+        (2) a turn whose first call brings the spend to its budget exactly stops after it;
+        (3) one whose budget is 1.5 first calls away takes its second step;
+        (4) yesterday's spend over the budget: today's turn runs all its steps;
+        (5) another tenant's spend today over this one's budget: its turn runs all its steps."""
+        engine, app, c = _g_budget_app(kind)
+        try:
+            h = tenant(c, "ka")
+            r0, cid0 = _g_turn(c, h)
+            cs = _g_costs_of(engine, cid0)
+            calls0 = r0.json()["usage"]["model_calls"]
+            with engine.connect() as conn:
+                spent = CO.spent_today(conn, "ka")
+            # (1)
+            _g_set_budget(engine, "ka", spent)
+            r1, _ = _g_turn(c, h)
+            one = r1.status_code == 429 and r1.json().get("scope") == "tenant"
+            # (2)
+            _g_set_budget(engine, "ka", spent + cs[0])
+            r2, cid2 = _g_turn(c, h)
+            two = (r2.status_code == 200 and r2.json()["stop_reason"] == "tenant_budget"
+                   and r2.json()["usage"]["model_calls"] == 1)
+            with engine.connect() as conn:
+                spent = CO.spent_today(conn, "ka")
+            # (3)
+            _g_set_budget(engine, "ka", spent + cs[0] + cs[0] // 2)
+            r3, cid3 = _g_turn(c, h)
+            three = r3.status_code == 200 and r3.json()["usage"]["model_calls"] >= 2
+            # (4)
+            hb = tenant(c, "kb")
+            cvb = c.post("/v1/conversations", headers=hb, json={"user_id": "U002"}).json()[
+                "conversation_id"]
+            with engine.begin() as conn:
+                _g_ledger_rows(conn, "kb", [(datetime.now(timezone.utc) - timedelta(days=1), "m", 0,
+                                           10 ** 12)], cv=cvb)
+            _g_set_budget(engine, "kb", 10 ** 11)
+            r4, _ = _g_turn(c, hb)
+            four = (r4.status_code == 200 and r4.json()["stop_reason"] != "tenant_budget"
+                    and r4.json()["usage"]["model_calls"] == calls0)
+            # (5)
+            with engine.begin() as conn:
+                _g_ledger_rows(conn, "ka", [(datetime.now(timezone.utc), "m", 0, 10 ** 13)], cv=cid0)
+            hc = tenant(c, "kc")
+            _g_set_budget(engine, "kc", 10 ** 11)
+            r5, _ = _g_turn(c, hc)
+            five = (r5.status_code == 200 and r5.json()["stop_reason"] != "tenant_budget"
+                    and r5.json()["usage"]["model_calls"] == calls0)
+            return all((one, two, three, four, five)), {
+                "1": (one, r1.status_code), "2": (two, r2.json().get("stop_reason"),
+                                                  r2.json().get("usage", {}).get("model_calls")),
+                "3": (three, r3.json().get("usage", {}).get("model_calls")),
+                "4": (four, r4.status_code, r4.json().get("stop_reason")),
+                "5": (five, r5.json().get("stop_reason"), r5.json().get("usage", {}).get("model_calls")),
+                "costs": cs, "calls0": calls0}
+        finally:
+            c.__exit__(None, None, None)
+            engine.dispose()
+
+
+    def _g_budget_statements(kind):
+        """T02/T16/T18: (a) a tenant with no daily budget: no step of its turn reads
+        spend_days, and its lease's spend never executed; (b) a tenant with a budget
+        and nothing spent today: its turn the statements a tenant without one runs."""
+        assert kind == "postgres"
+        engine, app, c = _g_budget_app(kind)
+        try:
+            hp = tenant(c, "pl")
+            hb = tenant(c, "bu")
+            sent = []
+
+            def counted(conn_, cursor, statement, *a):
+                sent.append(statement)
+
+            def statements(h, user):
+                cid = c.post("/v1/conversations", headers=h, json={"user_id": user}).json()[
+                    "conversation_id"]
+                sent.clear()
+                event.listen(engine, "before_cursor_execute", counted)
+                try:
+                    r = c.post(f"/v1/conversations/{cid}/messages", headers=h,
+                               json={"content": "where is my order O1003?"}).json()
+                finally:
+                    event.remove(engine, "before_cursor_execute", counted)
+                return len(sent), r["usage"]["model_calls"], list(sent)
+            statements(hp, "U003")
+            statements(hb, "U003")
+            plain, pcalls, seen = statements(hp, "U003")
+            steps_read = [q[:80] for q in seen if "spend_days" in q and "usage_ledger" in q]
+            # the lease's plan for the plain tenant
+            cid = c.post("/v1/conversations", headers=hp, json={"user_id": "U003"}).json()[
+                "conversation_id"]
+            compiled = RT._Q_LEASE_ADMIT.compile(engine)
+            now = RT.utcnow()
+            params = {**compiled.params, "cid": cid, "tenant": "pl", "who": None, "owner": "x",
+                      "now": now, "expires": now + timedelta(seconds=30), "max_turns": 100,
+                      "max_cost": 10 ** 15, "max_tokens": 10 ** 9,
+                      "spend_day": now.date()}
+            raw = engine.raw_connection()
+            try:
+                cur = raw.driver_connection.cursor()
+                cur.execute("BEGIN")
+                cur.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + str(compiled), params)
+                plan = cur.fetchone()[0][0]["Plan"]
+                cur.execute("ROLLBACK")
+            finally:
+                raw.close()
+
+            def nodes(p):
+                yield p
+                for q in p.get("Plans", ()):
+                    yield from nodes(q)
+            spend_loops = sum(n.get("Actual Loops", 0) for n in nodes(plan)
+                              if n.get("Relation Name") == "spend_days")
+            # (b): bu's spend today forgotten, a budget set
+            with engine.begin() as conn:
+                conn.execute(text("DELETE FROM spend_days WHERE tenant_id = 'bu'"))
+            _g_set_budget(engine, "bu", 10 ** 15)
+            budgeted, bcalls, _ = statements(hb, "U003")
+            a = not steps_read and spend_loops == 0
+            b = budgeted == plain and bcalls == pcalls
+            return a and b, {"steps_read": steps_read[:2], "spend_loops": spend_loops,
+                             "plain": plain, "budgeted": budgeted}
+        finally:
+            c.__exit__(None, None, None)
+            engine.dispose()
+
+
+    def _g_all_statements(kind):
+        """B06: every one-statement write is in batched.ALL, which the check of
+        parameter names walks: STEP_SPENT too."""
+        return any(v is B.STEP_SPENT for v in B.ALL.values()), sorted(B.ALL)
+
+
+    def _g_future_row(kind):
+        """C02/B08: a ledger row dated after today (a writer whose clock runs
+        ahead) counts in today's spend, as v93's created_at >= midnight counted it:
+        (a) spent_today includes it; (b) a turn whose budget is half its first
+        call past today's spend and that row stops after its first call."""
+        engine, app, c = _g_budget_app(kind)
+        try:
+            h = tenant(c, "kf")
+            r0, cid0 = _g_turn(c, h)
+            cs = _g_costs_of(engine, cid0)
+            tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).replace(
+                hour=0, minute=0, second=30, microsecond=0)
+            with engine.connect() as conn:
+                before = CO.spent_today(conn, "kf")
+            with engine.begin() as conn:
+                _g_ledger_rows(conn, "kf", [(tomorrow, "m", 0, 10 * cs[0])], cv=cid0)
+            with engine.connect() as conn:
+                after = CO.spent_today(conn, "kf")
+            a = after == before + 10 * cs[0]
+            _g_set_budget(engine, "kf", after + cs[0] // 2)
+            r1, _ = _g_turn(c, h)
+            b = (r1.status_code == 200 and r1.json()["stop_reason"] == "tenant_budget"
+                 and r1.json()["usage"]["model_calls"] == 1)
+            return a and b, (before, after, r1.status_code, r1.json().get("stop_reason"),
+                             r1.json().get("usage", {}).get("model_calls"))
+        finally:
+            c.__exit__(None, None, None)
+            engine.dispose()
+
+
+    def _g_one_loop(kind):
+        """R61: a relay's event loop is one for its life: its client's kept-alive
+        connections are bound to it. A helpdesk that keeps its connection open
+        (HTTP/1.1): two claims, one after the other, each delivered; the loop the
+        same; closed, the relay's loop closed."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        got = []
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                got.append(self.client_address)
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        desk, engine, app, c, relay = _g_relay_setup(kind)
+        try:
+            c.put("/v1/admin/tenants/ta/helpdesk", headers=OP_,
+                  json={"url": f"http://127.0.0.1:{srv.server_port}/h"})
+            _tickets(engine, "ta", 1)
+            d1 = relay.once()
+            loop1 = relay._loop
+            _tickets(engine, "ta", 1)
+            d2 = relay.once()
+            loop2 = relay._loop
+            ok = d1 == {"delivered": 1} and d2 == {"delivered": 1} and loop1 is loop2
+            return ok, (dict(d1), dict(d2), loop1 is loop2, len(got))
+        finally:
+            _g_relay_close(desk, engine, c, relay)
+            srv.shutdown()
+            srv.server_close()
+
+
+
+    for name, kinds, said in (
+        ('retry_after_longest', 'both', 'R28: a helpdesk failing two of five at once with Retry-After 100 and 300 paused for the longest, 300 s'),
+        ('lease_four_bounds', 'both', "R04/R05: a claim's lease four bounds -- a failed helpdesk's three tickets sent within a claim whose sends begin half a bound late; claimed again by another relay after four bounds, not before"),
+        ('probe_gone', 'both', "R26: a failed helpdesk's first ticket acknowledged before its send: gone, and the other two delivered"),
+        ('failed_gone', 'both', 'R38: a ticket on its last attempt, failing while the operator acknowledges it: gone, not given up on'),
+        ('retry_gone', 'both', "R39/R59: a ticket failing while another relay has claimed it again: gone, the other claim's lease and the ticket's error left as they are"),
+        ('delay_metric', 'both', 'R55: the delivery delay observed for the ticket delivered alone, not the one that failed'),
+        ('delivered_at', 'both', 'R66: delivered_at when the helpdesk answered (0.5 s after the send began), not before'),
+        ('bound', 'both', "R54: a send over within its bound -- 0.5 s, a helpdesk hanging 3 s: the claim's sends over in under 0.9 s"),
+        ('no_unpause_when_well', 'both', 'R45: a stage to a helpdesk that has not failed runs two statements, its read and its outcome, not an unpause'),
+        ('one_loop', 'both', "R61: a relay's event loop one for its life -- two claims to a helpdesk that keeps its connection open, both delivered, the loop the same"),
+        ('shards_apart', 'postgres', "S02: two sessions writing one tenant's day and model at once, each on its own shard, neither waiting on the other"),
+        ('create_all_backfill', 'both', 'S15-S19/S23: create_all beside a ledger already written sums it -- cached tokens, cost, UTC days through a session not in UTC -- and again leaves the sums as they are'),
+        ('tenant_fk', 'both', 'a tenant deleted takes its spend_days rows, made by create_all or migrated'),
+        ('migration_existing', 'both', 'M02: 0008 over a spend_days already there (create_all, stamped 0007) sums the ledger once'),
+        ('migration_cached_zone', 'both', "0008 sums cached tokens, by UTC day whatever the database's zone"),
+        ('trigger_cached', 'both', 'two calls of a day and model in one shard: their cached tokens summed'),
+        ('analyzed', 'postgres', 'M08: 0008 leaves spend_days analyzed'),
+        ('spent_today_zone', 'both', "C05: what a tenant spent today is UTC's day's, whatever the process's TZ"),
+        ('budget_edges', 'both', "T01/T09/T10/T11/T14/T15/B01: a daily budget at its edges -- spent equal to it refused 429; a first call reaching it exactly stops the turn; 1.5 calls away, a second; yesterday's spend and another tenant's not counted"),
+        ('budget_statements', 'postgres', 'T02/T16/T18: a tenant with no budget reads no spend, in its lease or its steps; one with a budget and nothing spent today the statements of one without'),
+        ('all_statements', 'sqlite', 'B06: STEP_SPENT among the one-statement writes whose parameter names are checked'),
+        ('future_row', 'both', "C02/B08: a ledger row dated after today (a clock ahead) counted in today's spend, as v93 counted it, by the lease and the steps"),
+    ):
+        if kinds not in ("both", kind):
+            continue
+        fn = locals()["_g_" + name]
+        try:
+            ok, detail = fn(kind)
+        except Exception as e:  # noqa: BLE001
+            ok, detail = False, f"raised {type(e).__name__}: {e}"[:300]
+        check(f"[{kind}] {said}", bool(ok), detail)
 
 
 def test_guard_gaps():
@@ -11525,6 +13036,9 @@ def main() -> int:
         run(test_largest_body)
         run(test_relay, "sqlite")
         run(test_relay_gaps, "sqlite")
+        run(test_relay_at_once, "sqlite")
+        run(test_spend_days, "sqlite")
+        run(test_v94_gaps, "sqlite")
         run(test_relay_rules)
         run(test_guard_gaps)
         run(test_relay_schema, "sqlite")
@@ -11561,6 +13075,9 @@ def main() -> int:
             run(test_erasure_plans)
             run(test_relay, "postgres")
             run(test_relay_gaps, "postgres")
+            run(test_relay_at_once, "postgres")
+            run(test_spend_days, "postgres")
+            run(test_v94_gaps, "postgres")
             run(test_relay_plans)
             run(test_relay_schema, "postgres")
             run(test_parity, "postgres")

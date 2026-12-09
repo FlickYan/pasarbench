@@ -33,21 +33,28 @@ ticket whose answer was lost is sent again, under its event id.
 Several processes. A relay claims a batch of due tickets -- chosen and locked
 in one statement, which passes over the rows another's claim holds (SKIP
 LOCKED), their due time moved to the end of a lease in the next (#80: never
-as one statement) -- commits, and sends them with no transaction open: each
-read again just before it is sent (what it quotes as it is then, and only
-if it is still this claim's), what became of it written after, each a
-statement of its own (autocommit). A send ends
-within PASAR_RELAY_TIMEOUT whatever the helpdesk does -- its name looked up,
-the connection, the request, the answer's head and as much of its body as
-is read -- and the lease is long enough for every send of the batch to end
-in it; a send is not begun that could not. A process that dies leaves its
-batch to be claimed again when the lease ends. A claim takes at most PER_TENANT tickets
-of a tenant, tenants in turn from the one after the last served: one
-tenant's backlog does not hold up another's. A helpdesk that fails is not
-sent to again until a wait of its own has passed -- 10 s doubled for each
-failure in a row, an hour at most, a longer Retry-After -- and the rest of
-its tickets in the batch are put back untried: a helpdesk that is down is
-sent one ticket a wait, not every ticket it has due.
+as one statement) -- commits, and sends them with no transaction open. A
+claim takes at most PER_TENANT tickets of a tenant, tenants in turn from
+the one after the last served: one tenant's backlog does not hold up
+another's. Its tenants are sent to at once, on the relay's event loop
+(v94; through v93 one ticket after another: 38 a second to a helpdesk 20
+ms away); a tenant's tickets in a stage, at once, read again just before
+(what each quotes as it is then, and only if it is still this claim's),
+what became of each written after (autocommit) -- and a helpdesk that has
+failed since it last delivered one is sent a ticket alone until one is
+delivered, the rest at once after it. The statements run on a thread of
+the relay's own, one at a time (one connection, as before), so that one
+that waits holds up no other tenant's sends. A send ends within PASAR_RELAY_TIMEOUT
+whatever the helpdesk does -- its name looked up, the connection, the
+request, the answer's head and as much of its body as is read -- and the
+lease is long enough for a tenant's STAGES to end in it; a stage is not
+begun that could not. A process that dies leaves its batch to be claimed
+again when the lease ends. A helpdesk that fails is not sent to again until
+a wait of its own has passed -- 10 s doubled for each failure in a row, an
+hour at most, a longer Retry-After -- and the rest of its tickets in the
+batch are put back untried: a helpdesk that is down is sent one ticket a
+wait, not every ticket it has due; one that fails while it is well is
+sent at most PER_TENANT at once.
 
 Signing. Each helpdesk's key is derived from PASAR_RELAY_SECRET and its row
 (key id, tenant, salt) as a token key is (v88), shown once when it is set,
@@ -79,6 +86,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -104,8 +112,9 @@ log = logging.getLogger("pasar.relay")
 
 NOTICE = "customer.erased"          # the topic of her erasure's ticket
 NOTICE_AFTER = 60.0                 # seconds past a lease her notice waits: clocks apart
-BATCH = 10                          # tickets a claim takes at most
-PER_TENANT = 5                      # ... of one tenant
+BATCH = 50                          # tickets a claim takes at most (v94: 10)
+PER_TENANT = 5                      # ... of one tenant: sent to its helpdesk at once (v94)
+STAGES = 2                          # a tenant's sends of a claim, one after the other, at most
 FIRST_RETRY = 10.0                  # seconds: the first wait after a failure, doubled after each
 LONGEST_RETRY = 3600.0              # ... and never more than an hour
 SIGNED_SECONDS = 300                # how old a signature's timestamp verify() takes
@@ -285,8 +294,14 @@ _Q_LEASE = (update(_o).where(_o.c.event_id.in_(bindparam("ids", expanding=True))
 # operator, is another's.
 _mine = (_o.c.event_id == bindparam("e_id"), _o.c.due_at == bindparam("lease"),
          _o.c.delivered_at.is_(None))
-_Q_NOW = select(_o.c.payload).where(*_mine)
-_Q_DELIVERED = update(_o).where(*_mine).values(delivered_at=bindparam("now"), last_error=None)
+# A stage's tickets (v94): read in one statement just before they are sent,
+# those still this claim's; those delivered written in one, by their ids,
+# each counted only if it was written (RETURNING).
+_ours = (_o.c.event_id.in_(bindparam("ids", expanding=True)), _o.c.due_at == bindparam("lease"),
+         _o.c.delivered_at.is_(None))
+_Q_NOW = select(_o.c.event_id, _o.c.payload).where(*_ours)
+_Q_DELIVERED = (update(_o).where(*_ours).values(delivered_at=bindparam("now"), last_error=None)
+                .returning(_o.c.event_id))
 _Q_RETRY = update(_o).where(*_mine).values(due_at=bindparam("next"),
                                            last_error=bindparam("error"))
 _Q_GIVEN_UP = update(_o).where(*_mine).values(failed_at=bindparam("now"),
@@ -370,10 +385,14 @@ class Relay:
         self.timeout = float(settings.relay_timeout)
         self.attempts = int(settings.relay_attempts)
         # A send ends within PASAR_RELAY_TIMEOUT (asyncio's wait_for over the
-        # whole of it); the lease holds every send of a batch and one more.
-        self.lease = (BATCH + 1) * self.timeout
+        # whole of it). A claim's tenants are sent to at once, and each
+        # tenant's tickets in STAGES at most, one after the other: the lease
+        # holds them and two bounds more -- a stage is begun only while two
+        # bounds are left (v94; v93's sends, one after another, held BATCH + 1).
+        self.lease = (STAGES + 2) * self.timeout
         self._client = client           # httpx.AsyncClient, on self._loop
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._db_thread: Any = None     # the loop's statements, one at a time (v94)
         self._after = ""                # the tenant served last: the next claim starts after it
         self._tried: set[int] = set()   # this round's: a ticket claimed twice in one ends it
         self._stop = threading.Event()
@@ -393,14 +412,18 @@ class Relay:
         self.close()
 
     def close(self) -> None:
-        """Its connections closed, and its event loop."""
+        """Its connections closed, and its event loop and its threads."""
         if self._loop is None:
             return
         if self._client is not None:
             self._loop.run_until_complete(self._client.aclose())
             self._client = None
+        self._loop.run_until_complete(self._loop.shutdown_default_executor())
         self._loop.close()
         self._loop = None
+        if self._db_thread is not None:
+            self._db_thread.shutdown(wait=True)
+            self._db_thread = None
 
     def _run(self) -> None:
         every = self.settings.relay_seconds
@@ -466,30 +489,48 @@ class Relay:
                        r.url, r.key_id, r.salt, r.failures) for r in rows], lease
 
     def send(self, batch: list[Ticket], lease: datetime, done: Counter) -> None:
-        """Each ticket of a claim read again, sent, and what became of it
-        written. One of a tenant whose helpdesk failed earlier in the batch is
-        put back untried, due when the failed one is tried next; so is one
-        there is no longer time in the lease to send, due now, and every one
-        left when the relay is stopped -- or when a statement fails (the one
-        whose outcome it was to write is left to its lease: it may have been
-        delivered). One no longer this claim's is let be."""
+        """A claim's tickets sent (v94): its tenants at once, on the relay's
+        event loop; a tenant's tickets in stages (_tenant), each stage's read
+        again just before it is sent, sent at once, and what became of each
+        written after. A tenant whose helpdesk failed in a stage has the rest
+        of its tickets put back untried, due when the failed one is tried
+        next; so are those there is no longer time in the lease to send, due
+        now, and every one left when the relay is stopped -- or when a
+        statement fails (those whose outcome it was to write are left to
+        their lease: they may have been delivered), the other tenants' sends
+        going on to their end. One no longer this claim's is let be. The
+        statements run on a thread of their own, one at a time (_db): the
+        relay holds one connection at a time, as it did, and a statement
+        that waits holds up no send of another tenant's."""
+        if self._loop is None:
+            self._loop = asyncio.new_event_loop()
+            # A name's lookup runs on the loop's executor: more threads than
+            # a claim has sends, so that helpdesks whose lookups hang do not
+            # hold up another's past its bound (v94's review: 15 hung
+            # lookups took the default's 14 threads).
+            self._loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(
+                2 * BATCH, thread_name_prefix="pasar-relay-lookup"))
         failed: dict[str, datetime] = {}        # a tenant whose helpdesk failed: when it is next
         left: dict[str, list[Ticket]] = {}      # put back, by tenant
-        todo = list(batch)
+        tenants: dict[str, list[Ticket]] = {}
+        for t in batch:
+            tenants.setdefault(t.tenant_id, []).append(t)
+
+        async def every() -> list[Any]:     # gathered on the relay's own loop
+            return await asyncio.gather(
+                *(self._tenant(ts, lease, failed, left, done) for ts in tenants.values()),
+                return_exceptions=True)
+        ended = self._loop.run_until_complete(every())
+        raised = next((e for e in ended if isinstance(e, BaseException)), None)
+        if raised is None:
+            self._put_all(left, failed, lease, done)
+            return
         try:
-            while todo:
-                t = todo.pop(0)
-                self._one(t, lease, failed, left, done)
-        except BaseException:
-            for t in todo:
-                left.setdefault(t.tenant_id, []).append(t)
-            try:
-                self._put_all(left, failed, lease, done)
-            except Exception as e:  # noqa: BLE001 -- their lease ends; they are claimed again
-                log.warning(f"relay: tickets not put back ({type(e).__name__}); claimed again "
-                            f"when their lease ends")
-            raise
-        self._put_all(left, failed, lease, done)
+            self._put_all(left, failed, lease, done)
+        except Exception as e:  # noqa: BLE001 -- their lease ends; they are claimed again
+            log.warning(f"relay: tickets not put back ({type(e).__name__}); claimed again "
+                        f"when their lease ends")
+        raise raised
 
     def _put_all(self, left: dict[str, list[Ticket]], failed: dict[str, datetime],
                  lease: datetime, done: Counter) -> None:
@@ -497,58 +538,125 @@ class Relay:
             self._put_back(tickets, lease, failed.get(tenant_id), done)
         left.clear()
 
-    def _one(self, t: Ticket, lease: datetime, failed: dict[str, datetime],
-             left: dict[str, list[Ticket]], done: Counter) -> None:
-        # Time left in the lease, by the clock that set it: a send begun now
-        # ends a bound before the lease does, its outcome written in that.
+    async def _tenant(self, ts: list[Ticket], lease: datetime, failed: dict[str, datetime],
+                      left: dict[str, list[Ticket]], done: Counter) -> None:
+        """A tenant's tickets of a claim: at once to a helpdesk that has not
+        failed since it last delivered one; to one that has, the first alone,
+        and the rest at once once it is delivered -- a helpdesk that is down
+        is sent one ticket a wait, not every ticket it has due."""
+        alone = bool(ts[0].failures)    # one at a time until one is delivered
+        rest = list(ts)
+        try:
+            while rest:
+                stage, rest = (rest[:1], rest[1:]) if alone else (rest, [])
+                went = await self._stage(stage, lease, failed, left, done)
+                if went is False:
+                    break
+                if went:                # sent and delivered; None: none was left to send
+                    alone = False
+        finally:
+            if rest:                    # not begun: put back untried
+                left.setdefault(ts[0].tenant_id, []).extend(rest)
+
+    async def _stage(self, ts: list[Ticket], lease: datetime, failed: dict[str, datetime],
+                     left: dict[str, list[Ticket]], done: Counter) -> bool | None:
+        """Tickets of one tenant sent at once, and what became of each
+        written: whether the tenant's next stage may be sent (none failed),
+        None if none of them was left to send (gone before it)."""
+        tenant = ts[0].tenant_id
+        # Time left in the lease, by the clock that set it: a stage begun now
+        # ends a bound before the lease does, its outcomes written in that.
         late = utcnow() + timedelta(seconds=2 * self.timeout) > lease
-        if self._stop.is_set() or late or t.tenant_id in failed:
-            left.setdefault(t.tenant_id, []).append(t)
-            return
-        with self._alone() as conn:
-            now_ = conn.execute(_Q_NOW, {"e_id": t.event_id, "lease": lease}).first()
-        if now_ is None:                # claimed again, its lease over; or the operator's
-            done["gone"] += 1
-            if self.metrics is not None:
-                self.metrics.outbox_deliveries.labels("gone").inc()
-            return
-        t = t._replace(payload=now_.payload)
-        ok, error, after = self._deliver(t)
+        if self._stop.is_set() or late or tenant in failed:
+            left.setdefault(tenant, []).extend(ts)
+            return False
+        def read() -> dict[int, Any]:
+            with self._alone() as conn:
+                return {r.event_id: r.payload for r in conn.execute(
+                    _Q_NOW, {"ids": [t.event_id for t in ts], "lease": lease})}
+        now_ = await self._db(read)
+        for t in ts:
+            if t.event_id not in now_:  # claimed again, its lease over; or the operator's
+                self._count(done, "gone")
+        ts = [t._replace(payload=now_[t.event_id]) for t in ts if t.event_id in now_]
+        if not ts:
+            return None
+        if utcnow() + timedelta(seconds=2 * self.timeout) > lease:
+            # The read waited (a statement before it held the thread): no
+            # longer time for the send.
+            left.setdefault(tenant, []).extend(ts)
+            return False
+        said = await asyncio.gather(*(self._deliver(t) for t in ts))
         now = utcnow()
-        mine = {"e_id": t.event_id, "lease": lease, "now": now}
-        desk = {"t_id": t.tenant_id, "k_id": t.key_id}
-        if not ok:
-            # Its helpdesk waits, then its next ticket is tried; this one
-            # waits its own attempts' wait too.
-            failed[t.tenant_id] = now + timedelta(seconds=backoff(t.failures + 1, after))
-        with self._alone() as conn:
+        afters = [after for ok, _, after in said if not ok and after is not None]
+        if not all(ok for ok, _, _ in said):
+            # Its helpdesk waits, as for one failure more, then its next
+            # ticket is tried; each that failed waits its own attempts' wait too.
+            failed[tenant] = now + timedelta(seconds=backoff(ts[0].failures + 1,
+                                                             max(afters, default=None)))
+        delivered = [t.event_id for t, (ok, _, _) in zip(ts, said) if ok]
+
+        def written() -> tuple[set[int], dict[int, str]]:
+            """Those delivered, in one statement; each that failed, its own."""
+            wrote: set[int] = set()
+            if delivered:
+                with self._alone() as conn:
+                    wrote = {r.event_id for r in conn.execute(
+                        _Q_DELIVERED, {"ids": delivered, "lease": lease, "now": now})}
+            outcomes: dict[int, str] = {}
+            for t, (ok, error, after) in zip(ts, said):
+                if ok:
+                    continue
+                mine = {"e_id": t.event_id, "lease": lease, "now": now, "error": error}
+                with self._alone() as conn:
+                    if t.attempts >= self.attempts:
+                        outcomes[t.event_id] = ("failed" if conn.execute(_Q_GIVEN_UP, mine)
+                                                .rowcount else "gone")
+                    else:
+                        outcomes[t.event_id] = "retry" if conn.execute(_Q_RETRY, {
+                            **mine, "next": now + timedelta(seconds=backoff(t.attempts, after))
+                        }).rowcount else "gone"
+            return wrote, outcomes
+        wrote, outcomes = await self._db(written)
+        for t, (ok, error, _) in zip(ts, said):
             if ok:
-                wrote = conn.execute(_Q_DELIVERED, mine).rowcount
-                outcome = "delivered"
-            elif t.attempts >= self.attempts:
-                wrote = conn.execute(_Q_GIVEN_UP, {**mine, "error": error}).rowcount
-                outcome = "failed"
+                outcome = "delivered" if t.event_id in wrote else "gone"
             else:
-                wrote = conn.execute(_Q_RETRY, {**mine, "error": error, "next": now + timedelta(
-                    seconds=backoff(t.attempts, after))}).rowcount
-                outcome = "retry"
-        if ok and t.failures:
-            with self._alone() as conn:
-                conn.execute(_Q_UNPAUSE, desk)
-        elif not ok:
-            with self._alone() as conn:
-                conn.execute(_Q_PAUSE, {**desk, "until": failed[t.tenant_id]})
-        if not wrote:                   # acknowledged by an operator meanwhile, or claimed again
-            outcome = "gone"
-        if outcome == "failed":
-            log.warning(f"relay: a ticket of tenant {t.tenant_id} given up on after "
-                        f"{t.attempts} attempts ({error})")
+                outcome = outcomes[t.event_id]
+                if outcome == "failed":
+                    log.warning(f"relay: a ticket of tenant {t.tenant_id} given up on after "
+                                f"{t.attempts} attempts ({error})")
+            self._count(done, outcome)
+            if outcome == "delivered" and self.metrics is not None:
+                self.metrics.outbox_delay.observe(
+                    max(0.0, (now - _aware(t.created_at)).total_seconds()))
+        desk = {"t_id": tenant, "k_id": ts[0].key_id}
+        if tenant in failed:
+            await self._db(self._one, _Q_PAUSE, {**desk, "until": failed[tenant]})
+            return False
+        if ts[0].failures:
+            await self._db(self._one, _Q_UNPAUSE, desk)
+        return True
+
+    async def _db(self, fn: Any, *args: Any) -> Any:
+        """A stage's statements, on the relay's own thread for them, one at a
+        time: the loop goes on with the other tenants' sends while one waits
+        (v94's review: a ticket row her erasure held stopped the loop, and
+        another tenant's sends were cut at their bound, delivered, and
+        counted failures)."""
+        if self._db_thread is None:
+            self._db_thread = concurrent.futures.ThreadPoolExecutor(
+                1, thread_name_prefix="pasar-relay-db")
+        return await asyncio.get_running_loop().run_in_executor(self._db_thread, fn, *args)
+
+    def _one(self, statement: Any, params: dict[str, Any]) -> None:
+        with self._alone() as conn:
+            conn.execute(statement, params)
+
+    def _count(self, done: Counter, outcome: str) -> None:
         done[outcome] += 1
         if self.metrics is not None:
             self.metrics.outbox_deliveries.labels(outcome).inc()
-            if ok:
-                self.metrics.outbox_delay.observe(
-                    max(0.0, (now - _aware(t.created_at)).total_seconds()))
 
     def _alone(self) -> Any:
         """A connection for one statement that stands alone: in autocommit on
@@ -595,18 +703,15 @@ class Relay:
                            "payload": t.payload},
                           ensure_ascii=False, separators=(",", ":"), default=str).encode()
 
-    def _deliver(self, t: Ticket) -> tuple[bool, str, float | None]:
+    async def _deliver(self, t: Ticket) -> tuple[bool, str, float | None]:
         """(delivered, why not, the helpdesk's Retry-After), within
         PASAR_RELAY_TIMEOUT. Why not is a status, `Timeout`, or an
         exception's type: never what the helpdesk answered, nor its URL,
-        which may hold a credential."""
-        if self._loop is None:
-            self._loop = asyncio.new_event_loop()
+        which may hold a credential. Nothing raised but a cancellation."""
         started = time.monotonic()
         head: dict[str, Any] = {}               # the answer's status, once it has come
         try:
-            return self._loop.run_until_complete(
-                asyncio.wait_for(self._post(t, head), self.timeout))
+            return await asyncio.wait_for(self._post(t, head), self.timeout)
         except asyncio.TimeoutError:            # the bound, whichever part it cut
             if "status" in head:                # its body, read after, was cut: not the answer
                 return self._said(head["status"], head["after"])

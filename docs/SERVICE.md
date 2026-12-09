@@ -151,6 +151,15 @@ What holds it together, and how each claim is checked:
   once; a turn costs the statements it did; one process sends one ticket at
   a time, 38 a second to a helpdesk 20 ms away
   ([below](#an-outbox-relay-v93)).
+- **What grew with the data, read where it is kept.** A tenant's daily
+  budget is checked from its ledger summed by day — by a trigger, as each
+  row is written — where the day's ledger was summed before every turn and
+  every step: with a million rows that day a turn takes 3.7 ms where it
+  took 164, the read itself 3 µs where it took 40 ms, and a turn with a
+  budget runs the statements of one without (10.7, where it ran 20); the
+  usage report 1.1 ms where 51. The relay sends a claim's tickets at once:
+  678–692 a second to twenty helpdesks 20 ms away, where it sent 34–38 (v94,
+  [below](#what-grew-with-the-data-v94)).
 
 An independent review of the service before release reported thirteen defects
 — a model's bad arguments could crash a turn, a key could be freed after its
@@ -236,10 +245,18 @@ sent again by another relay, an erasure and a put-back that deadlocked,
 and 51 gaps in its checks, the rotation and the cap among them, which no
 test had ever made binding; each is fixed or, where it is a bound,
 documented, and each gap has a check that fails with its mutant (#82).
+In v94's they reproduced a relay statement that waited on her erasure's
+lock and stopped every tenant's sends — a healthy helpdesk's ticket cut at
+its bound, sent twice and its helpdesk paused —, hung name lookups that
+starved a healthy helpdesk of threads, a migration that counted rows twice
+on SQLite, a turn stopped at midnight on yesterday's spend, a helpdesk
+that was down sent four at once, a process answering ready on a database
+it failed every turn on, and 35 gaps in the checks, a daily budget's every
+edge among them (#83).
 
 ```
 pip install -r requirements-service.txt      # the benchmark itself still needs nothing
-python -m tests.test_service                 # 427 checks on SQLite; PASAR_TEST_POSTGRES_URL, 346 more
+python -m tests.test_service                 # 464 checks on SQLite; PASAR_TEST_POSTGRES_URL, 389 more
 python scripts/service_sweep.py --self-test  # the real-model kit on a stand-in provider: no key
 ```
 
@@ -633,7 +650,8 @@ table below); a tampered row found.
   delivered by each process's relay to its tenant's helpdesk, signed and
   tried again (v93, `relay.py`), or, for a tenant with none, read by a
   poller of the operator's (`GET /v1/admin/outbox`) and acknowledged;
-  `usage_ledger` one row per model call.
+  `usage_ledger` one row per model call, summed by tenant, UTC day and
+  model into `spend_days` by a trigger as it is written (v94).
 - **Retention and erasure** (v89, `erasure.py`): a conversation's text — its
   messages, events, tool calls' arguments and errors, the answers kept for
   retries — is erased when its storefront asks, or once its tenant's period
@@ -744,6 +762,9 @@ runs it:
 | erasing a customer's world (v91) | her world's words replaced and nothing of another's — her name, email, phone and the digits she verifies with, her addresses and card digits, the reasons of her refunds, returns, escalations, seller messages, credit grants and vouchers, a ticket's quoted reason (one a v90 process wrote, naming no one, found by its payload), each tool call's digest (and, by 0006, those erased before it) —; the tools on her erased world (her profile answers `erased`, no answer verifies her); no conversation opened for her after (409), one opening as she is erased closed with the rest, a write of hers in progress holding up neither; batches of at most `CHUNK` conversations and `ROWS` rows, one a sweep holds waited for, a 503 between closing and batches showing nothing and finished by the next erasure, a conversation's or a sweep; her world erased again after a write of hers; replay starting her from her snapshot and running and comparing a write after it, the snapshot never moved back; each conversation counted once; 0006 cut off and run again; 66,000 conversations as the API erases her, 1,000 a batch, each taken by its primary key as sent and as a cached plan has it |
 | a body bounded before it is read (v92) | the API's longest message — 8,000 emoji as `json.dumps` writes them, 96,015 bytes — taken, and a byte past the cap refused 413; a body of exactly the cap taken, a cap of 0 taking any; a body past it by its Content-Length refused with none read, and chunked refused as it crosses it, and counted; the caller checked from the headers first — no key, a wrong one, the admin API off —, `Bearer` and two spaces the key; a key revoked after the process served it refused once its cache's 30 s are out; the guard's 503 when the database does not answer; read coalescing's first text at once, then at most once an interval. Of the mutation review's mutants of v92's guard, five passed the first checks; each has a check now |
 | an outbox relay (v93) | a ticket delivered to its tenant's helpdesk — POSTed once, to its URL, its event id and attempt, signed (the signature verified over the body as sent; a known answer; five minutes either side and not a second past) — and not listed for a poller; a 5xx tried again at its wait, the helpdesk then waiting too (its failures in a row, 10 s doubled each, and a Retry-After), the rest of its batch put back untried, its next tickets passed over meanwhile and the waits growing; given up on after its attempts, listed, and sent again when the operator asks (one not given up on left as it was); a timeout, a hang, a slow drip, a redirect and a refused connection each named, a 2xx with a slow body delivered; a `Retry-After` of `²`, `①`, Arabic-Indic digits or an overflowing date ignored and the batch's other tenant delivered; three tenants due: ten a claim, five of a tenant, the next claim from the tenant after the last; a claim passing over another's at once (SKIP LOCKED); a lease ended and claimed again: the first's send finds it another's; a lease nearly spent: no send begun; a statement failing mid-batch, a relay stopped, a put-back that deadlocks: the rest put back untried; a ticket acknowledged as it is sent counted gone; her erasure rewriting her tickets in id order and writing a notice naming hers — due a minute after the lease of one being sent, in every chunk, a second erasure's not naming the first's — and a ticket claimed before it sent erased; a helpdesk's URL https or loopback, a port to 65535, never quoted when refused, shown as its origin; sixteen setting one helpdesk at once; its counts and listings; the settings' bounds and the secret not shown; 0007 as `schema.py` has it, predicates and default, run again; the plan of a claim among other tenants; the relay thread stopped with its process; the CLI; on both databases. Of 156 mutants, 60 passed the first checks: 51 have a check now, nine make no difference a check could see; of 21 mutants of the reviews' fixes, two passed and have a check now |
+| the ledger summed by day (v94) | each call's ledger row summed into `spend_days` as it is written, its sums by tenant, UTC day and model the ledger's own; rows written by plain SQL (a process of v93's) summed too — one of a day before (23:59:59 UTC that day's), one of another model —; what a tenant spent today the sum of its ledger's of today; the usage report by model and by day the ledger's sums, `since` and `until` by whole days; a daily budget read from it on both paths — the turn that passes it stopping there, the next 429 —; on PostgreSQL a turn with a budget in the statements of one without; 0008 down and up again on a ledger already written, the rows written meanwhile summed, its trigger `schema.py`'s word for word; eight writers of 25 rows a transaction at once, none deadlocked, none lost; a row written in a session fourteen hours ahead of UTC summed on its UTC day; the day's spend read by `spend_days`' key among 2,000 tenants of 30 days, custom plan and generic; a turn that passes a budget at 23:59:50 UTC stopped, one whose next step comes at 00:00:05 running it; 0008 on SQLite summing the ledger before it makes the trigger, inside the sum's transaction; a process on a database at 0007 not ready (`/readyz` 503); on both databases |
+| a relay that sends at once (v94) | three tenants' fifteen tickets to helpdesks that answer after 0.4 s sent at once, in under 1.2 s; a helpdesk that has failed sent its first ticket alone and the other four at once after it, its failures cleared — and, the first failing, the other four put back untried, due when it is next tried; two of five failing at once: three delivered, two tried again, the helpdesk paused once, for the longest Retry-After; a helpdesk that hangs past the bound holding no other tenant up (theirs delivered within 0.5 s); eleven tenants due: a claim of 50, five each, the next from the eleventh; a statement failing in one tenant's stage — what it was to write left to its lease, the rest of that tenant's put back untried, the other tenant's sends going on to their end, then raised; a lease of four bounds that runs out between a tenant's stages: the second not begun; a failed helpdesk's first ticket acknowledged after the claim: the next sent alone, and, failing, the rest put back; one tenant's statement held 1.5 s past the 1 s bound: another tenant's send, answered meanwhile, delivered and its helpdesk not paused; a read that waited until less than two bounds were left: nothing sent, put back; nine helpdesks whose names' lookups hang beside one that answers, a claim's worth at once: that one's tickets delivered |
+| v94's mutants | a check for each of the 35 mutants of v94's new code the suite let pass (of 146): the lease four bounds, as a claim sends and as another claims; a ticket failing while another relay holds it, or while the operator acknowledges it, counted gone and the other's lease kept; the longest Retry-After; the delivery time and the delay metric when the helpdesk answered; a send within its bound; no unpause for a helpdesk that has not failed; one event loop for a relay's life, a connection kept between claims; two sessions on their own shards, neither waiting; schema.py summing a ledger already written — cached tokens, UTC days through a session in Kiritimati — once; 0008 over a spend_days already there, analyzed; today's spend UTC's whatever the process's zone, and a row dated ahead counted as v93 counted it; a daily budget at its edges — spent equal to it, a call reaching it exactly, a second call 1.5 away, yesterday's and another tenant's spend not counted —; a tenant with no budget reading no spend; STEP_SPENT's parameter names checked; on both databases |
 | a model call's transport | the same request through urllib and httpx side by side — the body byte for byte, the key, the content type, the user agent — the same answer, three calls over one connection kept alive; the same failures (a 503 and a 400 word for word, retried and not; a timeout, a refused connection); a redirect followed nowhere, the key never reaching the host it names |
 | the profiler | against threads whose CPU is known: a long call charged 0.392 s of its 0.400, short bursts between waits 0.165 of 0.166, a thread waiting throughout nothing, and the stacks' sum the process's CPU; the endpoint is the operator's, runs one at a time (409), ends on DELETE; the CLI's summary and folded stacks |
 | schema | migration to head equals `schema.py`, 0003's shared tables included; down and up again; 0002 on a database that has tenants: each gets its sequence after its counter, and down again the counter takes the last value back |
@@ -773,8 +794,11 @@ server, a deployed one included, on a tenant made for it.
 - **Budgets:** per conversation (`PASAR_CONVERSATION_BUDGET_USD`, $0.50) and
   per tenant per UTC day (`daily_budget_usd`); checked before each call, so a
   budget is overshot by at most the calls already in flight, and what overshoots
-  is recorded.
-- **Reports:** `GET /v1/usage?group_by=model|day|conversation`, the CLI's
+  is recorded. A tenant's day is read from `spend_days` — the ledger summed by
+  tenant, UTC day and model by a trigger as each row is written (v94) — and on
+  PostgreSQL from what the turn's lease and each step's statement said of it.
+- **Reports:** `GET /v1/usage?group_by=model|day|conversation` (by model and
+  by day from `spend_days`, by conversation from the ledger), the CLI's
   `usage`, and Prometheus counters.
 
 **Unit economics.** RUNBOOK 1s measured what a conversation sends: an agent's
@@ -2880,7 +2904,8 @@ What it says:
   the turns a second at one client, 1% at sixteen.
 - **Every ticket was delivered once.** 3,000 in the load runs and 160,000
   in the drains: none sent twice, none given up on.
-- **One process's relay sends one ticket at a time.** At a helpdesk 20 ms
+- **One process's relay sends one ticket at a time** (v94 sends a claim's
+  at once: [below](#what-grew-with-the-data-v94)). At a helpdesk 20 ms
   away that is 38 a second, and the load test's turns wrote 48 a second at
   one client and 97 at sixteen: the tickets waited, 5.6 s at the median at
   sixteen clients, and the relay finished 10 s after the last turn. Three
@@ -2923,6 +2948,174 @@ What it does not do:
   untried tickets are put back as the batch ends, if the database takes
   the statement; if not, they wait for their lease with an attempt
   counted that was not made.
+
+### What grew with the data (v94)
+
+v94 looked for what still took time. Every endpoint timed at one client,
+one after another, on a database the load test had filled (838
+conversations, 40,903 messages, 16,866 tool calls, 2,003 tickets
+waiting), PostgreSQL on the same Mac:
+
+| request | p50 ms |
+|---|---|
+| `GET /healthz` | 0.38 |
+| `GET /readyz`, `/metrics` | 0.70, 0.68 |
+| a conversation, its messages, events, tool calls | 0.90, 1.19, 1.30, 1.12 |
+| the conversations listed | 1.59 |
+| `GET /v1/usage` | 5.50 |
+| a conversation opened | 2.05 |
+| a turn (the mock agent), streamed | 2.61, 2.39 |
+| a conversation erased | 2.08 |
+| a customer erased | 69 |
+| a tenant made (`synthetic:50`) | 56 |
+| replay of the tenant (16,806 calls) | 3,670 |
+| a process started, to ready | 368 |
+
+A request is an HTTP round trip (0.38 ms for one that does nothing) and
+one to a dozen statements; a turn's 2.3 ms of the server's CPU is what
+v80–v86 left of it. Nothing there is two hundred times what it could be.
+What was, grew with the data:
+
+- **A daily budget summed the tenant's day.** Before every turn — in its
+  lease's statement — and before every step, a tenant with a daily budget
+  had its day's ledger summed: on this database a turn took 10.4 ms with
+  one and 3.5 without; with a million ledger rows that day, 164 ms. And
+  each step's sum was a connection of its own — BEGIN, the sum, ROLLBACK
+  — so a turn with a budget ran 20 statements where one without ran 10.7.
+- **The usage report summed the whole ledger**, by model or by day: 4 ms
+  here, 51 ms at a million rows.
+- **The relay sent one ticket at a time** (v93): 34 a second to helpdesks
+  20 ms away, whatever how many there were.
+
+What v94 changed:
+
+1. **The ledger summed by day, by the database** (`spend_days`, migration
+   0008). A row per tenant, UTC day and model — at most 16 of them, so
+   that a busy tenant's calls do not all wait on one row's lock: on
+   PostgreSQL a session's own (`pg_backend_pid() % 16`), on SQLite by the
+   ledger row's id — holding the calls, tokens and cost, kept by a trigger
+   on the ledger as each row is written, whoever writes it (a v93 process
+   during an upgrade too). What a tenant spent today is its rows of today
+   — tens, by their primary key — and the usage report by model or by day
+   reads them. Migration 0008 takes the ledger's lock, makes the table and
+   the trigger, and sums the ledger already written, in one transaction:
+   no row is summed twice or missed; the ledger's writers wait while it
+   sums.
+2. **A turn's budget checked by its own statements** (PostgreSQL). Its
+   lease's statement says what the tenant had spent as the lease was
+   taken (`pasar_spent`), and each step's statement what the step found
+   (`batched.STEP_SPENT`: spend_days as the statement's snapshot has it,
+   to which the turn adds the call's cost) — the check before each step
+   reads no statement of its own. SQLite reads the day's spend before each
+   step, from spend_days.
+3. **A claim's tickets sent at once** (`relay.py`). A claim takes 50 (five
+   a tenant, tenants in turn, as before); its tenants are sent to at once
+   on the relay's event loop, and a tenant's tickets in stages: all at
+   once to a helpdesk that has not failed since it last delivered one; to
+   one that has, one alone until one is delivered, then the rest at once —
+   a helpdesk that is down is still sent one ticket a wait. A stage's
+   tickets are read again in one statement just before they are sent, and
+   those delivered written in one, each counted only if it was written; a
+   helpdesk that fails several at once is paused as for one failure more.
+   The lease holds two stages and two bounds more (4 × the timeout, where
+   it held eleven sends); a stage is begun, and its tickets sent once they
+   are read, only while two bounds are left. The statements run on a
+   thread of the relay's own, one after another — the relay holds one
+   connection at a time, as it did — and a name's lookup on a pool of
+   twice a claim's sends.
+
+**Measured** on the Mac beside v93 (a `git archive` of 3ce838c), PostgreSQL
+16, each run on an empty database or on a copy of the same filled one:
+
+A daily budget as the day's ledger grows — a tenant's ledger rows of that
+day (the filled database's, then 100,000 and 1,000,000 more by SQL), 20
+turns one at a time and 20 usage reports:
+
+| rows today | a turn, v93 → v94 | usage, v93 → v94 | the day's spend read (server), v93 → v94 |
+|---|---|---|---|
+| 24,846 | 10.4 → 3.6 ms | 3.96 → 1.06 ms | 2.1 ms → 2 µs |
+| 124,846 | 26.8 → 3.7 ms | 8.54 → 1.08 ms | 5.9 ms → 3 µs |
+| 1,024,846 | 164.5 → 3.7 ms | 50.5 → 1.07 ms | 40.0 ms → 3 µs |
+
+(p50s; the read's own time from `EXPLAIN ANALYZE`, its round trip from the
+client 37.2 ms → 0.058 ms at a million rows, the same sum to the
+picodollar.) With no budget the same turns took 3.47 ms in v93 and 3.56
+in v94; in v94 a budget costs a turn nothing more. Migration 0008 on the
+million rows: 0.67 s, the process's start included. After the reviews'
+fixes, again: a turn 3.56 ms on the filled database and 3.67 ms with a
+million rows more, the usage report 1.05 and 1.03 ms, 0008 0.66 s.
+
+The load test (2,000 turns, 3 runs each at 1 and 16 clients, 2 each with
+the database 1 ms further off; `b`: every tenant a daily budget it does not
+reach, `--daily-budget`), v94 as the reviews left it:
+
+| | turns/s | server CPU ms a turn | p50/p95/p99 ms | statements a turn |
+|---|---|---|---|---|
+| 1 client, v93 | 199.6 (198.3–199.7) | 2.3 (2.3–2.3) | 4.6/6.4/6.9 | 10.7 |
+| 1 client, v94 | 197.9 (193.7–200.9) | 2.3 (2.3–2.4) | 4.6/6.3/6.9 | 10.7 |
+| 1 client, v93 b | 121.9 (119.4–123.2) | 3.0 (3.0–3.0) | 7.9/10.3/12.1 | 20.0 |
+| 1 client, v94 b | 194.1 (192.4–194.4) | 2.3 (2.3–2.4) | 4.7/6.5/7.0 | 10.7 |
+| 16 clients, v93 | 400.9 (399.6–421.2) | 3.3 (3.1–3.3) | 36.6/47.3/54.0 | 10.8 |
+| 16 clients, v94 | 401.0 (392.7–406.1) | 3.2 (3.2–3.3) | 36.6/47.7/55.7 | 10.8 |
+| 16 clients, v93 b | 292.2 (286.9–297.8) | 4.5 (4.5–4.6) | 51.6/65.6/73.3 | 20.1 |
+| 16 clients, v94 b | 393.4 (388.1–401.9) | 3.3 (3.2–3.3) | 37.4/47.8/55.9 | 10.8 |
+| 1 client, 1 ms off, v93 | 35.4 (35.3–35.5) | 6.9 (6.8–7.0) | 24.2/37.2/43.0 | 11.1 |
+| 1 client, 1 ms off, v94 | 35.8 (35.8–35.9) | 6.6 (6.6–6.6) | 24.0/36.3/43.4 | 11.1 |
+| 16 clients, 1 ms off, v93 | 433.9 (429.7–438.0) | 2.95 (2.9–3.0) | 33.2/42.5/53.3 | 10.8 |
+| 16 clients, 1 ms off, v94 | 430.9 (428.3–433.5) | 2.9 (2.9–2.9) | 33.5/42.7/52.1 | 10.8 |
+
+(Before the reviews' fixes, a set of the same runs: a budgeted turn
+190.8 and 379.5 a second at 1 and 16 clients where v93's 120.0 and 286.8,
+the rest within each other's ranges.) Every run replayed identically. The trigger costs the database 6 µs a
+ledger row (13.7 µs an insert with it, 7.7 without, 5,000 each in four
+alternating rounds) — a turn's three model calls, 18 µs.
+
+The relay (`python -m pasarbench.service relay` draining a backlog, one
+process, the load test's stand-in helpdesk, 2 runs each):
+
+| | v93 tickets/s | v94 tickets/s | CPU ms a ticket | statements a ticket |
+|---|---|---|---|---|
+| 20 helpdesks 20 ms away, 2,000 tickets | 34.2–37.7 | 678.4–692.0 | 2.28–2.36 → 0.71–0.73 | 2.41 → 0.49 |
+| one helpdesk 20 ms away, 500 | 33.4–35.5 | 134.4–142.1 | 2.69–2.80 → 1.61–1.87 | 2.82 → 1.22 |
+| 20 helpdesks answering at once, 20,000 | 1,390–1,402 | 1,296–1,306 | 0.40–0.41 → 0.50–0.51 | 2.40 → 0.48 |
+
+Each ticket delivered once, at its first attempt; v94 as the reviews left
+it (its statements on a thread of their own). A helpdesk that answers at
+once is not sent to faster: the relay's own work a ticket — the request,
+its signature — is what is left, and fifty at once, with a thread's hand
+over for each stage's statements, cost it 22–26% more CPU a ticket than
+one at a time, 7% fewer tickets a second. (Before the fixes, its
+statements on the loop: 1,253–1,346 a second, 9–17% more CPU; keeping
+fifty connections, not httpx's twenty, was slower still: 1,217–1,226 a
+second where the same set ran v94 at 1,315–1,334 and v93 at 1,315–1,334.)
+
+What it does not do:
+
+- **Sum the usage report by conversation from spend_days.** By
+  conversation it still sums the tenant's ledger.
+- **Send one helpdesk more than five at once.** A tenant's backlog drains
+  at five a stage, a process: 134–142 a second 20 ms away.
+- **Run the relay's statements at once.** They run one at a time on a
+  thread of their own: a statement held up (a lock, a slow database)
+  holds up the claim's other statements — their outcomes written later,
+  their next stages begun later — but not their sends.
+- **Read a budget before each step.** A turn checks it against what its
+  last statement found and the call it made since: another turn's call
+  that ended in between is seen at its next step. A budget is overshot by
+  one call more a running turn than v93's read before each step let
+  through (the review's: a turn of a tenant at $10 a day ran a second
+  call, $10.001338 spent, where v93 stopped it at $10.001246). A turn
+  whose day turns between its steps reads the new day's spend.
+- **Shrink spend_days.** Its rows stay as the ledger's do: 16 a tenant,
+  day and model at most.
+- **Migrate without holding the ledger's writers.** 0008 sums the ledger
+  with its writers waiting: 0.67 s here for a million rows; the review
+  held a step's ledger row 0.85 s at 2 million rows (430 MB) and 3.15 s
+  at 16 million (3.3 GB, cached) — at about 40 million a v93 process's
+  step would pass its statement timeout (8 s). A process of v94's started
+  before the migration is not ready (`/readyz` 503) until it has run.
+- **Replay faster.** 3.7 s for 16,806 calls, a call at a time through the
+  tools on a scratch SQLite, as before.
 
 ### With a real model
 
@@ -3050,7 +3243,9 @@ API — in an upgrade to v91, once every process runs it (a v90 process
 erases no world, and shows an `erasing` conversation's text); `replay
 <tenant>` after a deploy that
 touches the tools or the policy, and after anything touches the database by
-hand; the outbox relay acknowledges what it delivered. Back up PostgreSQL as
+hand; the outbox relay acknowledges what it delivered. Migrating to 0008
+(v94) sums the ledger with its writers waiting — 0.67 s for a million
+rows here —: run it where a pause of turns that long is acceptable. Back up PostgreSQL as
 usual; the world, the conversations and the ledger are all in it.
 
 ### Several processes
@@ -3129,29 +3324,23 @@ goes silent answered for (v83), one statement a step (v84), fewer reads
 a turn (v85), one statement a write (v86), tokens streamed from the
 provider (v87), a customer's own token (v88), retention and erasure
 (v89), a customer's own limits (v90), erasing a customer's world (v91),
-a body bounded before it is read (v92), and an outbox relay (v93; all
-above).
+a body bounded before it is read (v92), an outbox relay (v93), and a
+relay that sends to several helpdesks at once with the ledger summed by
+day (v94; all above).
 
-1. **A relay that sends to several helpdesks at once.** A process's relay
-   sends a batch's tickets one after another (v93): 38 a second to a
-   helpdesk 20 ms away, fewer than the load test's sixteen clients wrote,
-   and a helpdesk that hangs holds its batch's other tenants up for a
-   bound. Each tenant's tickets sent in turn, tenants at once on the
-   relay's event loop, would send as many a second as the helpdesks
-   together answer, at a connection a helpdesk.
-2. **Prompt caching per conversation on providers that support a key**, and the
+1. **Prompt caching per conversation on providers that support a key**, and the
    policy's preload/JIT choice per tenant — both measured in the benchmark,
    neither wired here.
-3. **Prices by the hour.** DeepSeek's page has a peak and an off-peak rate
+2. **Prices by the hour.** DeepSeek's page has a peak and an off-peak rate
    (RUNBOOK 1y ran at the second); the price book holds one rate a model and a
    date, the peak, so a conversation run off-peak is charged above its bill.
    1z's figures are at the peak rate, whatever hour they ran in.
-4. **A share that follows the load.** A process's share of a provider's
+3. **A share that follows the load.** A process's share of a provider's
    limit is fixed by how many processes there are, not by their turns (v82):
    with clients spread unevenly, one process's turns wait for slots another
    leaves idle. Slots leased from the database and renewed with the heartbeat
    would let a busy process borrow them, at a statement a lease.
-5. **A stream read in fewer pieces, by default.** A streamed call reads
+4. **A stream read in fewer pieces, by default.** A streamed call reads
    every piece its provider sends as it comes (v87): at 64 streams of a
    piece every 5 ms one process could not read them in time. v92 reads a
    stream at most once an interval after its first text, if set
@@ -3160,11 +3349,12 @@ above).
    interval for every deployment, or reading only so many streams at once,
    is what is left — each costs some text its interval, or some customers
    their early text.
-6. **A customer's budget in money.** Her limits count requests and turns
+5. **A customer's budget in money.** Her limits count requests and turns
    (v90): 60 turns an hour, each up to a conversation's $0.50, can cost her
-   storefront $30 of its day. Her spend, kept as the tenant's day is, would
-   bound it — at a read of her ledger, or a counter of hers, a turn.
-7. **Tokens the service could not sign.** A customer's token is HS256 with a
+   storefront $30 of its day. Her spend, summed by day as the tenant's is
+   (`spend_days`, v94), would bound it — at a row of hers the trigger
+   writes a call, read in the statements a turn runs anyway.
+6. **Tokens the service could not sign.** A customer's token is HS256 with a
    key the service derives (v88): whoever holds `PASAR_TOKEN_SECRET` can sign
    any customer's. Ed25519 or ES256, the storefront keeping the private half,
    would leave the service only the public one — at a dependency

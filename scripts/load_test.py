@@ -87,6 +87,12 @@ the workers were. --rate sets the tenant's PASAR_RATE,PASAR_BURST (else
 default: a customer's limits past reach, as the tenant's), "service" (the
 server's own defaults), or RATE,BURST,TURNS_HOUR,TURNS_BURST. A server
 before v90 has no customer limits, and ignores the setting. (v90)
+
+    python scripts/load_test.py ... --daily-budget 1000000
+
+gives each tenant a daily budget (USD) no run reaches: before each turn and
+each step the server reads what the tenant spent today -- through v93 by
+summing the day's ledger, from v94 its rows of spend_days. (v94)
 """
 
 from __future__ import annotations
@@ -518,7 +524,11 @@ def helpdesk_standin(port: int, ms: float) -> None:
         def log_message(self, *a):
             pass
 
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    class Server(ThreadingHTTPServer):
+        # A relay sends a claim's tickets at once (v94): more connections at
+        # once than socketserver's backlog of 5, which refuses the rest.
+        request_queue_size = 128
+    srv = Server(("127.0.0.1", port), Handler)
     srv.daemon_threads = True
     srv.serve_forever()
 
@@ -665,6 +675,8 @@ def main() -> int:
                          "they can: KIND reads or turns (v90)")
     ap.add_argument("--relay", nargs=3, help=argparse.SUPPRESS)      # host port ms: the relay
     ap.add_argument("--standin", nargs=3, help=argparse.SUPPRESS)    # port first chunk
+    ap.add_argument("--daily-budget", metavar="USD",
+                    help="each tenant a daily budget of USD, which no run reaches (v94)")
     ap.add_argument("--helpdesk", type=float, metavar="MS",
                     help="a stand-in helpdesk answering each ticket after MS ms: every "
                          "tenant's set to it, the server's relay delivering (v93); reports "
@@ -808,7 +820,9 @@ def main() -> int:
         for n in range(args.tenants):
             r = httpx.post(f"{base}/v1/admin/tenants", headers=op, timeout=120,
                            json={"tenant_id": f"load-{run_id}-{n}", "name": "load test",
-                                 "world": f"synthetic:{args.customers}"})
+                                 "world": f"synthetic:{args.customers}",
+                                 **({"daily_budget_usd": args.daily_budget}
+                                    if args.daily_budget else {})})
             r.raise_for_status()
             signer = None
             if args.customer_tokens or (flood_n and n == 0):

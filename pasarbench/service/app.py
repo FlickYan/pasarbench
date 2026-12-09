@@ -971,7 +971,10 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                                                 silence.since is not None) else ready
             with deadline(READY_SECONDS), probe.connect() as conn:
                 conn.execute(text("SELECT 1"))
-                return inspect(conn).has_table("conversations")
+                # The newest table a turn's statements name (0008, v94): a
+                # process started before `migrate` is not ready, where it
+                # answered ready and failed every turn (v94's review).
+                return inspect(conn).has_table("spend_days")
         try:
             with anyio.fail_after(READY_SECONDS):
                 migrated = await anyio.to_thread.run_sync(check, abandon_on_cancel=True)
@@ -980,8 +983,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         except Exception as e:  # noqa: BLE001
             raise E.Unavailable(f"database: {type(e).__name__}") from None
         if not migrated:
-            raise E.Unavailable("the database has no schema: run `python -m pasarbench.service "
-                                "migrate`")
+            raise E.Unavailable("the database is not migrated to this version: run "
+                                "`python -m pasarbench.service migrate`")
         return {"status": "ready", "database": engine.dialect.name,
                 "turns_in_flight": runtime.in_flight}
 

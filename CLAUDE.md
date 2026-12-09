@@ -59,8 +59,21 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
   (`_Q_NOW`), sent on the relay's own event loop under `wait_for`, its
   outcome by rowcount, the helpdesk paused (`helpdesks.failures`,
   `paused_until`) —, `_put_back`), `relay_once` (the CLI's); migration 0007.
-  `app.RequestGuard` (v92): the caller from the headers and the body's cap
-  before the body is read.
+  v94: `send` — a claim's (`BATCH` 50, `PER_TENANT` 5) tenants at once on
+  the relay's loop (`_tenant`), a tenant's tickets in stages (`_stage`: a
+  failed helpdesk one at a time until one is delivered; read again in one
+  statement (`_Q_NOW`), sent at once, delivered written in one
+  (`_Q_DELIVERED`, by RETURNING)); the statements on a thread of their own
+  (`_db`), lookups on a pool of `2 * BATCH`; the lease `(STAGES + 2)`
+  bounds. `app.RequestGuard` (v92): the caller from the headers and the
+  body's cap before the body is read.
+- `pasarbench/service/schema.py` `spend_days` (v94, migration 0008): the
+  ledger summed by tenant, UTC day, model and shard (`pg_backend_pid() %
+  16` on PostgreSQL, the row's id on SQLite) by a trigger (`SPEND_TRIGGER`)
+  as each row is written; `costs.Q_SPENT`/`spent_today` and the usage
+  report by model or day read it; a turn's lease (`pasar_spent`) and each
+  step (`batched.STEP_SPENT`) say what was spent, kept as `Turn._spent`
+  with its `_spent_day`.
 - `pasarbench/service/limits.py` — the deployment's shared limits (v82) and a
   customer's own (v90): `customer_bucket`, `reserve` (a quarter of a tenant's
   burst its customers' tokens leave its key), `LocalRate`, `SharedRate`
@@ -76,10 +89,12 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
   Idempotency-Key on every turn, v89; `--flood THREADS,reads|turns`, `--rate`,
   `--customer-limits`: one customer flooding beside the key's workers, v90;
   `--helpdesk MS`: the relay on, every tenant's helpdesk a stand-in answering
-  after MS ms, and the tickets' delivery reported, v93).
+  after MS ms, and the tickets' delivery reported, v93; `--daily-budget USD`:
+  every tenant a daily budget, v94 — without it no run had ever measured a
+  budgeted turn, which ran 20 statements where 10.7).
 - `docs/SERVICE.md` — the service's design, its measurements by version, and
   the roadmap ("Not built yet, in the order they matter").
-- `docs/WHAT_FAILED.md` — numbered entries (latest: #82) of what went wrong and
+- `docs/WHAT_FAILED.md` — numbered entries (latest: #83) of what went wrong and
   how it was found and fixed.
 - `README.md` — status table, one row per area, with each version's line.
 
@@ -87,9 +102,9 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
 
 ```bash
 bash run_tests.sh                       # everything, as CI runs it
-python -m tests.test_service            # service suite: 427 checks on SQLite
+python -m tests.test_service            # service suite: 464 checks on SQLite
 PASAR_TEST_POSTGRES_URL=postgresql+psycopg://USER@HOST:PORT/DB \
-  python -m tests.test_service          # + 346 on PostgreSQL (the DB is wiped)
+  python -m tests.test_service          # + 389 on PostgreSQL (the DB is wiped)
 python scripts/load_test.py --database-url postgresql+psycopg://... \
   --turns 400 --concurrency 1 --statements --json out.json
 ```
@@ -109,7 +124,7 @@ path is long (macOS caps a socket path at 103 bytes) and connect over
 40 statements a turn instead of 15) and `pg_stat_statements.track_utility = on`;
 `CREATE EXTENSION pg_stat_statements` in the database the load test uses. On
 macOS the suite skips the profiler's checks (no per-thread CPU clocks) and
-SQLite shows 427 passed and 3 skipped (v93); the load test reads the server's CPU with
+SQLite shows 464 passed and 3 skipped (v94); the load test reads the server's CPU with
 `ps` and the machine's with `host_statistics`. Numbers measured here are not
 comparable with the earlier 2-vCPU Linux ones: measure the previous version
 again beside the new one (`--root` on a `git archive` of its commit). A
@@ -218,6 +233,20 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
 - A check of an order, a rotation or a cap has more than one batch's worth
   to order: two tenants of five each fill a batch of ten exactly, and
   v93's rotation and cap were never binding in any test (#82).
+- A loop that serves every tenant at once runs nothing on it that can
+  wait: the relay's statements run on a thread of their own and its
+  lookups on a pool larger than a claim's sends — one statement waiting on
+  a lock, or fifteen hung lookups, cut other tenants' sends at their bound
+  and paused healthy helpdesks (#83).
+- A number a turn carries between statements is of its moment: the spend
+  is kept with its UTC day, and read again once the day has turned (#83).
+- A check of a budget or a limit sets it at its edges — equal to what was
+  spent, a call that reaches it exactly —, not far from it: every edge of
+  the daily budget passed its mutants until v94 (#83). And a measurement
+  covers what its runs set: no load run had a budget until v94.
+- Alembic's SQLite connection commits DDL that no DML has begun a
+  transaction for: a migration whose DDL must be atomic with a write
+  begins with the write (0008, #83).
 - Docs are written in the project's plain, measured voice: numbers measured,
   never estimated; what it does not do is stated too.
 
@@ -232,7 +261,7 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   those.
 - Ask before pushing, deleting, or anything that can't be undone.
 
-## Where it stands (v93, delivered 2026-12-09)
+## Where it stands (v94, delivered 2026-12-09)
 
 - v84: one statement a step on PostgreSQL (30.8 statements a turn, from 60.7).
 - v85: fewer reads a turn: slice in one statement, a read tool call as its
@@ -373,21 +402,49 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   correctness (12, 4 documented as bounds), mutation (156 mutants, 60
   passed: 51 gaps all given checks, 9 equivalent; the fixes' 21 mutants,
   2 more given checks); WHAT_FAILED #82.
-- Tests: SQLite 427 passed, 3 skipped; with PostgreSQL 773 passed, 0
+- v94: what grew with the data (the user's "x200" ask: find what is slow
+  and rewrite it). Every endpoint timed: a request is within a few round
+  trips of its floor (a turn 2.6 ms, 2.3 of CPU) — no 200x there, said
+  so. What grew: a daily budget summed the tenant's day before every turn
+  and step, each step's sum a connection of its own (20 statements a turn
+  where 10.7 — no load run had ever set a budget); the usage report summed
+  the ledger; the relay sent one at a time. Now `spend_days` (migration
+  0008: a trigger sums each ledger row by tenant, UTC day, model and
+  shard; 0008 locks the ledger, sums it, one transaction — on SQLite the
+  sum before the trigger), the spend said by the lease's and each step's
+  own statements on PostgreSQL (`pasar_spent`, `STEP_SPENT`; kept with its
+  day), the relay's claim of 50 sent at once (tenants at once, a failed
+  helpdesk one at a time until one is delivered; statements on a thread
+  of their own, lookups on a pool of 100). Measured beside v93 on the Mac:
+  a budgeted turn at a million ledger rows that day 3.7 ms where 164.5,
+  the read 3 µs where 40 ms; budgeted turns 194 / 393 a second at 1 / 16
+  clients where 122 / 292, 10.7 statements where 20; a turn without a
+  budget unchanged (10.7 / 10.8, CPU 2.3 / 3.2–3.3 ms); usage report 1.1
+  ms where 51; relay 678–692 tickets/s to twenty helpdesks 20 ms away
+  where 34–38, 134–142 to one, and to helpdesks that answer at once 7%
+  fewer (1,296–1,306 where 1,390–1,402; CPU +22–26%); the trigger 6 µs a
+  ledger row; 0008 0.66 s for a million rows (writers wait). Not changed:
+  replay, usage by conversation. Reviews: correctness (7: a statement on
+  the relay's loop cutting another tenant's sends, hung lookups, 0008
+  counting twice on SQLite, midnight, a failed helpdesk sent four, ready
+  before migrate; one call more past a budget than v93 documented),
+  mutation (146 mutants: 101 caught, 10 equivalent, 35 gaps — every
+  budget edge among them — all given checks in `test_v94_gaps`; the
+  fixes' 7 mutants caught); WHAT_FAILED #83.
+- Tests: SQLite 464 passed, 3 skipped; with PostgreSQL 853 passed, 0
   failed, 2 skipped (both for the platform); pyflakes 42 (as v89).
 - Decided by the user (v90): `cryptography` not added — tokens stay HS256
   with derived keys; asymmetric keys are the roadmap's item 7.
 
 ## Next
 
-v94 — **A relay that sends to several helpdesks at once** (roadmap item
-1): a process's relay sends a batch's tickets one after another, 38 a
-second to a helpdesk 20 ms away, and a helpdesk that hangs holds its
-batch's other tenants up for a bound. Each tenant's tickets in turn,
-tenants at once on the relay's event loop. Before starting, read the
+v95 — **Prompt caching per conversation on providers that support a key**,
+and the policy's preload/JIT choice per tenant (roadmap item 1): both
+measured in the benchmark, neither wired here. Before starting, read the
 roadmap in `docs/SERVICE.md` again (it is the source of truth for the
-order), and v93's "What it does not do" (delivered at least once and not
-in order; each process's clock; the poller's listing reads the helpdesk
-tenants' tickets; a v92 process during an upgrade; the database failing
-mid-batch). What a relay's outcome writes must stay gated on its claim
-(`_mine`), and a ticket must still be read again just before its send.
+order), and v94's "What it does not do" (usage by conversation still sums
+the ledger; five at once to one helpdesk; the relay's statements one at a
+time; one call more past a budget than v93; spend_days never shrinks;
+0008 holds the ledger's writers while it sums). A load run that measures
+a turn sets what a paying tenant would set — a budget among them
+(`--daily-budget`).
