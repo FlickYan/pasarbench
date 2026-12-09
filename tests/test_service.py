@@ -104,7 +104,7 @@ def make_app(engine, url, **settings):
     # No retention sweep unless a test asks: one would count among the
     # statements tests count.
     base = dict(database_url=url, admin_token="op-token", log_level="WARNING", rate=1000.0,
-                burst=1000, retention_sweep_seconds=0,
+                burst=1000, retention_sweep_seconds=0, relay_seconds=0,
                 # A customer's own limits (v90) out of the way of what the
                 # older checks count; test_customer_limits sets its own.
                 customer_rate=1000.0, customer_burst=1000, customer_turns_hour=100000.0,
@@ -650,6 +650,9 @@ def test_migrations(kind: str):
           f"emptied, as v91 empties an erased call's -- a conversation not erased keeps its",
           digests6 == ["", "abcdef0123456789"], digests6)
     if kind == "postgres":
+        # (0007's, built on the way to head, are its own check's.)
+        created = [c_ for c_ in created if "ix_outbox_due" not in c_
+                   and "ix_outbox_failed" not in c_]
         check("[postgres] …its indexes built CONCURRENTLY, the tickets tagged in a statement "
               "of their own (autocommit)",
               len(created) == 2 and all("CONCURRENTLY" in c_ for c_ in created)
@@ -669,6 +672,73 @@ def test_migrations(kind: str):
                                        f"{ix6}")).scalar()
         check("[postgres] 0006 run again over the invalid index a failed build left: dropped "
               "and built anew, valid", rebuilt6 is None and valid6 is True, (rebuilt6, valid6))
+    # 0007 (v93) on tickets kept before it, one delivered and one not: each
+    # due since ever, none given up on; its indexes partial, built
+    # CONCURRENTLY on PostgreSQL; run again over an invalid one, rebuilt.
+    command.downgrade(cfg, "0006")
+    engine.dispose()
+    with engine.begin() as conn:
+        conn.execute(sql5("INSERT INTO tenants (tenant_id, name, world, world_digest) "
+                          "VALUES ('t7', 'T', 'demo', '0000000000000000')"))
+        conn.execute(sql5("INSERT INTO outbox (tenant_id, topic, payload, user_id, delivered_at) "
+                          "VALUES ('t7', 'escalation.created', '{}', 'U001', CURRENT_TIMESTAMP)"))
+        conn.execute(sql5("INSERT INTO outbox (tenant_id, topic, payload, user_id) "
+                          "VALUES ('t7', 'escalation.created', '{}', 'U001')"))
+        if kind == "postgres":      # the migration's session in a zone that is not UTC
+            db7 = conn.execute(sql5("SELECT current_database()")).scalar()
+            conn.execute(sql5(f"ALTER DATABASE \"{db7}\" SET timezone TO 'Asia/Kolkata'"))
+    engine.dispose()
+    created.clear()
+    event_.listen(Engine_, "before_cursor_execute", creates)
+    try:
+        command.upgrade(cfg, "head")
+        again7 = None
+    except Exception as e:  # noqa: BLE001
+        again7 = f"{type(e).__name__}: {e}"[:200]
+    finally:
+        event_.remove(Engine_, "before_cursor_execute", creates)
+        if kind == "postgres":
+            with engine.begin() as conn:
+                conn.execute(sql5(f"ALTER DATABASE \"{db7}\" RESET timezone"))
+    with engine.connect() as conn:
+        tickets7 = [(str(r[0])[:10], r[1], r[2] is not None) for r in conn.execute(sql5(
+            "SELECT due_at, failed_at, delivered_at FROM outbox WHERE tenant_id = 't7' "
+            "ORDER BY event_id"))]
+        utc7 = (conn.execute(sql5("SELECT bool_and(due_at = TIMESTAMPTZ '1970-01-01 "
+                                  "00:00:00+00') FROM outbox WHERE tenant_id = 't7'")).scalar()
+                if kind == "postgres" else True)
+        conn.execute(sql5("DELETE FROM outbox WHERE tenant_id = 't7'"))
+        conn.execute(sql5("DELETE FROM tenants WHERE tenant_id = 't7'"))
+        conn.commit()
+        drift = compare_metadata(MigrationContext.configure(conn, opts={"compare_type": True}),
+                                 metadata)
+        ix7 = {ix["name"]: str(ix.get("dialect_options", {}).get(where, ""))
+               for ix in inspect(conn).get_indexes("outbox")}
+    check(f"[{kind}] 0007 on tickets kept before it: each due since ever (1970 in UTC, "
+          f"whatever the migration's session's zone), none given up on, the delivered still "
+          f"delivered; to head, its indexes partial",
+          again7 is None and drift == [] and utc7 is True
+          and tickets7 == [("1970-01-01", None, True), ("1970-01-01", None, False)]
+          and "failed_at IS NULL" in ix7.get("ix_outbox_due", "")
+          and "failed_at IS NOT NULL" in ix7.get("ix_outbox_failed", ""),
+          (again7, drift[:3], tickets7, ix7, utc7))
+    if kind == "postgres":
+        check("[postgres] …its indexes built CONCURRENTLY", len(created) == 2
+              and all("CONCURRENTLY" in c_ for c_ in created), created)
+        ix7r = "'ix_outbox_due'::regclass"
+        with engine.begin() as conn:
+            conn.execute(sql5(f"UPDATE pg_index SET indisvalid = false WHERE indexrelid = {ix7r}"))
+        command.stamp(cfg, "0006")
+        try:
+            command.upgrade(cfg, "head")
+            rebuilt7 = None
+        except Exception as e:  # noqa: BLE001
+            rebuilt7 = f"{type(e).__name__}: {e}"[:200]
+        with engine.connect() as conn:
+            valid7 = conn.execute(sql5(f"SELECT indisvalid FROM pg_index WHERE indexrelid = "
+                                       f"{ix7r}")).scalar()
+        check("[postgres] 0007 run again over the invalid index a failed build left: dropped "
+              "and built anew, valid", rebuilt7 is None and valid7 is True, (rebuilt7, valid7))
     command.downgrade(cfg, "base")
     with engine.connect() as conn:
         left = set(inspect(conn).get_table_names()) - {"alembic_version"}
@@ -3596,6 +3666,10 @@ ROUTES = {
     ("POST", "/v1/admin/token-keys/{key_id}/revoke"),
     ("GET", "/v1/admin/outbox"), ("POST", "/v1/admin/outbox/ack"), ("GET", "/v1/admin/gates"),
     ("GET", "/v1/admin/profile"), ("DELETE", "/v1/admin/profile"), ("GET", "/v1/admin/nodes"),
+    # Where a tenant's tickets are delivered, and those given up on (v93).
+    ("PUT", "/v1/admin/tenants/{tenant_id}/helpdesk"),
+    ("GET", "/v1/admin/tenants/{tenant_id}/helpdesk"),
+    ("DELETE", "/v1/admin/tenants/{tenant_id}/helpdesk"), ("POST", "/v1/admin/outbox/retry"),
 }
 
 
@@ -5560,11 +5634,13 @@ def test_erasing_a_world(kind: str = "sqlite"):
         esc = [e for e in _rows(engine, S.escalations, "acme")]
         with engine.connect() as conn:
             tickets = [dict(r._mapping) for r in conn.execute(select(S.outbox))]
-        mine_t = [t for t in tickets if t["tenant_id"] == "acme" and t["user_id"] == owner]
+        mine_t = [t for t in tickets if t["tenant_id"] == "acme" and t["user_id"] == owner
+                  and t["topic"] == "escalation.created"]
+        notice_t = [t for t in tickets if t["topic"] == "customer.erased"]
         check(f"[{kind}] …her orders' addresses 'erased' (their totals, statuses and dates as "
               f"they were), her cards' last digits none, her message to a seller and her "
               f"ticket's reason 'erased' -- the ticket's ids and category kept, and it names "
-              f"her",
+              f"her; and one ticket more, for her helpdesk, naming hers (v93)",
               o2["shipping_address"] == "erased" and o2["status"] == "processing"
               and o2["total_minor"] == seed_["orders"]["O1002"]["total_minor"]
               and all(p_["instrument_last4"] is None for p_ in pays)
@@ -5572,7 +5648,10 @@ def test_erasing_a_world(kind: str = "sqlite"):
               and sorted(e["reason"] for e in esc) == ["MARK-OTHER reason", "erased"]
               and len(mine_t) == 2 and all(t_["payload"]["reason"] == "erased" for t_ in mine_t)
               and all(t_["payload"]["order_id"] == "O1009" for t_ in mine_t)
-              and mine_t[0]["payload"]["category"] == "other", (o2, pays, msg, esc, tickets))
+              and mine_t[0]["payload"]["category"] == "other"
+              and [(n_["tenant_id"], n_["user_id"], n_["payload"]) for n_ in notice_t]
+              == [("acme", owner, {"user_id": owner, "tickets": sorted(
+                  t_["event_id"] for t_ in mine_t)})], (o2, pays, msg, esc, tickets))
         unnamed = {t_["payload"].get("reason"): (t_["tenant_id"], t_["user_id"])
                    for t_ in tickets if "MARK" in t_["payload"].get("reason", "")}
         check(f"[{kind}] …and a ticket of hers that a process before v91 wrote naming no "
@@ -10004,6 +10083,1335 @@ def test_request_guard_and_coalesce():
     engine.dispose()
 
 
+class _Helpdesk:
+    """A helpdesk of the tests' own (v93): what it was sent, in order, and
+    what it answers -- each request the next of `answers` (then 204), after
+    `delay` seconds. Its URL's path and query stand for a credential."""
+
+    def __init__(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.got: list[dict] = []
+        self.answers: list[tuple[int, dict, bytes]] = []
+        self.delay = 0.0
+        self.drip = 0.0                 # seconds between the bytes of its answer, if any
+        self.slow_body = 0.0            # a 200 at once, then its body's bytes this far apart
+        me = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                me.got.append({"path": self.path, "body": body,
+                               "headers": {k.lower(): v for k, v in self.headers.items()}})
+                if me.delay:
+                    time.sleep(me.delay)
+                if me.slow_body:
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Length", "40")
+                        self.end_headers()
+                        for _ in range(40):
+                            self.wfile.write(b"x")
+                            time.sleep(me.slow_body)
+                    except OSError:
+                        pass
+                    self.close_connection = True
+                    return
+                if me.drip:                         # each byte well within any read's timeout
+                    try:
+                        for b_ in b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n":
+                            self.wfile.write(bytes([b_]))
+                            time.sleep(me.drip)
+                    except OSError:
+                        pass
+                    self.close_connection = True
+                    return
+                status, headers, out = me.answers.pop(0) if me.answers else (204, {}, b"")
+                try:
+                    self.send_response(status)
+                    for k, v in headers.items():
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                except OSError:
+                    pass                            # the relay gave up waiting
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.srv.daemon_threads = True
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = (f"http://127.0.0.1:{self.srv.server_port}/hooks/T0SECRETPATH"
+                    f"?token=QSECRETQUERY")
+
+    def ids(self) -> list[int]:
+        return [int(g["headers"]["pasar-event-id"]) for g in self.got]
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def _tickets(engine, tenant_id: str, n: int = 1, user: str = "U001",
+             reason: str = "she said: the parcel came open") -> list[int]:
+    from sqlalchemy import insert
+    from pasarbench.service import schema as S
+    ids = []
+    with engine.begin() as conn:
+        for _ in range(n):
+            ids.append(conn.execute(insert(S.outbox).values(
+                tenant_id=tenant_id, user_id=user, topic="escalation.created",
+                payload={"user_id": user, "escalation_id": "E1", "order_id": "O1001",
+                         "reason": reason})
+                .returning(S.outbox.c.event_id)).scalar_one())
+    return ids
+
+
+def test_relay(kind: str = "sqlite"):
+    """v93: tickets delivered to a tenant's helpdesk -- signed, tried again,
+    given up on and sent again; claimed once among relays, a tenant at a
+    time; her erasure's notice after what a relay was sending."""
+    print(f"an outbox relay [{kind}]")
+    import logging as _logging
+    from collections import Counter as _Counter
+    from datetime import timedelta, timezone
+    from sqlalchemy import select, update
+    from pasarbench.service import relay as R
+    from pasarbench.service import schema as S
+    from pasarbench.service.observability import Metrics
+    secret = "relay-secret-" + "r" * 32
+    engine, url = database(kind, "relay")
+    desk = _Helpdesk()
+    o = S.outbox
+
+    def row(event_id):
+        with engine.connect() as conn:
+            return conn.execute(select(o).where(o.c.event_id == event_id)).first()
+
+    def due_now(*ids):
+        """Those tickets due, and every helpdesk's wait over (its failures kept)."""
+        with engine.begin() as conn:
+            conn.execute(update(o).where(o.c.event_id.in_(ids)).values(due_at=R.NEVER))
+            conn.execute(update(S.helpdesks).values(paused_until=None))
+
+    def desk_row(tenant_id):
+        with engine.connect() as conn:
+            return conn.execute(select(S.helpdesks).where(
+                S.helpdesks.c.tenant_id == tenant_id)).first()
+
+    def aware(t):
+        return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
+
+    try:
+        app = make_app(engine, url, relay_secret=secret, relay_timeout=0.5, relay_attempts=3)
+        settings = app.state.settings
+        relay = R.Relay(engine, settings, Metrics())
+        with client(app) as c:
+            h = tenant(c, "acme")
+            tenant(c, "beta")
+            tenant(c, "gamma")
+            # --- set ---------------------------------------------------------
+            put = c.put("/v1/admin/tenants/acme/helpdesk", headers=OP, json={"url": desk.url})
+            key = put.json().get("signing_key", "")
+            got = c.get("/v1/admin/tenants/acme/helpdesk", headers=OP)
+            with engine.connect() as conn:
+                held = [tuple(r) for r in conn.execute(select(S.helpdesks))]
+            check(f"[{kind}] a tenant's helpdesk set: its key shown once (phk_), its URL shown "
+                  f"again as its origin alone -- not its path or query, which may be its "
+                  f"credential -- and no key kept in the database",
+                  put.status_code == 200 and key.startswith("phk_")
+                  and R.KEY_ID.fullmatch(put.json()["key_id"])
+                  and put.json()["url"] == got.json()["url"]
+                  == f"http://127.0.0.1:{desk.srv.server_port}/..."
+                  and "SECRET" not in put.text.replace(key, "") and "SECRET" not in got.text
+                  and got.json()["waiting"] == 0 and got.json()["failed"] == 0
+                  and key not in repr(held) and len(held) == 1,
+                  (put.status_code, put.text[:300], got.text[:300]))
+            refused = {u: c.put("/v1/admin/tenants/acme/helpdesk", headers=OP,
+                                json={"url": u})
+                       for u in ("ftp://desk.example/hooks/SECRETPATH", "http:///nohost",
+                                 "https://d.example/hooks/SECRETPATH#f",
+                                 "https://d.example/SECRETPATH b", "desk.example/hooks/SECRETPATH",
+                                 "http://desk.example/hooks/SECRETPATH",
+                                 "https://127.0.0.1:99999/hooks/SECRETPATH",
+                                 "https://xn--a.example/hooks/SECRETPATH")}
+            bad = {u: r_.status_code for u, r_ in refused.items()}
+            nobody = c.put("/v1/admin/tenants/nope/helpdesk", headers=OP,
+                           json={"url": desk.url}).status_code
+            check(f"[{kind}] …a URL not https with a host -- http to this host alone, a port "
+                  f"to 65535, a host that is a name -- or with a fragment or a space, refused "
+                  f"(400), never quoted; and no helpdesk for a tenant there is not (404)",
+                  set(bad.values()) == {400} and nobody == 404
+                  and not any(w_ in r_.text for r_ in refused.values()
+                              for w_ in ("SECRETPATH", "xn--", "99999", "U+0080")),
+                  (bad, nobody, [r_.text[:160] for r_ in refused.values()][-3:]))
+            # --- a turn's ticket, delivered ----------------------------------
+            cid = c.post("/v1/conversations", headers=h, json={"user_id": "U001"}).json()[
+                "conversation_id"]
+            turn = c.post(f"/v1/conversations/{cid}/messages", headers=h,
+                          json={"content": "My digits are 6789. I want to talk to a human "
+                                           "about O1001"})
+            with engine.connect() as conn:
+                mine = [r.event_id for r in conn.execute(select(o).where(
+                    o.c.tenant_id == "acme"))]
+            polled = c.get("/v1/admin/outbox", headers=OP).json()
+            done = relay.once()
+            first = desk.got[0] if desk.got else {"headers": {}, "body": b"{}"}
+            sig = first["headers"].get("pasar-signature", "")
+            sent = json.loads(first["body"])
+            check(f"[{kind}] an escalation's ticket delivered to its tenant's helpdesk: POSTed "
+                  f"once, to its URL, with its event id and the attempt, signed (Pasar-"
+                  f"Signature verifies with the key over the body as sent) -- and not listed "
+                  f"for a poller",
+                  turn.status_code == 200 and len(mine) == 1 and done == {"delivered": 1}
+                  and desk.ids() == mine and first["path"] == "/hooks/T0SECRETPATH?token="
+                  "QSECRETQUERY" and first["headers"].get("pasar-attempt") == "1"
+                  and first["headers"].get("content-type") == "application/json"
+                  and R.verify(key, sig, first["body"])
+                  and sent["event_id"] == mine[0] and sent["tenant_id"] == "acme"
+                  and sent["topic"] == "escalation.created"
+                  and sent["payload"]["user_id"] == "U001"
+                  and all(p_["tenant_id"] != "acme" for p_ in polled),
+                  (turn.status_code, mine, done, desk.ids(), first["headers"], polled))
+            r0 = row(mine[0])
+            check(f"[{kind}] …and so marked: delivered, one attempt, no error",
+                  r0.delivered_at is not None and r0.attempts == 1 and r0.last_error is None
+                  and relay.once() == _Counter() and len(desk.got) == 1, tuple(r0))
+            check(f"[{kind}] a signature refused with another key, over another body, or "
+                  f"from more than five minutes before",
+                  not R.verify("phk_other", sig, first["body"])
+                  and not R.verify(key, sig, first["body"] + b" ")
+                  and not R.verify(key, sig, first["body"], now=time.time() + 301)
+                  and not R.verify(key, "t=x,v1=y", first["body"]))
+            # --- a tenant with none ------------------------------------------
+            g1 = _tickets(engine, "gamma")
+            relay.once()
+            check(f"[{kind}] a tenant with no helpdesk: its tickets listed for a poller, as "
+                  f"before, and none sent",
+                  [p_["event_id"] for p_ in c.get("/v1/admin/outbox", headers=OP).json()]
+                  == g1 and g1[0] not in desk.ids() and row(g1[0]).attempts == 0)
+            # --- tried again --------------------------------------------------
+            t2 = _tickets(engine, "acme")[0]
+            desk.answers = [(503, {"Retry-After": "30"}, b"down, and echoing SECRET-ECHO")]
+            before = utc()
+            done = relay.once()
+            r2 = row(t2)
+            wait = (aware(r2.due_at) - before).total_seconds()
+            again_none = relay.once()
+            check(f"[{kind}] a 503 tried again, after its Retry-After (30 s, past the first "
+                  f"wait's 5-10): one attempt, why -- its status, not what the helpdesk said "
+                  f"-- and not sent again before then",
+                  done == {"retry": 1} and r2.delivered_at is None and r2.attempts == 1
+                  and r2.last_error == "HTTP 503" and 29 <= wait <= 32
+                  and again_none == _Counter() and desk.ids().count(t2) == 1,
+                  (done, tuple(r2), wait, again_none))
+            paused = desk_row("acme")
+            pause = (aware(paused.paused_until) - before).total_seconds()
+            t2b = _tickets(engine, "acme")[0]
+            held_back = relay.once()
+            view = c.get("/v1/admin/tenants/acme/helpdesk", headers=OP).json()
+            check(f"[{kind}] …and its helpdesk not sent to before then either: a ticket due "
+                  f"for it meanwhile waits (a helpdesk that is down is sent one ticket a wait, "
+                  f"not every one it has due); its failures in a row and its wait shown",
+                  paused.failures == 1 and 29 <= pause <= 32 and held_back == _Counter()
+                  and t2b not in desk.ids() and view["failures"] == 1
+                  and view["paused_until"] is not None and view["waiting"] == 2,
+                  (tuple(paused), pause, held_back, view))
+            due_now(t2)
+            done = relay.once()
+            check(f"[{kind}] …and when due, sent again: the second attempt, delivered -- and "
+                  f"the ticket that waited for it; its helpdesk's failures back to none",
+                  done == {"delivered": 2}
+                  and [g_["headers"]["pasar-attempt"] for g_ in desk.got
+                       if g_["headers"]["pasar-event-id"] == str(t2)] == ["1", "2"]
+                  and row(t2).delivered_at is not None and row(t2).last_error is None
+                  and row(t2b).delivered_at is not None and desk_row("acme").failures == 0
+                  and desk_row("acme").paused_until is None,
+                  (done, desk.got[-1]["headers"], tuple(desk_row("acme"))))
+            # --- the rest of a failed helpdesk's batch put back -----------------
+            t3, t4 = _tickets(engine, "acme", 2)
+            desk.answers = [(500, {}, b"")]
+            n_before = len(desk.got)
+            done = relay.once()
+            r3, r4 = row(t3), row(t4)
+            check(f"[{kind}] a helpdesk that fails: the rest of its tickets in the batch put "
+                  f"back untried -- no attempt counted, due when the failed one is next tried",
+                  done == {"retry": 1, "put_back": 1} and len(desk.got) == n_before + 1
+                  and r3.attempts == 1 and r4.attempts == 0 and r4.last_error is None
+                  and aware(r4.due_at) == aware(desk_row("acme").paused_until)
+                  and r4.delivered_at is None,
+                  (done, tuple(r3), tuple(r4), tuple(desk_row("acme"))))
+            due_now(t3, t4)
+            relay.once()
+            # --- given up on, and sent again ----------------------------------
+            t5 = _tickets(engine, "acme")[0]
+            desk.answers = [(500, {}, b"")] * 3
+            ends = []
+            for i_ in range(3):
+                ends.append(relay.once())
+                if i_ == 2:
+                    p3, at3 = desk_row("acme"), utc()
+                due_now(t5)
+            r5 = row(t5)
+            wait3 = (aware(p3.paused_until) - at3).total_seconds()
+            check(f"[{kind}] …a helpdesk failing in a row waits longer each time: after its "
+                  f"third, 20-40 s (10 s doubled twice, a random half to all of it)",
+                  p3.failures == 3 and 19 <= wait3 <= 40, (tuple(p3), wait3))
+            listed = c.get("/v1/admin/outbox?failed=true", headers=OP).json()
+            view = c.get("/v1/admin/tenants/acme/helpdesk", headers=OP).json()
+            check(f"[{kind}] a ticket failed PASAR_RELAY_ATTEMPTS times (3) given up on: kept, "
+                  f"not sent again, listed with its attempts and why",
+                  [dict(e_) for e_ in ends] == [{"retry": 1}, {"retry": 1}, {"failed": 1}]
+                  and r5.failed_at is not None and r5.delivered_at is None
+                  and r5.attempts == 3 and r5.last_error == "HTTP 500"
+                  and relay.once() == _Counter()
+                  and [(e_["event_id"], e_["attempts"], e_["last_error"]) for e_ in listed]
+                  == [(t5, 3, "HTTP 500")] and view["failed"] == 1,
+                  (ends, tuple(r5), listed, view))
+            again = c.post("/v1/admin/outbox/retry", headers=OP,
+                           json={"event_ids": [t5, mine[0]]}).json()
+            r5b = row(t5)
+            done = relay.once()
+            check(f"[{kind}] …sent again when the operator asks: due at once, all its attempts "
+                  f"again (one delivered is left), and delivered",
+                  again == {"requeued": 1} and r5b.failed_at is None and r5b.attempts == 0
+                  and done == {"delivered": 1} and row(t5).delivered_at is not None
+                  and row(mine[0]).attempts == 1, (again, tuple(r5b), done))
+            # --- why, named and not said --------------------------------------
+            c.put("/v1/admin/tenants/beta/helpdesk", headers=OP,
+                  json={"url": "http://127.0.0.1:1/hook"})
+            b1 = _tickets(engine, "beta")[0]
+            relay.once()
+            c.put("/v1/admin/tenants/beta/helpdesk", headers=OP, json={"url": desk.url})
+            desk.delay = 1.5                            # past PASAR_RELAY_TIMEOUT's 0.5 s
+            b2 = _tickets(engine, "beta")[0]
+            due_now()
+            started = time.monotonic()
+            relay.once()
+            took = time.monotonic() - started
+            desk.delay = 0.0
+            desk.answers = [(302, {"Location": "http://127.0.0.1:9/elsewhere"}, b"")]
+            b3 = _tickets(engine, "beta")[0]
+            due_now()
+            relay.once()
+            errors = [row(b_).last_error for b_ in (b1, b2, b3)]
+            check(f"[{kind}] why a send failed, by its type: a connection refused, a timeout "
+                  f"(within PASAR_RELAY_TIMEOUT's bound), a redirect not followed",
+                  errors == ["ConnectError", "Timeout", "HTTP 302"] and took < 1.4
+                  and all(row(b_).delivered_at is None for b_ in (b1, b2, b3)),
+                  (errors, round(took, 2)))
+            desk.drip = 0.1                 # its head a byte at a time: 4.5 s in all
+            b4 = _tickets(engine, "beta")[0]
+            due_now(b4)
+            started = time.monotonic()
+            relay.once()
+            took = time.monotonic() - started
+            desk.drip = 0.0
+            check(f"[{kind}] …a helpdesk that sends its answer a byte at a time, each in "
+                  f"time, is cut off at PASAR_RELAY_TIMEOUT all the same (0.5 s): a send's "
+                  f"bound is the whole of it",
+                  row(b4).last_error == "Timeout" and row(b4).delivered_at is None
+                  and took < 1.4, (tuple(row(b4)), round(took, 2)))
+            desk.slow_body = 0.05           # a 200, then its 40 bytes over 2 s
+            b5 = _tickets(engine, "beta")[0]
+            due_now()
+            started = time.monotonic()
+            done5 = relay.once()
+            took = time.monotonic() - started
+            desk.slow_body = 0.0
+            check(f"[{kind}] …a 2xx whose body is slow is delivered: the answer is its status, "
+                  f"the body cut at the bound",
+                  done5 == {"delivered": 1} and row(b5).delivered_at is not None
+                  and took < 1.4, (done5, tuple(row(b5)), round(took, 2)))
+            # Retry-After that only looks like a number, or a date past any year:
+            # a failure like another's, the other tenant's tickets sent beside it.
+            desk_b = _Helpdesk()
+            c.put("/v1/admin/tenants/beta/helpdesk", headers=OP, json={"url": desk_b.url})
+            try:
+                for odd in ("\u00b2", "Mon, 01 Jan 2026 00:00:00 +99999999999999999999"):
+                    with engine.begin() as conn:    # nothing else of theirs due
+                        conn.execute(update(o).where(o.c.delivered_at.is_(None))
+                                     .values(delivered_at=utc()))
+                    b6 = _tickets(engine, "beta")[0]
+                    a6 = _tickets(engine, "acme")[0]
+                    due_now()
+                    desk_b.answers = [(503, {"Retry-After": odd}, b"")]
+                    raised = None
+                    try:
+                        done6 = relay.once()
+                    except Exception as e:  # noqa: BLE001
+                        raised, done6 = e, None
+                    check(f"[{kind}] …a Retry-After of {odd[:20]!r}: the send tried again, as a "
+                          f"503 is, and the other tenant's ticket in its claim delivered -- "
+                          f"nothing raised",
+                          raised is None and done6 == {"retry": 1, "delivered": 1}
+                          and row(b6).last_error == "HTTP 503"
+                          and row(b6).delivered_at is None and row(a6).delivered_at is not None,
+                          (raised, done6, tuple(row(b6)), tuple(row(a6))))
+            finally:
+                desk_b.close()
+            c.put("/v1/admin/tenants/beta/helpdesk", headers=OP, json={"url": desk.url})
+            with engine.begin() as conn:
+                conn.execute(update(o).where(o.c.tenant_id == "beta").values(
+                    delivered_at=utc()))
+            # --- a tenant at a time, in turn ----------------------------------
+            due_now()
+            many = _tickets(engine, "acme", 12)
+            two = _tickets(engine, "beta", 2)
+            batch, lease = relay.claim()
+            per = _Counter(t_.tenant_id for t_ in batch)
+            other, _ = R.Relay(engine, settings).claim()
+            check(f"[{kind}] a claim takes at most {R.PER_TENANT} of a tenant and "
+                  f"{R.BATCH} in all, every tenant's due -- and another claim none of them",
+                  per["acme"] == R.PER_TENANT and per["beta"] == 2 and len(batch) <= R.BATCH
+                  and not ({t_.event_id for t_ in batch} & {t_.event_id for t_ in other})
+                  and {t_.event_id for t_ in batch} >= set(two), (per, len(other)))
+            relay.send(batch, lease, _Counter())
+            for t_ in other:
+                due_now(t_.event_id)
+            relay.once()
+            check(f"[{kind}] …and the rest sent by the rounds after: each once",
+                  all(desk.ids().count(e_) == 1 for e_ in many + two)
+                  and all(row(e_).delivered_at is not None for e_ in many + two),
+                  [e_ for e_ in many + two if desk.ids().count(e_) != 1])
+            backlog = _tickets(engine, "acme", 6 * R.BATCH)
+            newer = _tickets(engine, "beta")
+            fresh = R.Relay(engine, settings)
+            first, lease_f = fresh.claim()
+            fresh.send(first, lease_f, _Counter())
+            fresh.once()
+            fresh.close()
+            check(f"[{kind}] …a tenant's backlog of {6 * R.BATCH} older tickets does not hold up "
+                  f"another's newer one: the first claim takes it",
+                  newer[0] in {t_.event_id for t_ in first}
+                  and _Counter(t_.tenant_id for t_ in first) == {"acme": R.PER_TENANT, "beta": 1}
+                  and all(row(e_).delivered_at is not None for e_ in backlog + newer),
+                  [(t_.tenant_id, t_.event_id) for t_ in first])
+            # --- a lease ended ------------------------------------------------
+            lone = _tickets(engine, "acme")[0]
+            batch, lease = relay.claim()
+            later, lease2 = R.Relay(engine, settings).claim(
+                now=lease + timedelta(seconds=1))
+            late_done = _Counter()
+            relay.send(batch, lease, late_done)         # the first, late: not its to send
+            mid = row(lone)
+            R.Relay(engine, settings).send(later, lease2, _Counter())
+            check(f"[{kind}] a claim whose lease ended is claimed again (its second attempt); "
+                  f"the first's send, late, finds it another's and lets it be -- not sent, "
+                  f"nothing marked -- and the second delivers it",
+                  [t_.event_id for t_ in batch] == [lone] == [t_.event_id for t_ in later]
+                  and later[0].attempts == 2 and mid.delivered_at is None
+                  and late_done == {"gone": 1}
+                  and row(lone).delivered_at is not None and desk.ids().count(lone) == 1,
+                  ([t_.event_id for t_ in batch], [t_.event_id for t_ in later], tuple(mid),
+                   late_done))
+            # --- relays at once -----------------------------------------------
+            flood = _tickets(engine, "acme", 30) + _tickets(engine, "beta", 30)
+            relays = [R.Relay(engine, settings) for _ in range(3)]
+            ts = [threading.Thread(target=r_.once) for r_ in relays]
+            for t_ in ts:
+                t_.start()
+            for t_ in ts:
+                t_.join(60)
+            counts = _Counter(e_ for e_ in desk.ids() if e_ in set(flood))
+            check(f"[{kind}] three relays at once: each of 60 tickets sent once, and delivered",
+                  len(counts) == 60 and set(counts.values()) == {1}
+                  and all(row(e_).delivered_at is not None for e_ in flood),
+                  sorted(e_ for e_, n_ in counts.items() if n_ != 1)[:5])
+            for r_ in relays:
+                r_.stop()
+            # --- a statement that fails mid-batch -----------------------------
+            mids = _tickets(engine, "acme", 3)
+            due_now()
+            batch, lease = relay.claim()
+
+            class _Fails(R.Relay):
+                calls = 0
+
+                def _one(self, t, *a):
+                    _Fails.calls += 1
+                    if _Fails.calls == 2:
+                        raise RuntimeError("the database went away")
+                    return super()._one(t, *a)
+            raised = None
+            try:
+                _Fails(engine, settings).send(batch, lease, _Counter())
+            except RuntimeError as e:
+                raised = e
+            rs = [row(e_) for e_ in mids]
+            check(f"[{kind}] a statement that fails mid-batch: what was delivered stays so, the "
+                  f"ticket it was about left to its lease (it may have been sent), the rest "
+                  f"put back untried -- no attempt counted, due at once",
+                  raised is not None and [t_.event_id for t_ in batch] == mids
+                  and rs[0].delivered_at is not None and rs[1].delivered_at is None
+                  and rs[1].attempts == 1 and aware(rs[1].due_at) == lease
+                  and rs[2].attempts == 0 and aware(rs[2].due_at) <= utc()
+                  and rs[2].delivered_at is None, [tuple(r_)[6:] for r_ in rs])
+            due_now(*mids)
+            relay.once()
+            # --- a lease nearly spent before its sends begin --------------------
+            short = _tickets(engine, "acme", 2)
+            batch, lease = relay.claim(now=utc() - timedelta(seconds=relay.lease - 0.6))
+            n_before = len(desk.got)
+            spent = _Counter()
+            relay.send(batch, lease, spent)
+            check(f"[{kind}] a claim whose lease is nearly spent when its sends would begin "
+                  f"(its connection waited for, as long as a lease less 0.6 s): none begun -- "
+                  f"a send begun must end a bound before its lease does -- each put back",
+                  spent == {"put_back": 2} and len(desk.got) == n_before
+                  and all(row(e_).attempts == 0 for e_ in short), (spent, len(desk.got)))
+            relay.once()
+            # --- a send that raises what no send should ------------------------
+            with engine.begin() as conn:   # past check_url: a row as a bad hand could leave it
+                conn.execute(update(S.helpdesks).where(S.helpdesks.c.tenant_id == "beta")
+                             .values(url="http://127.0.0.1:99999/h"))
+            odd_port = _tickets(engine, "beta")[0]
+            raised = None
+            try:
+                relay.once()
+            except Exception as e:  # noqa: BLE001
+                raised = e
+            check(f"[{kind}] a send that raises what httpx does not (a port past 65535): a "
+                  f"failure named by its type, tried again -- nothing raised",
+                  raised is None and row(odd_port).attempts == 1
+                  and row(odd_port).last_error not in (None, "")
+                  and row(odd_port).delivered_at is None, (raised, tuple(row(odd_port))))
+            c.put("/v1/admin/tenants/beta/helpdesk", headers=OP, json={"url": desk.url})
+            due_now(odd_port)
+            relay.once()
+            # --- a put-back that deadlocks, run again ------------------------
+            from sqlalchemy.exc import OperationalError as _OpErr
+
+            class _Deadlock:
+                sqlstate = "40P01"
+            pb = _tickets(engine, "acme")[0]
+            batch, lease = relay.claim()
+            tries: list = []
+            real_alone = relay._alone
+
+            def flaky():
+                tries.append(1)
+                if len(tries) == 1:
+                    raise _OpErr("UPDATE outbox", {}, _Deadlock())
+                return real_alone()
+            relay._alone = flaky
+            try:
+                relay._put_back(batch, lease, None, _Counter())
+            finally:
+                del relay._alone
+            check(f"[{kind}] a put-back that deadlocks (with her erasure's rewrite) is run "
+                  f"again: the ticket back, no attempt counted",
+                  len(tries) == 2 and [t_.event_id for t_ in batch] == [pb]
+                  and row(pb).attempts == 0 and aware(row(pb).due_at) <= utc(),
+                  (len(tries), tuple(row(pb))))
+            relay.once()
+            # --- her tickets rewritten in id order -----------------------------
+            from sqlalchemy import event as _event, insert as _insert
+            from pasarbench.service import erasure as _ER
+            with engine.begin() as conn:       # one a process before v91 wrote: no customer
+                unnamed = conn.execute(_insert(o).values(
+                    tenant_id="acme", topic="escalation.created",
+                    payload={"user_id": "U003", "reason": "QQ before"})
+                    .returning(o.c.event_id)).scalar_one()
+            named = _tickets(engine, "acme", user="U003", reason="QQ after")[0]
+            rewrites: list = []
+
+            def seen_rewrite(conn_, clause, multiparams, params, opts):
+                if clause is _ER._Q_TICKET:
+                    ps_ = (multiparams[0] if multiparams and isinstance(multiparams[0], list)
+                           else multiparams)
+                    rewrites.append([p_["e_id"] for p_ in ps_])
+            _event.listen(engine, "before_execute", seen_rewrite)
+            try:
+                c.post("/v1/customers/U003/erase", headers=h)
+            finally:
+                _event.remove(engine, "before_execute", seen_rewrite)
+            check(f"[{kind}] her erasure rewrites her tickets in id order -- the order a "
+                  f"relay's put-back locks them in -- one a process before v91 wrote among "
+                  f"them",
+                  rewrites == [[unnamed, named]], (rewrites, unnamed, named))
+            relay.once()
+            # --- a helpdesk set by two at once -----------------------------------
+            outcomes: list = []
+
+            def set_gamma():
+                try:
+                    R.set_helpdesk(engine, secret, "gamma", desk.url)
+                    outcomes.append("ok")
+                except Exception as e:  # noqa: BLE001
+                    outcomes.append(type(e).__name__)
+            setters = [threading.Thread(target=set_gamma) for _ in range(16)]
+            for t_ in setters:
+                t_.start()
+            for t_ in setters:
+                t_.join(60)
+            with engine.connect() as conn:
+                gammas = conn.execute(select(S.helpdesks).where(
+                    S.helpdesks.c.tenant_id == "gamma")).all()
+            check(f"[{kind}] a helpdesk set by sixteen at once: each set in turn (its "
+                  f"tenant's row locked), one left",
+                  outcomes == ["ok"] * 16 and len(gammas) == 1, (outcomes, len(gammas)))
+            R.remove_helpdesk(engine, "gamma")
+            # --- her erasure ---------------------------------------------------
+            ta = _tickets(engine, "acme", user="U002", reason="QQ her own words")[0]
+            relay.once()
+            tb = _tickets(engine, "acme", user="U002", reason="QQ her own words")[0]
+            claimed, lease = relay.claim()             # being sent as she is erased
+            erased = c.post("/v1/customers/U002/erase", headers=h)
+            with engine.connect() as conn:
+                notes = conn.execute(select(o).where(o.c.topic == R.NOTICE,
+                                                     o.c.user_id == "U002")).all()
+            quoted = [row(e_).payload["reason"] for e_ in (ta, tb)]
+            after_ = lease + timedelta(seconds=R.NOTICE_AFTER)
+            check(f"[{kind}] her erasure: her tickets' reasons erased, and one ticket written "
+                  f"naming them all -- ids only -- due a minute (NOTICE_AFTER) after the lease "
+                  f"of the one a relay is sending ends",
+                  erased.status_code == 200 and [t_.event_id for t_ in claimed] == [tb]
+                  and quoted == ["erased", "erased"] and len(notes) == 1
+                  and notes[0].payload == {"user_id": "U002", "tickets": [ta, tb]}
+                  and notes[0].user_id == "U002" and notes[0].tenant_id == "acme"
+                  and aware(notes[0].due_at) == after_,
+                  (erased.status_code, quoted, [tuple(n_) for n_ in notes], lease))
+            relay.send(claimed, lease, _Counter())     # claimed before her erasure, sent after
+            sent_tb = [json.loads(g_["body"]) for g_ in desk.got
+                       if int(g_["headers"]["pasar-event-id"]) == tb]
+            check(f"[{kind}] …a ticket of hers claimed before her erasure and sent after it is "
+                  f"sent as it is then: erased (it is read again as it is sent)",
+                  len(sent_tb) == 1 and sent_tb[0]["payload"]["reason"] == "erased"
+                  and "QQ" not in json.dumps(sent_tb), sent_tb)
+            early = relay.once()
+            later, lease3 = relay.claim(now=after_ + timedelta(seconds=1))
+            relay.send(later, lease3, _Counter())
+            order = [g_ for g_ in desk.ids() if g_ in (ta, tb, notes[0].event_id)]
+            last = json.loads(desk.got[-1]["body"])
+            check(f"[{kind}] …and her notice follows: not before then, then delivered, naming "
+                  f"them",
+                  order == [ta, tb, notes[0].event_id] and early == _Counter()
+                  and last["topic"] == R.NOTICE and last["payload"]["tickets"] == [ta, tb]
+                  and "QQ" not in desk.got[-1]["body"].decode(),
+                  (order, early, last))
+            tc = _tickets(engine, "acme", user="U004")[0]
+            now4 = utc()
+            c.post("/v1/customers/U004/erase", headers=h)
+            c.post("/v1/customers/U005/erase", headers=h)
+            with engine.connect() as conn:
+                notes = {n_.user_id: n_ for n_ in conn.execute(
+                    select(o).where(o.c.topic == R.NOTICE))}
+            check(f"[{kind}] …one with none being sent: her notice due at once; one with no "
+                  f"ticket: none written",
+                  "U004" in notes and "U005" not in notes
+                  and notes["U004"].payload["tickets"] == [tc]
+                  and abs((aware(notes["U004"].due_at) - now4).total_seconds()) < 5,
+                  sorted(notes))
+            relay.once()
+            # --- removed -------------------------------------------------------
+            gone = c.delete("/v1/admin/tenants/acme/helpdesk", headers=OP).status_code
+            t6 = _tickets(engine, "acme")[0]
+            relay.once()
+            polled = [p_["event_id"] for p_ in c.get("/v1/admin/outbox", headers=OP).json()]
+            check(f"[{kind}] a helpdesk removed: its tenant's tickets for a poller again, none "
+                  f"sent; removed again, 404",
+                  gone == 204 and t6 in polled and t6 not in desk.ids()
+                  and c.delete("/v1/admin/tenants/acme/helpdesk", headers=OP).status_code
+                  == 404 and c.get("/v1/admin/tenants/acme/helpdesk", headers=OP).status_code
+                  == 404, (gone, polled))
+            # --- no secret ------------------------------------------------------
+            n_before = len(desk.got)
+            _tickets(engine, "beta")
+            from dataclasses import replace as _replace
+            dark = R.Relay(engine, _replace(settings, relay_secret=""))
+            check(f"[{kind}] with no PASAR_RELAY_SECRET nothing is sent (nothing could be "
+                  f"signed), and no helpdesk is set (409)",
+                  dark.once() == _Counter() and len(desk.got) == n_before
+                  and make_app(engine, url).state.settings.relay_secret == ""
+                  and client(make_app(engine, url)).put(
+                      "/v1/admin/tenants/acme/helpdesk", headers=OP,
+                      json={"url": desk.url}).status_code == 409)
+            # --- logs ---------------------------------------------------------
+            seen: list[str] = []
+
+            class _Grab(_logging.Handler):
+                def emit(self, record):
+                    seen.append(self.format(record))
+            grab = _Grab()
+            _logging.getLogger("pasar").addHandler(grab)
+            try:
+                quiet = R.Relay(engine, _replace(settings, relay_attempts=1))
+                desk.answers = [(500, {}, b"SECRET-ECHO")]
+                _tickets(engine, "beta", reason="QQ words to keep out of a log")
+                quiet.once()
+            finally:
+                _logging.getLogger("pasar").removeHandler(grab)
+            check(f"[{kind}] a ticket given up on is logged by its tenant and why: not its "
+                  f"helpdesk's URL, not what it quotes, not what the helpdesk said",
+                  any("given up on" in s_ for s_ in seen)
+                  and not any(w_ in s_ for s_ in seen
+                              for w_ in ("SECRETPATH", "QSECRET", "QQ", "SECRET-ECHO")), seen)
+        # --- the process's own relay --------------------------------------------
+        live = make_app(engine, url, relay_secret=secret, relay_seconds=0.2)
+        with client(live) as c2:
+            b9 = _tickets(engine, "beta")[0]
+            arrived = until(lambda: b9 in desk.ids() and row(b9).delivered_at is not None)
+            text_ = c2.get("/metrics").text
+        loop_ = live.state.relay._loop if getattr(live.state, "relay", None) else "none"
+        check(f"[{kind}] each process relays on its own (PASAR_RELAY_SECONDS): a ticket "
+              f"delivered within seconds, and counted; stopped, its thread closes its event "
+              f"loop and connections",
+              arrived and 'pasar_outbox_deliveries_total{outcome="delivered"}' in text_
+              and 'pasar_relay_rounds_total{outcome="ok"}' in text_
+              and "pasar_outbox_delay_seconds_count" in text_ and loop_ is None,
+              (arrived, loop_))
+    finally:
+        desk.close()
+        engine.dispose()
+
+
+def test_relay_gaps(kind: str = "sqlite"):
+    """v93's mutation review: the checks whose absence let its mutants pass --
+    the claim's rotation and cap, SKIP LOCKED, a put-back and a retry that
+    leave what is not theirs, a stop and a lease's end mid-batch, the
+    notice after every lease (in chunks), a notice not named by another,
+    the helpdesk's counts, the listings, the relay stopped with its process."""
+    print(f"an outbox relay's gaps [{kind}]")
+    from collections import Counter as _Counter
+    from datetime import timedelta, timezone
+    from sqlalchemy import select, update
+    from pasarbench.service import erasure as ER
+    from pasarbench.service import relay as R
+    from pasarbench.service import schema as S
+    secret = "relay-gaps-" + "g" * 32
+    o = S.outbox
+    desk = _Helpdesk()
+    engine, url = database(kind, "relay-gaps")
+
+    def row(e):
+        with engine.connect() as conn:
+            return conn.execute(select(o).where(o.c.event_id == e)).first()
+
+    def aware(t):
+        return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
+
+    def clear():
+        """Nothing waiting: each check starts from none."""
+        with engine.begin() as conn:
+            conn.execute(update(o).where(o.c.delivered_at.is_(None)).values(delivered_at=utc()))
+            conn.execute(update(S.helpdesks).values(paused_until=None, failures=0))
+    try:
+        app = make_app(engine, url, relay_secret=secret, relay_timeout=0.5, relay_attempts=3)
+        settings = app.state.settings
+        with client(app) as c:
+            hs = {t_: tenant(c, t_) for t_ in ("ta", "tb", "tc")}
+            for t_ in hs:
+                c.put(f"/v1/admin/tenants/{t_}/helpdesk", headers=OP, json={"url": desk.url})
+            # --- three tenants due: the cap, and the turn after ---------------
+            for t_ in hs:
+                _tickets(engine, t_, 6)
+            relay = R.Relay(engine, settings)
+            b1, l1 = relay.claim()
+            b2, l2 = relay.claim()
+            per1 = _Counter(t_.tenant_id for t_ in b1)
+            check(f"[{kind}] three tenants with six due each: a claim takes {R.BATCH} at most, "
+                  f"{R.PER_TENANT} of a tenant, the first tenants in turn; the next claim "
+                  f"starts with the tenant after the last it served",
+                  len(b1) == R.BATCH and per1 == {"ta": R.PER_TENANT, "tb": R.PER_TENANT}
+                  and [t_.tenant_id for t_ in b2][:1] == ["tc"],
+                  (per1, [t_.tenant_id for t_ in b2]))
+            relay.send(b1, l1, _Counter())
+            relay.send(b2, l2, _Counter())
+            relay.once()
+            # --- SKIP LOCKED ----------------------------------------------------
+            if kind == "postgres":
+                clear()
+                _tickets(engine, "ta", 8)
+                holder = engine.connect()
+                tx = holder.begin()
+                held = holder.execute(R._Q_CHOOSE_PG, {"now": utc(), "after": "", "per": 3,
+                                                       "batch": 3}).all()
+                got: list = []
+                th = threading.Thread(target=lambda: got.append(
+                    R.Relay(engine, settings).claim()[0]), daemon=True)
+                t0 = time.monotonic()
+                th.start()
+                th.join(3)
+                waited = time.monotonic() - t0
+                tx.rollback()
+                holder.close()
+                th.join(5)
+                check("[postgres] a claim passes over the tickets another claim holds, at once "
+                      "(SKIP LOCKED): the other five, not a wait for that claim to end",
+                      waited < 2 and got and len(got[0]) == 5
+                      and not ({r_.event_id for r_ in held} & {t_.event_id for t_ in got[0]}),
+                      round(waited, 2))
+                relay.once()
+            # --- a put-back, a retry, a stop: each leaves what is not its ------
+            clear()
+            e = _tickets(engine, "ta")[0]
+            first, lease = R.Relay(engine, settings).claim()
+            second, lease2 = R.Relay(engine, settings).claim(now=lease + timedelta(seconds=1))
+            mid = tuple(row(e))
+            R.Relay(engine, settings)._put_back(first, lease, None, _Counter())
+            check(f"[{kind}] a put-back after its lease ended, the ticket claimed again: the "
+                  f"second claim's ticket left as it is",
+                  [t_.event_id for t_ in second] == [e] and tuple(row(e)) == mid,
+                  (mid, tuple(row(e))))
+            clear()
+            e = _tickets(engine, "ta")[0]
+            claimed, lease = relay.claim()
+            before = tuple(row(e))
+            again = c.post("/v1/admin/outbox/retry", headers=OP, json={"event_ids": [e]}).json()
+            check(f"[{kind}] the operator's retry of a ticket not given up on -- one being "
+                  f"sent -- leaves it as it was",
+                  again == {"requeued": 0} and tuple(row(e)) == before, (again, tuple(row(e))))
+            relay.send(claimed, lease, _Counter())
+            clear()
+            three = _tickets(engine, "ta", 3)
+            batch, lease = relay.claim()
+            stopping = R.Relay(engine, settings)
+            stopping._stop.set()
+            done = _Counter()
+            n_before = len(desk.got)
+            stopping.send(batch, lease, done)
+            check(f"[{kind}] a relay stopped mid-batch: what it has not sent put back, untried",
+                  done == {"put_back": 3} and len(desk.got) == n_before
+                  and all(row(e_).attempts == 0 for e_ in three), (done, len(desk.got)))
+            # --- the operator acknowledges a ticket as it is sent ----------------
+            clear()
+            e = _tickets(engine, "ta")[0]
+
+            class _Acked(R.Relay):
+                def _deliver(self, t):
+                    c.post("/v1/admin/outbox/ack", headers=OP, json={"event_ids": [t.event_id]})
+                    return super()._deliver(t)
+            acked = _Acked(engine, settings)
+            n_before = len(desk.got)
+            done = acked.once()
+            acked.close()
+            check(f"[{kind}] a ticket the operator acknowledges as it is sent: sent once, "
+                  f"counted gone -- not delivered by this relay -- and its row as the "
+                  f"acknowledgement left it",
+                  done == {"gone": 1} and len(desk.got) == n_before + 1
+                  and row(e).delivered_at is not None and row(e).last_error is None,
+                  (done, tuple(row(e))))
+            # --- a helpdesk's wait: by its failures in a row, not a ticket's ------
+            clear()
+            with engine.begin() as conn:
+                conn.execute(update(S.helpdesks).where(S.helpdesks.c.tenant_id == "ta")
+                             .values(failures=4))
+            e = _tickets(engine, "ta")[0]
+            desk.answers = [(500, {}, b"")]
+            at_ = utc()
+            done = relay.once()
+            with engine.connect() as conn:
+                hd_ = conn.execute(select(S.helpdesks).where(
+                    S.helpdesks.c.tenant_id == "ta")).first()
+            paused = (aware(hd_.paused_until) - at_).total_seconds()
+            own = (aware(row(e).due_at) - at_).total_seconds()
+            check(f"[{kind}] a helpdesk failed four times in a row whose next ticket (its "
+                  f"first attempt) fails: the helpdesk waits as for its fifth failure (80-160 "
+                  f"s), the ticket as for its first attempt (5-10 s)",
+                  done == {"retry": 1} and hd_.failures == 5 and 79 <= paused <= 161
+                  and 4 <= own <= 11, (dict(done), tuple(hd_), paused, own))
+            # --- a lease that runs out mid-batch (a clock of the test's own) -----
+            clear()
+            for t_ in ("ta", "tb"):
+                _tickets(engine, t_, 5)
+            fresh = R.Relay(engine, settings)
+            batch, lease = fresh.claim()
+            clock = [lease - timedelta(seconds=fresh.lease)]
+            real_now = R.utcnow
+
+            def ticking():
+                clock[0] += timedelta(seconds=fresh.timeout * 0.5)   # two looks a send
+                return clock[0]
+            R.utcnow = ticking
+            try:
+                done = _Counter()
+                fresh.send(batch, lease, done)
+            finally:
+                R.utcnow = real_now
+            check(f"[{kind}] a batch whose lease runs out as it is sent (each send a bound): "
+                  f"none begun less than two bounds before it ends -- 9 sent, the last put "
+                  f"back",
+                  done == {"delivered": 9, "put_back": 1}, dict(done))
+            fresh.once()
+            fresh.close()
+            # --- her notice after every lease of hers, in every chunk ----------
+            clear()
+            sent = _tickets(engine, "ta", user="U002")[0]
+            claimed, lease = relay.claim()
+            waits = _tickets(engine, "ta", user="U002")[0]      # written after: waits
+            c.post("/v1/customers/U002/erase", headers=hs["ta"])
+            with engine.connect() as conn:
+                n = conn.execute(select(o).where(o.c.topic == R.NOTICE,
+                                                 o.c.user_id == "U002")).first()
+            check(f"[{kind}] her erasure while one of her tickets is being sent and another "
+                  f"waits: her notice is due after the lease of the one being sent (and "
+                  f"NOTICE_AFTER), not at once",
+                  [t_.event_id for t_ in claimed] == [sent] and n is not None
+                  and aware(n.due_at) == lease + timedelta(seconds=R.NOTICE_AFTER)
+                  and n.payload["tickets"] == [sent, waits], (n and n.due_at, lease))
+            relay.send(claimed, lease, _Counter())
+            clear()
+            t1, t2 = _tickets(engine, "ta", 2, user="U003")
+            with engine.begin() as conn:            # t2 claimed alone: t1 not yet due
+                conn.execute(update(o).where(o.c.event_id == t1).values(
+                    due_at=utc() + timedelta(days=1)))
+            claimed, lease = relay.claim()
+            with engine.begin() as conn:
+                conn.execute(update(o).where(o.c.event_id == t1).values(due_at=R.NEVER))
+            keep, ER.CHUNK = ER.CHUNK, 1
+            try:
+                c.post("/v1/customers/U003/erase", headers=hs["ta"])
+            finally:
+                ER.CHUNK = keep
+            with engine.connect() as conn:
+                n = conn.execute(select(o).where(o.c.topic == R.NOTICE,
+                                                 o.c.user_id == "U003")).first()
+            check(f"[{kind}] …her tickets looked at a chunk at a time (CHUNK 1 here): the "
+                  f"lease in her second chunk counts as the first's would",
+                  [t_.event_id for t_ in claimed] == [t2] and n is not None
+                  and aware(n.due_at) == lease + timedelta(seconds=R.NOTICE_AFTER),
+                  (n and n.due_at, lease))
+            relay.send(claimed, lease, _Counter())
+            # Erased again -- something of hers written since, as a process
+            # before v91 can -- her new notice names her tickets, not the first
+            # notice.
+            clear()
+            with engine.begin() as conn:
+                conn.execute(update(S.customers).where(
+                    S.customers.c.tenant_id == "ta", S.customers.c.user_id == "U002")
+                    .values(write_seq=S.customers.c.write_seq + 1))
+            later_t = _tickets(engine, "ta", user="U002")[0]
+            again = c.post("/v1/customers/U002/erase", headers=hs["ta"])
+            with engine.connect() as conn:
+                notes = conn.execute(select(o).where(o.c.topic == R.NOTICE,
+                                                     o.c.user_id == "U002")
+                                     .order_by(o.c.event_id)).all()
+            check(f"[{kind}] …erased again (written since): a second notice, naming her "
+                  f"tickets -- not the first notice",
+                  again.json().get("world") is True and len(notes) == 2
+                  and notes[1].payload["tickets"] == [sent, waits, later_t],
+                  [n_.payload for n_ in notes])
+            relay.once()
+            # --- the helpdesk's counts; the listings ----------------------------
+            clear()
+            f1 = _tickets(engine, "ta")[0]
+            f2 = _tickets(engine, "tb")[0]
+            w = _tickets(engine, "ta")[0]
+            f3 = _tickets(engine, "ta")[0]
+            with engine.begin() as conn:
+                conn.execute(update(o).where(o.c.event_id.in_([f1, f2, f3])).values(
+                    failed_at=utc(), attempts=3))
+            view = c.get("/v1/admin/tenants/ta/helpdesk", headers=OP).json()
+            c.post("/v1/admin/outbox/ack", headers=OP, json={"event_ids": [f3]})
+            failed = [e_["event_id"] for e_ in c.get("/v1/admin/outbox?failed=true",
+                                                     headers=OP).json()]
+            c.delete("/v1/admin/tenants/ta/helpdesk", headers=OP)
+            polled = [e_["event_id"] for e_ in c.get("/v1/admin/outbox", headers=OP).json()]
+            check(f"[{kind}] a helpdesk's counts its own: one waiting, two given up on "
+                  f"(another tenant's not); given up on and acknowledged, not listed as given "
+                  f"up on; its helpdesk removed, one given up on not listed for a poller -- "
+                  f"the waiting one is",
+                  (view["waiting"], view["failed"]) == (1, 2) and failed == [f1, f2]
+                  and f1 not in polled and w in polled,
+                  (view, failed, polled))
+            c.put("/v1/admin/tenants/ta/helpdesk", headers=OP, json={"url": desk.url})
+            clear()
+        # --- the relay stopped with its process -------------------------------
+        live = make_app(engine, url, relay_secret=secret, relay_seconds=0.2)
+        with client(live):
+            during = [t_ for t_ in threading.enumerate() if t_.name == "pasar-relay"]
+        time.sleep(0.5)
+        after = [t_ for t_ in threading.enumerate() if t_.name == "pasar-relay"
+                 and t_.is_alive()]
+        check(f"[{kind}] the process's relay stopped as it stops", len(during) == 1
+              and not after, (len(during), len(after)))
+    finally:
+        desk.close()
+        engine.dispose()
+
+
+def test_guard_gaps():
+    """v92's guard, by v93's mutation review: a body of exactly the cap is
+    taken, a cap of 0 takes any, a key with a space more is the key, a body
+    refused as it streams is counted, and a revoked key a process has served
+    stops being taken when its cache's look ends."""
+    print("v92's guard, its gaps")
+    import re as _re
+    from pasarbench.service.auth import KeyCache, create_key, revoke_key
+    from pasarbench.service.config import MAX_BODY_BYTES
+    engine, url = database("sqlite", "guard-gaps")
+    try:
+        app = make_app(engine, url, max_body_bytes=64)
+        with client(app) as c:
+            h = tenant(c, "acme")
+            hj = {**h, "Content-Type": "application/json"}
+            exact = b'{"user_id": "U001", "x": "' + b"a" * (64 - 28) + b'"}'
+            at_cap = c.post("/v1/conversations", headers=hj, content=exact)
+            spaced = c.post("/v1/conversations", headers={
+                **h, "Authorization": "Bearer  " + h["Authorization"][7:]},
+                json={"user_id": "U001"})
+
+            def counted():
+                m_ = _re.search(r'pasar_rejections_total\{reason="payload_too_large"\} ([0-9.]+)',
+                                c.get("/metrics").text)
+                return float(m_.group(1)) if m_ else 0.0
+            n0 = counted()
+            streamed = c.post("/v1/conversations", headers=hj,
+                              content=iter([b'{"user_id": "U001", "x": "', b"a" * 100, b'"}']))
+            n1 = counted()
+        off = make_app(engine, url, max_body_bytes=0)
+        with client(off) as c2:
+            uncapped = c2.post("/v1/conversations", headers=hj, content=b'{"user_id": "U001", '
+                               b'"x": "' + b"a" * MAX_BODY_BYTES + b'"}')
+        check("v92's cap: a body of exactly PASAR_MAX_BODY_BYTES taken; with 0, any body; a "
+              "key after two spaces the key; a body past the cap as it streams (no "
+              "Content-Length) refused 413 and counted",
+              len(exact) == 64 and at_cap.status_code == 201 and uncapped.status_code == 201
+              and spaced.status_code == 201 and streamed.status_code == 413
+              and n1 == n0 + 1,
+              (at_cap.status_code, uncapped.status_code, spaced.status_code,
+               streamed.status_code, n0, n1))
+        kid, key = create_key(engine, "acme")
+        kc = KeyCache(engine, ttl=0.2)
+        first = kc.lookup(key)
+        revoke_key(engine, kid)
+        time.sleep(0.3)
+        check("a key revoked after a process served it: its cache's look (peek, the guard's "
+              "first) stops taking it when its time is up",
+              first is not None and kc.peek(key) == (False, None) and kc.lookup(key) is None,
+              kc.peek(key))
+    finally:
+        engine.dispose()
+
+
+def test_relay_schema(kind: str = "sqlite"):
+    """v93's mutation review: migration 0007 builds what schema.py declares --
+    each index's predicate, the due time's default -- and runs again."""
+    print(f"migration 0007, as schema.py has it [{kind}]")
+    from alembic import command
+    from sqlalchemy import create_engine, text
+    from pasarbench.service.__main__ import alembic_config
+    if kind == "sqlite":
+        cfg = alembic_config(sqlite_url("relay-rerun"))
+        command.upgrade(cfg, "head")
+        command.stamp(cfg, "0006")
+        try:
+            command.upgrade(cfg, "head")
+            rerun = None
+        except Exception as e:  # noqa: BLE001
+            rerun = f"{type(e).__name__}: {e}"[:150]
+        check("[sqlite] 0007 run again over itself (its indexes there) finishes", rerun is None,
+              rerun)
+        return
+    q = text("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'outbox' "
+             "AND indexname IN ('ix_outbox_due', 'ix_outbox_failed') ORDER BY 1")
+    dq = text("SELECT column_default FROM information_schema.columns WHERE table_name = "
+              "'outbox' AND column_name = 'due_at'")
+    when = text("SELECT due_at FROM outbox ORDER BY event_id LIMIT 1")
+    ins = text("INSERT INTO tenants (tenant_id, name, world, world_digest) VALUES "
+               "('s7', 'S', 'demo', '0000000000000000'); INSERT INTO outbox (tenant_id, topic, "
+               "payload) VALUES ('s7', 'escalation.created', '{}')")
+    engine, url = database("postgres", "")
+    with engine.begin() as conn:
+        made = conn.execute(q).all(), conn.execute(dq).scalar()
+        conn.execute(ins)
+        made_when = conn.execute(when).scalar()
+    engine.dispose()
+    wipe_postgres()
+    command.upgrade(alembic_config(PG), "head")
+    e2 = create_engine(PG)
+    with e2.begin() as conn:
+        migrated = conn.execute(q).all(), conn.execute(dq).scalar()
+        conn.execute(ins)
+        migrated_when = conn.execute(when).scalar()
+    e2.dispose()
+    check("[postgres] 0007's indexes as schema.py declares them, predicates and all; a "
+          "ticket's due time by default 1970 in UTC, from either",
+          made[0] == migrated[0] and len(made[0]) == 2 and made_when == migrated_when
+          and made_when.year == 1970 and made_when.utcoffset() is not None
+          and made_when.astimezone(timezone_utc()).hour == 0,
+          (made, migrated, made_when, migrated_when))
+
+
+def timezone_utc():
+    from datetime import timezone
+    return timezone.utc
+
+
+def test_relay_rules():
+    """v93: what a relay computes alone -- its waits, a Retry-After, a URL as
+    it is shown again; and the command line."""
+    print("an outbox relay's rules")
+    import contextlib
+    import io
+    from pasarbench.service import relay as R
+    from pasarbench.service.__main__ import main as cli
+    mid = [R.backoff(1, rand=lambda: x) for x in (0.0, 1.0)]
+    late = [R.backoff(12, rand=lambda: x) for x in (0.0, 1.0)]
+    total = [sum(R.backoff(a, rand=lambda: x) for a in range(1, 24)) for x in (0.0, 1.0)]
+    check("a ticket's waits: 5-10 s after its first attempt, doubling, an hour at most; "
+          "PASAR_RELAY_ATTEMPTS' 24 attempts wait 7.7 to 15.4 hours in all",
+          mid == [5.0, 10.0] and late == [1800.0, 3600.0]
+          and [round(t_ / 3600, 1) for t_ in total] == [7.7, 15.4], (mid, late, total))
+    check("a Retry-After waited for when longer than the wait, an hour at most; read as "
+          "seconds or as an HTTP date, and one that is neither ignored",
+          R.backoff(1, 120, rand=lambda: 1.0) == 120 and R.backoff(1, 7200) == 3600
+          and R.backoff(3, 1.0, rand=lambda: 1.0) == 40
+          and R.retry_after("120") == 120.0 and R.retry_after("soon") is None
+          and R.retry_after(None) is None
+          and 50 < R.retry_after(_http_date(60)) <= 60)
+    odd = {v: R.retry_after(v) for v in ("\u00b2", "\u2460", "\u0663\u0660",
+                                          "Mon, 01 Jan 2026 00:00:00 +99999999999999999999",
+                                          "Mon, 99 Jan 99999 00:00:00 GMT")}
+    check("…one that only looks like a number (², ①, Arabic-Indic digits) or a date past any "
+          "year: ignored, not raised",
+          set(odd.values()) == {None}, odd)
+    check("a helpdesk's URL shown again as its origin: no user, password, path or query",
+          R.shown("https://u:p@desk.example:8443/hooks/abc?token=t") ==
+          "https://desk.example:8443/..." and R.shown("http://desk.example") ==
+          "http://desk.example/" and R.shown("http://[::1]:9/x") == "http://[::1]:9/..."
+          and R.shown("https://d.example/?token=T0K") == "https://d.example/...",
+          R.shown("https://d.example/?token=T0K"))
+    from pasarbench.service import tokens as TK
+    base = ("s" * 40, "hd_000000000000", "acme", "salt")
+    k_ = R.derive(*base)
+    others = [R.derive("t" * 40, *base[1:]), R.derive(base[0], "hd_000000000001", *base[2:]),
+              R.derive(*base[:2], "beta", base[3]), R.derive(*base[:3], "salt2")]
+    check("a helpdesk's key: the same from the same secret and row -- a known answer, so that "
+          "a key shown once stays the key -- and another from another secret, key id, tenant "
+          "or salt, and not a token key's from the same",
+          k_ == "phk_BjN1v8nHw_vIohaAPn2JN6dRINCbNL_-ZEiNbUp2ihM"
+          and len({k_[4:], *(x_[4:] for x_ in others)}) == 5
+          and TK.derive(*base)[4:] != k_[4:], (k_, [x_[:12] for x_ in others]))
+    sig_ = R.signature("phk_k", "hd_x", b"{}", 1_765_000_000)
+    check("a signature: a known answer; taken up to five minutes either side of its "
+          "timestamp, and not a second past either",
+          sig_ == "k=hd_x,t=1765000000,v1=2a5a091fcb57d4dd587a542e6f1294c08190a1508dc7693decd"
+                  "29cc205736e34"
+          and R.verify("phk_k", sig_, b"{}", now=1_765_000_300)
+          and R.verify("phk_k", sig_, b"{}", now=1_764_999_700)
+          and not R.verify("phk_k", sig_, b"{}", now=1_765_000_301)
+          and not R.verify("phk_k", sig_, b"{}", now=1_764_999_699), sig_)
+    from pasarbench.service.config import Settings
+    hidden = "relay-hidden-" + "h" * 32
+    st = Settings(relay_secret=hidden)
+    bad_, good_ = [], []
+    for kw in ({"relay_secret": "x" * 31}, {"relay_timeout": 0}, {"relay_timeout": 0.09},
+               {"relay_timeout": 301}, {"relay_seconds": 0.05}, {"relay_attempts": 0},
+               {"relay_attempts": 1001}):
+        try:
+            Settings(**kw).validate()
+            bad_.append(kw)
+        except ValueError:
+            pass
+    for kw in ({"relay_secret": "x" * 32}, {"relay_timeout": 0.1}, {"relay_timeout": 300},
+               {"relay_seconds": 0}, {"relay_seconds": 0.1}, {"relay_attempts": 1},
+               {"relay_attempts": 1000}):
+        try:
+            Settings(**kw).validate()
+        except ValueError:
+            good_.append(kw)
+    keep_ = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("PASAR_RELAY")}
+    try:
+        from_env = Settings.from_env()
+    finally:
+        os.environ.update(keep_)
+    check("the relay's settings: PASAR_RELAY_SECRET in neither the settings' repr nor what "
+          "GET /v1/admin/settings shows; each bound refused past it and taken at it; the "
+          "environment's defaults the settings' own",
+          hidden not in repr(st) and hidden not in str(st.public()) and not bad_ and not good_
+          and (from_env.relay_seconds, from_env.relay_timeout, from_env.relay_attempts)
+          == (Settings().relay_seconds, Settings().relay_timeout, Settings().relay_attempts),
+          (bad_, good_))
+    engine, url = database("sqlite", "relay-cli")
+    out = io.StringIO()
+    env = {"PASAR_DATABASE_URL": url, "PASAR_RELAY_SECRET": "c" * 40}
+    keep = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            made = cli(["create-tenant", "cli-t", "--name", "T"])
+            set_ = cli(["helpdesk", "cli-t", "--url", "https://desk.example/hooks/SECRETPATH"])
+            shown_ = cli(["helpdesk", "cli-t"])
+            sent = cli(["relay"])
+            both = cli(["helpdesk", "cli-t", "--url", "https://desk.example/h", "--remove"])
+            gone = cli(["helpdesk", "cli-t", "--remove"])
+            gone_again = cli(["helpdesk", "cli-t", "--remove"])
+            missing = cli(["helpdesk", "cli-t"])
+        os.environ.pop("PASAR_RELAY_SECRET")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(err), contextlib.redirect_stderr(err):
+            dark = cli(["relay"])
+    finally:
+        for k, v in keep.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        engine.dispose()
+    text_ = out.getvalue()
+    check("the command line: a helpdesk set (its key printed once, its URL never whole), "
+          "shown and removed -- --url and --remove together refused, a removal of none exit "
+          "2; `relay` sends what is due, and with no PASAR_RELAY_SECRET refuses",
+          (made, set_, shown_, sent, both, gone, gone_again, missing, dark)
+          == (0, 0, 0, 0, 2, 0, 2, 2, 2)
+          and "phk_" in text_ and "https://desk.example/..." in text_
+          and "SECRETPATH" not in text_ and '"waiting": 0' in text_
+          and "PASAR_RELAY_SECRET" in err.getvalue(), text_[-600:])
+
+
+def _http_date(seconds: float) -> str:
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+    return format_datetime(datetime.now(timezone.utc) + timedelta(seconds=seconds),
+                           usegmt=True)
+
+
+def utc():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
+def test_relay_plans():
+    """v93: a relay's claim, on a tenant among others: by its index, the
+    tickets of a tenant with no helpdesk never read."""
+    print("an outbox relay's plans [postgres]")
+    import re as _re
+    from psycopg import sql as psql
+    from sqlalchemy import event, text
+    from pasarbench.service import relay as R
+    engine, url = database("postgres", "relay-plans")
+    app = make_app(engine, url, relay_secret="p" * 40)
+    with client(app) as c:
+        for t_ in ("acme", "beta", "zeta"):
+            tenant(c, t_)
+        for t_ in ("acme", "zeta"):
+            c.put(f"/v1/admin/tenants/{t_}/helpdesk", headers=OP,
+                  json={"url": "http://127.0.0.1:1/x"})
+    with engine.begin() as conn:
+        # beta, no helpdesk: 50,000 waiting; acme 20 due and 2,000 not yet;
+        # zeta 3,000 delivered.
+        conn.execute(text(
+            "INSERT INTO outbox (tenant_id, user_id, topic, payload, due_at, delivered_at) "
+            "SELECT t, 'U001', 'escalation.created', '{}'::jsonb, d, v FROM ("
+            " SELECT 'beta' t, TIMESTAMPTZ '1970-01-01' d, NULL::timestamptz v "
+            "   FROM generate_series(1, 50000)"
+            " UNION ALL SELECT 'acme', TIMESTAMPTZ '1970-01-01', NULL FROM generate_series(1, 20)"
+            " UNION ALL SELECT 'acme', now() + interval '1 hour', NULL "
+            "   FROM generate_series(1, 2000)"
+            " UNION ALL SELECT 'zeta', TIMESTAMPTZ '1970-01-01', now() "
+            "   FROM generate_series(1, 3000)) s"))
+        conn.execute(text("ANALYZE outbox"))
+    placeholder = _re.compile(r"%\((\w+)\)s(::[A-Z][A-Z ]*(?:\(\d+\))?)?")
+
+    def nodes(plan):
+        yield plan
+        for p_ in plan.get("Plans", ()):
+            yield from nodes(p_)
+
+    def plans(stmt, params):
+        seen: list = []
+        with engine.connect() as conn:
+            def grab(conn_, cursor, statement, parameters, context, executemany):
+                seen.append((statement, parameters))
+            event.listen(conn, "before_cursor_execute", grab)
+            tx = conn.begin()
+            try:
+                conn.execute(stmt, params)
+            finally:
+                tx.rollback()
+                event.remove(conn, "before_cursor_execute", grab)
+        sql_, values = seen[-1]
+        raw = engine.raw_connection()
+        try:
+            dbapi = raw.driver_connection
+            cur = dbapi.cursor()
+            cur.execute("BEGIN")
+            cur.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql_, values)
+            custom = cur.fetchone()[0][0]["Plan"]
+            names: list[str] = []
+
+            def sub(m):
+                if m.group(1) not in names:
+                    names.append(m.group(1))
+                return f"${names.index(m.group(1)) + 1}{m.group(2) or ''}"
+            cur.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+            cur.execute("PREPARE r_plan AS " + placeholder.sub(sub, sql_))
+            literals = [psql.Literal(values[n_]).as_string(dbapi) for n_ in names]
+            cur.execute("EXPLAIN (FORMAT JSON) EXECUTE r_plan"
+                        + (f"({', '.join(literals)})" if literals else ""))
+            generic = cur.fetchone()[0][0]["Plan"]
+            cur.execute("DEALLOCATE r_plan")
+            cur.execute("ROLLBACK")
+        finally:
+            raw.close()
+        return custom, generic
+
+    now = utc()
+    claim = {"now": now, "after": "", "per": R.PER_TENANT, "batch": R.BATCH}
+    custom, generic = plans(R._Q_CHOOSE_PG, claim)
+    read = {which: (sorted({n_.get("Index Name") for n_ in nodes(p_) if n_.get("Index Name")}),
+                    sorted({n_["Relation Name"] for n_ in nodes(p_) if n_["Node Type"] in
+                            ("Seq Scan", "Bitmap Heap Scan") and n_.get("Relation Name")
+                            and n_["Relation Name"] == "outbox"}))
+            for which, p_ in (("custom", custom), ("generic", generic))}
+    blocks = custom.get("Shared Hit Blocks", 0) + custom.get("Shared Read Blocks", 0)
+    check(f"[postgres] a relay's claim, among 55,020 tickets -- 50,000 waiting for a tenant "
+          f"with no helpdesk, 2,000 not yet due, 3,000 delivered -- reads its tenants' due by "
+          f"their index, as sent and as a cached plan has it: {custom.get('Actual Rows')} rows "
+          f"(one tenant's {R.PER_TENANT}), {blocks} buffers",
+          all("ix_outbox_due" in ix and not scans for ix, scans in read.values())
+          and custom.get("Actual Rows") == R.PER_TENANT and blocks < 60, (read, blocks))
+    held, _ = plans(select_held(), {"ids": list(range(1, 200))})
+    check("[postgres] her erasure's look at the leases of her tickets: by their key",
+          "pk_outbox" in {n_.get("Index Name") for n_ in nodes(held)}, held.get("Node Type"))
+    engine.dispose()
+
+
+def select_held():
+    from pasarbench.service import erasure as ER
+    return ER._Q_HELD
+
+
+def test_largest_body():
+    """The review of v92 (v93): the cap on a request's body takes the largest
+    body the API itself takes -- a message of 8,000 characters each written
+    as JSON's two escapes, as Python's json.dumps writes an emoji: v92's
+    65,536 refused it 413."""
+    print("the largest body a request takes")
+    from pasarbench.service.config import MAX_BODY_BYTES
+    engine, url = database("sqlite", "largest")
+    app = make_app(engine, url, relay_secret="largest-" + "l" * 32)
+    with client(app) as c:
+        h = tenant(c, "acme")
+        cid = c.post("/v1/conversations", headers=h, json={"user_id": "U001"}).json()[
+            "conversation_id"]
+        hj = {**h, "Content-Type": "application/json"}
+        largest = json.dumps({"content": "\U0001F600" * 8000})
+        taken = c.post(f"/v1/conversations/{cid}/messages", headers=hj, content=largest)
+        over = c.post(f"/v1/conversations/{cid}/messages", headers=hj,
+                      content=b'{"content": "' + b"a" * MAX_BODY_BYTES + b'"}')
+        url_ = json.dumps({"url": "https://d.example/" + "\u00e9" * 1982})
+        longest = c.put("/v1/admin/tenants/acme/helpdesk", headers=OP,
+                        json={"url": "https://d.example/" + "a" * 1982})
+        longer = c.put("/v1/admin/tenants/acme/helpdesk", headers=OP,
+                       json={"url": "https://d.example/" + "a" * 1983})
+        helpdesk = c.put("/v1/admin/tenants/acme/helpdesk", headers={**OP, **{
+            "Content-Type": "application/json"}}, content=url_)
+    check(f"the largest message the API takes ({len(largest):,} bytes: 8,000 characters, "
+          f"each two escapes) is under PASAR_MAX_BODY_BYTES ({MAX_BODY_BYTES:,}) and answered; "
+          f"a body past it refused 413 -- and a helpdesk's longest URL (2,000 characters, "
+          f"each two escapes) set; one longer refused 422",
+          len(largest) == 96_015 and taken.status_code == 200 and over.status_code == 413
+          and len(url_) < MAX_BODY_BYTES and helpdesk.status_code == 200
+          and longest.status_code == 200 and longer.status_code == 422,
+          (len(largest), taken.status_code, over.status_code, helpdesk.status_code,
+           longest.status_code, longer.status_code))
+    engine.dispose()
+
+
 def test_postgres_api():
     """What only PostgreSQL could get wrong: answers replayed byte for byte
     (JSONB reorders keys), and days counted in UTC whatever the server's zone."""
@@ -10114,6 +11522,12 @@ def main() -> int:
         run(test_stream_reading)
         run(test_stream_frames)
         run(test_request_guard_and_coalesce)
+        run(test_largest_body)
+        run(test_relay, "sqlite")
+        run(test_relay_gaps, "sqlite")
+        run(test_relay_rules)
+        run(test_guard_gaps)
+        run(test_relay_schema, "sqlite")
         run(test_zero_usage_is_estimated)
         run(test_logs_hold_no_message)
         run(test_slices, "sqlite")
@@ -10145,6 +11559,10 @@ def main() -> int:
             run(test_erasing_a_world, "postgres")
             run(test_erasing_every_word, "postgres")
             run(test_erasure_plans)
+            run(test_relay, "postgres")
+            run(test_relay_gaps, "postgres")
+            run(test_relay_plans)
+            run(test_relay_schema, "postgres")
             run(test_parity, "postgres")
             run(test_episodes, "postgres")
         check(f"every slice and conversation the suite's turns used from what was kept, and "

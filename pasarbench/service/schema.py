@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from sqlalchemy import (DDL, JSON, BigInteger, Boolean, CheckConstraint, Column, DateTime,
                         Float, ForeignKeyConstraint, Index, Integer, MetaData, String, Table,
-                        Text, event, false, func)
+                        Text, event, false, func, text)
 from sqlalchemy.dialects.postgresql import JSONB
 
 # Stable constraint names, so a migration names what it creates the same way on
@@ -38,6 +38,11 @@ metadata = MetaData(naming_convention={
 
 # JSONB on PostgreSQL (indexable, compact), JSON text elsewhere.
 Json = JSON().with_variant(JSONB(), "postgresql")
+
+# An outbox ticket's due time until it is first tried (v93): long ago, a
+# constant -- a column added with it is a change to the catalog alone, on
+# SQLite and on PostgreSQL alike.
+NEVER_SENT = "1970-01-01 00:00:00"
 
 
 def _now():
@@ -676,10 +681,46 @@ outbox = Table(
     # The customer a ticket is about (v91): her world's erasure finds her
     # tickets by it, and replaces what they quote.
     Column("user_id", String(64)),
+    # Its delivery to the tenant's helpdesk (v93, relay.py): when it may be
+    # sent next -- NEVER_SENT until it is tried, the end of its lease while a
+    # relay sends it, its next attempt after one failed --, when it was given
+    # up on, and why the last attempt failed (a status or an exception's
+    # name, never what the helpdesk said).
+    Column("due_at", DateTime(timezone=True), nullable=False,
+           server_default=text(f"'{NEVER_SENT}'")),
+    Column("failed_at", DateTime(timezone=True)),
+    Column("last_error", String(200)),
     _tenant_fk("outbox"),
 )
 Index("ix_outbox_pending", outbox.c.delivered_at, outbox.c.event_id)
 Index("ix_outbox_tenant_user", outbox.c.tenant_id, outbox.c.user_id)
+# A tenant's tickets a relay may send, by when (v93): rows only while they
+# wait -- a relay's claim reads its due ones and none of another tenant's.
+_waiting = outbox.c.delivered_at.is_(None) & outbox.c.failed_at.is_(None)
+Index("ix_outbox_due", outbox.c.tenant_id, outbox.c.due_at, outbox.c.event_id,
+      postgresql_where=_waiting, sqlite_where=_waiting)
+# Those given up on (v93), which an operator lists and sends again.
+_given_up = outbox.c.delivered_at.is_(None) & outbox.c.failed_at.is_not(None)
+Index("ix_outbox_failed", outbox.c.tenant_id, outbox.c.event_id,
+      postgresql_where=_given_up, sqlite_where=_given_up)
+
+# Where a tenant's tickets are delivered (v93, relay.py): the operator sets
+# it. The key the deliveries are signed with is derived from
+# PASAR_RELAY_SECRET and this row (key_id, tenant, salt), as a token key is
+# (v88): the database holds no key.
+helpdesks = Table(
+    "helpdesks", metadata,
+    _tenant(),
+    Column("url", String(2000), nullable=False),
+    Column("key_id", String(32), nullable=False),
+    Column("salt", String(64), nullable=False),
+    _now(),
+    # Its sends that failed in a row, and until when none is sent it: a
+    # helpdesk that is down is tried once a wait, not once a ticket.
+    Column("failures", Integer, nullable=False, server_default="0"),
+    Column("paused_until", DateTime(timezone=True)),
+    _tenant_fk("helpdesks"),
+)
 
 # ---------------------------------------------------------------------------
 # What the processes of a deployment share (v82, limits.py). UNLOGGED on

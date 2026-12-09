@@ -3661,6 +3661,153 @@ the database's default.
   read a profile's fields where the tool nests them under `user`, and took
   `verify_identity`'s `ok` — the call worked — for whether it verified her.
 
+## 81. A cap that refused the API's own largest message
+
+**What happened.** v92 bounded a request's body before it is read (the
+roadmap's item 7): a guard in front of the API checks the caller from the
+headers, and refuses a body past `PASAR_MAX_BODY_BYTES` — by its
+Content-Length before a byte of it is read, or as it streams. Its setting's
+note said 65,536 bytes "fits a max-length 8,000-char UTF-8/escaped
+message". It did not: a message of 8,000 characters — the most the API
+takes — each an emoji, as Python's `json.dumps` writes it (two `\uXXXX`
+escapes a character), is 96,015 bytes, and was refused 413 before the API
+could say what it allows. One of 8,000 CJK characters, 48,015 bytes, was
+taken: the note had counted one escape a character. The version also came
+with no measurement and no documentation — the guard's claim, that a
+refusal costs what its headers cost, was not measured — and the lint's
+count went from 42 to 43 (`peft` imported in a test to see whether it is
+installed).
+
+The mutation review of v93, which took v92's guard too, found its checks
+let mutants pass that a change could have made real: a body of exactly the
+cap refused, a cap of 0 ("none") refusing every body, a body refused as it
+streams not counted, `Bearer` followed by two spaces refused, and the
+key cache's first look (`peek`, the guard's) taking a key after its time —
+a revoked key a process had served taken for as long as the process ran.
+
+**Fix.** The default is 131,072 bytes, and a test sends the largest
+message the API takes — 8,000 emoji as `json.dumps` writes them — and
+wants it answered, and one byte past the cap refused 413. The test imports
+`peft` no more: it asks whether it is there (`importlib.util.find_spec`).
+The guard is measured (SERVICE.md, "A body bounded before it is read
+(v92)"): 19 MiB with no key, a wrong key, or its key and a body past the
+cap, refused in under a millisecond with none of it read, where v91 read
+all of it in 20–25 ms. Each of the mutants above has a check now that
+fails with it.
+
+**Lesson.** A bound's note said what it fits and nobody counted: the API's
+own longest message, in the encoding its most common client writes, is the
+first body to send through a body's cap. And a version is not done until it
+is measured and written down; one that is merged without either is
+measured and written down by the next.
+
+## 82. A helpdesk that could stop everyone's tickets
+
+**What happened.** v93 delivers the outbox's tickets: each process's relay
+claims a batch of up to ten (five of a tenant at most, tenants in turn),
+sends them one after another and writes what became of each. Its tests
+passed on both databases. Three reviews tried to break it.
+
+The security and correctness reviews each found, on their own, the same
+first defect: a helpdesk's `Retry-After: ²` passes `str.isdigit()` — a
+superscript two is a digit to Python — and `float()` then raises; so does
+an HTTP date whose zone overflows. The exception left the send, the batch
+and the relay's round: the ticket's outcome was never written (never given
+up on, its attempts past the limit), the rest of the batch was neither sent
+nor put back, and the rotation, which starts after the last tenant served,
+put the bad tenant first again — every round. A tenant whose tickets shared
+its batches was sent nothing: in 25 s of the relay's own thread, a working
+helpdesk got none of three tickets. An operator could do the same by
+mistake: a helpdesk at port 99999 was taken, and its send raised.
+
+Then:
+
+- **Her words sent after her erasure answered.** A claim read its tickets'
+  payloads once and sent them one after another for up to 110 s: an erasure
+  that committed during the first send rewrote the rest, and the relay sent
+  them as it had read them — her address, after the 200.
+- **A helpdesk that was down was sent everything.** Each ticket waited its
+  own retries; the helpdesk none. A helpdesk answering 503 with
+  `Retry-After: 60` and 2,000 tickets waiting was sent 400 requests, 80 a
+  second, by one process; a helpdesk that hung took a bound from every
+  tenant sharing its batches (200 tickets in 6 s alone, 55 beside it).
+- **A send that outlived its lease.** The lease was taken from a clock read
+  before the claim's connection was had: a claim that waited 3 s for it
+  sent half its batch after the lease had ended, while a second relay
+  claimed and sent the same five.
+- **A blip of the database between a claim and its outcomes** left the
+  untried tickets' attempts counted: after three, a ticket was given up on
+  having been sent once.
+- **Her erasure and a put-back deadlocked**, the erasure rewriting her
+  tickets in the heap's order and a put-back locking them by id.
+- **Two operators setting one tenant's helpdesk at once**: 31 of 40 answered
+  500 on PostgreSQL (a duplicate key).
+- **A 2xx counted as a failure** when its body was slow: the status had
+  come, and the timeout during the body's read threw it away.
+- **0007's default due time** was written in the migrating session's zone:
+  `1970-01-01 00:00:00+07:30` on a server whose zone was not UTC.
+- **A refused URL quoted part of its host** (`xn--a.example`'s codec error),
+  and `Pasar-Event-Id`, which the docs said to drop repeats by, was not
+  signed; tickets went over `http://` to any host.
+
+The mutation review made 156 mutants; 60 passed every check. Nine make no
+difference a check could see (a comparison not in constant time, a filter
+another filter already makes). 51 were gaps: no test had three tenants due
+at once — two at five each fill a batch, so neither the rotation nor the
+cap was ever binding, and flipping either passed; any function at all
+passed as the key's derivation, the relay and the key shown being the same
+function; the notice's due time read with `min` for `max` passed, the test
+having one ticket of hers when it looked; the relay's secret could be shown
+by the settings' endpoint; two mutants hung the suite rather than failing
+it (a lease that did not move: `once()` claimed the same ticket forever).
+
+**Fix.** Each, with a check that fails with it put back:
+
+- `Retry-After` is ASCII digits or a date that parses; a send that raises
+  anything is a failed attempt named by its exception's type; a statement
+  that fails mid-batch puts the batch's untried tickets back, no attempt
+  counted; a port is 1 to 65535.
+- A ticket is read again just before it is sent, as it is then and only if
+  it is still this claim's: one her erasure rewrote is sent erased, one the
+  operator acknowledged or another relay claimed is not sent.
+- A helpdesk waits: its failures in a row and when it is next sent to are
+  its own (`helpdesks.failures`, `paused_until`), 10 s doubled each
+  failure, a longer Retry-After; a claim passes it by meanwhile, and the
+  rest of its batch is put back untried. The review's helpdesk answering
+  503 was sent one request in 5 s, where it was sent 400; the tenant beside
+  one that hangs had its 200 delivered in 6 s, where it had 55.
+- A send begins only two bounds or more before its lease ends, by the clock
+  that set the lease; the whole send — the name's lookup too — is bounded
+  by asyncio's `wait_for`. Her notice is due a minute after the lease of
+  any ticket of hers being sent, for clocks that differ.
+- Her erasure rewrites her tickets in id order, as a put-back locks them; a
+  put-back that deadlocks is run again.
+- A helpdesk is set with its tenant's row locked; a 2xx is its status; 0007
+  writes its default in UTC; a URL's parts are read where a failure is
+  caught, and a URL is https, or http to this host alone; receivers drop a
+  repeat by the body's `event_id`, which is signed.
+- A relay's round ends when a ticket it tried comes back in it, so that a
+  lease that does not move fails the suite instead of hanging it.
+
+The 51 gaps and the two mutants of the fixes the fixes' own checks let
+pass (a helpdesk's wait counted by the ticket's attempts, an outcome
+counted when its statement wrote nothing) each have a check now, run
+against its mutant on a copy: 53 of 53 fail.
+
+What was not fixed is documented as a bound (SERVICE.md, "An outbox relay
+(v93)"): the poller's listing reads every waiting ticket of the tenants
+with a helpdesk (11 ms and 2,126 buffers at 100,000 waiting); a claim's
+cost grows with the tenants that have one (PostgreSQL 1.05 ms at 1,000,
+4.5 ms at 5,000; SQLite 18 and 90 ms); a batch's sends are one after
+another; the clocks are the processes' own.
+
+**Lesson.** `str.isdigit()` is not "ASCII digits", and an exception the
+relay did not expect was the one that took the most down: the loop that
+serves every tenant has to survive any one of them. And a check of an
+order or a cap needs more than one batch's worth: two tenants at five
+each is exactly ten, and the rotation and the cap were never tested at
+all.
+
 ## What this list is for
 
 Two things.

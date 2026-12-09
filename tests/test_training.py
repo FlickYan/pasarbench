@@ -2875,12 +2875,15 @@ def test_v92_dapo_drgrpo_gigpo():
             for r in g_rows]))
 
     # 5. PyTorch DAPO Clip-Higher + Schulman K3 KL + end-to-end --kl-ref base
+    import importlib.util
     try:
-        import peft  # noqa: F401
         import torch
         from transformers import AutoModelForCausalLM
     except ImportError as e:
         skip("v92 DAPO/K3 torch checks", f"{e.name} not installed")
+        return
+    if importlib.util.find_spec("peft") is None:     # used by the trainer, not here
+        skip("v92 DAPO/K3 torch checks", "peft not installed")
         return
 
     from pasarbench.rl.grpo import grpo_loss

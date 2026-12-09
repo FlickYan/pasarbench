@@ -41,7 +41,11 @@ they read any:
     payments        the card's last four digits (none)
     refunds, returns, escalations, seller messages, credit grants, vouchers
                     the reason or message a tool wrote (ERASED)
-    the outbox      a ticket's reason, where it quotes one (ERASED)
+    the outbox      a ticket's reason, where it quotes one (ERASED); and a
+                    ticket written, `customer.erased`, naming every one of
+                    hers, for her tenant's helpdesk (v93, relay.py): due
+                    after any of hers a relay may be sending as she is
+                    erased, so that what was delivered before is followed
 
 Ids, amounts, statuses and dates stay: what was done. Her row's erased_at is
 set, and no conversation is opened for her after (409 customer-erased).
@@ -102,6 +106,7 @@ from . import errors as E
 from . import schema as S
 from . import store as _store
 from .config import RETENTION_MAX_DAYS
+from .relay import NOTICE, NOTICE_AFTER
 from .runtime import ERASED_EVENT, TOOL_NAMES, utcnow
 from .store import transaction, unavailable
 
@@ -270,15 +275,23 @@ _Q_ERASE_OF_ORDERS = (
 _Q_ERASE_OF_HERS = (_of_hers(S.store_credit_grants, reason=ERASED_TEXT),
                     _of_hers(S.vouchers, reason=ERASED_TEXT))
 _ob = S.outbox
-_Q_TICKETS = select(_ob.c.event_id, _ob.c.payload).where(_ob.c.tenant_id == bindparam("tenant"),
-                                                         _ob.c.user_id == bindparam("user"))
+_Q_TICKETS = select(_ob.c.event_id, _ob.c.topic, _ob.c.payload).where(
+    _ob.c.tenant_id == bindparam("tenant"), _ob.c.user_id == bindparam("user"))
 # The tenant's tickets that name no customer: a process before v91 writes
 # them after 0006 has run (a rolling upgrade). Hers among them are told by
 # their payload's user_id, and tagged as they are erased.
-_Q_TICKETS_UNNAMED = select(_ob.c.event_id, _ob.c.payload).where(
+_Q_TICKETS_UNNAMED = select(_ob.c.event_id, _ob.c.topic, _ob.c.payload).where(
     _ob.c.tenant_id == bindparam("tenant"), _ob.c.user_id.is_(None))
 _Q_TICKET = update(_ob).where(_ob.c.event_id == bindparam("e_id")).values(
     payload=bindparam("e_payload", type_=_ob.c.payload.type), user_id=bindparam("e_user"))
+# The latest a relay may still be sending one of these (v93): the due time of
+# each that waits -- a claimed one's is the end of its lease, which its send
+# ends within. Read after they are rewritten, her rows locked: a claim that
+# committed first is seen, and none can claim them until this commits.
+_Q_HELD = select(func.max(_ob.c.due_at)).where(
+    _ob.c.event_id.in_(bindparam("ids", expanding=True)), _ob.c.delivered_at.is_(None),
+    _ob.c.failed_at.is_(None))
+_Q_NOTICE = insert(_ob)
 # The customers with a write among these conversations' tool calls that her
 # snapshot does not cover -- none yet, or one before the state it made: only
 # they need one now. (Otherwise a sweep's every batch takes again the
@@ -376,16 +389,37 @@ def _erase_world(conn: Any, tenant_id: str, user_id: str, now: datetime) -> None
             conn.execute(q, {"tenant": tenant_id, "orders": orders[at:at + CHUNK]})
     for q in _Q_ERASE_OF_HERS:
         conn.execute(q, who)
-    tickets = conn.execute(_Q_TICKETS, who).all() + [
+    tickets = sorted(conn.execute(_Q_TICKETS, who).all() + [
         t for t in conn.execute(_Q_TICKETS_UNNAMED, who)
-        if isinstance(t.payload, dict) and t.payload.get("user_id") == user_id]
+        if isinstance(t.payload, dict) and t.payload.get("user_id") == user_id],
+        key=lambda t: t.event_id)       # rewritten in id order, as a relay locks them
     if tickets:
         conn.execute(_Q_TICKET, [
             {"e_id": t.event_id, "e_user": user_id,
              "e_payload": ({**t.payload, "reason": ERASED_TEXT}
                            if isinstance(t.payload, dict) and "reason" in t.payload
                            else t.payload)} for t in tickets])
+    _notice(conn, tenant_id, user_id, [t.event_id for t in tickets if t.topic != NOTICE], now)
     _snapshot(conn, tenant_id, user_id, "customer", now)
+
+
+def _notice(conn: Any, tenant_id: str, user_id: str, ids: list[int], now: datetime) -> None:
+    """Her tickets named in one of her tenant's (v93, relay.py), so that a
+    helpdesk that was sent one before -- or as she was erased -- erases what it
+    quoted: due no earlier than the end of the lease of any a relay may be
+    sending, and NOTICE_AFTER more (another process's clock). Ids only. None if
+    she has none."""
+    if not ids:
+        return
+    due = now
+    for at in range(0, len(ids), CHUNK):
+        held = conn.execute(_Q_HELD, {"ids": ids[at:at + CHUNK]}).scalar()
+        if held is not None:
+            held = held if held.tzinfo is not None else held.replace(tzinfo=timezone.utc)
+            due = max(due, held + timedelta(seconds=NOTICE_AFTER))
+    conn.execute(_Q_NOTICE, {"tenant_id": tenant_id, "user_id": user_id, "topic": NOTICE,
+                             "payload": {"user_id": user_id, "tickets": sorted(ids)},
+                             "created_at": now, "due_at": due})
 
 
 def _erase(conn: Any, tenant_id: str, closed: list[Any], why: str, now: datetime) -> list[str]:

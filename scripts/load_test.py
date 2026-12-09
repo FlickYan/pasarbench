@@ -494,6 +494,35 @@ def streamed_turn(c: Any, cid: str, text: str, t0: float,
     return out
 
 
+def helpdesk_standin(port: int, ms: float) -> None:
+    """A helpdesk of its own (--helpdesk): every ticket answered 204 after
+    `ms` milliseconds. A process of its own; it runs until it is killed."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"           # a connection kept, as a helpdesk's is
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if ms:
+                time.sleep(ms / 1000)
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv.daemon_threads = True
+    srv.serve_forever()
+
+
 def standin(port: int, first_ms: float, chunk_ms: float) -> None:
     """A provider of its own (--provider): OpenAI's chat completions, answered
     as the mock agent answers, the first chunk after `first_ms` and each next
@@ -636,6 +665,11 @@ def main() -> int:
                          "they can: KIND reads or turns (v90)")
     ap.add_argument("--relay", nargs=3, help=argparse.SUPPRESS)      # host port ms: the relay
     ap.add_argument("--standin", nargs=3, help=argparse.SUPPRESS)    # port first chunk
+    ap.add_argument("--helpdesk", type=float, metavar="MS",
+                    help="a stand-in helpdesk answering each ticket after MS ms: every "
+                         "tenant's set to it, the server's relay delivering (v93); reports "
+                         "each ticket's written-to-delivered delay")
+    ap.add_argument("--helpdesk-standin", nargs=2, help=argparse.SUPPRESS)   # port ms
     if "--relay" in sys.argv:
         host, port, ms = sys.argv[sys.argv.index("--relay") + 1:][:3]
         relay(host, int(port), float(ms))
@@ -643,6 +677,10 @@ def main() -> int:
     if "--standin" in sys.argv:
         port, first, every = sys.argv[sys.argv.index("--standin") + 1:][:3]
         standin(int(port), float(first), float(every))
+        return 0
+    if "--helpdesk-standin" in sys.argv:
+        port, ms = sys.argv[sys.argv.index("--helpdesk-standin") + 1:][:2]
+        helpdesk_standin(int(port), float(ms))
         return 0
     args = ap.parse_args()
 
@@ -681,6 +719,8 @@ def main() -> int:
         env.update(zip(names, args.customer_limits.split(",")))
     if args.customer_tokens or flood_n:
         env["PASAR_TOKEN_SECRET"] = secrets.token_urlsafe(36)      # the run's own
+    if args.helpdesk is not None and not env.get("PASAR_RELAY_SECRET"):
+        env["PASAR_RELAY_SECRET"] = secrets.token_urlsafe(36)      # the run's own
     py = sys.executable
     root = Path(args.root).resolve() if args.root else ROOT
     env["PYTHONPATH"] = os.pathsep.join([str(root), *filter(None, [env.get("PYTHONPATH")])])
@@ -711,6 +751,23 @@ def main() -> int:
         env.update(PASAR_MODELS_FILE=str(models), PASAR_MODELS="mock,standin",
                    PASAR_DEFAULT_MODEL="standin")
         free_price(args.database_url)
+    desk, desk_url = None, None
+    if args.helpdesk is not None:
+        hport = free_port()
+        desk = subprocess.Popen([py, __file__, "--helpdesk-standin", str(hport),
+                                 str(args.helpdesk)], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            try:
+                if httpx.get(f"http://127.0.0.1:{hport}/", timeout=1).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.1)
+        else:
+            desk.kill()
+            raise SystemExit("the stand-in helpdesk did not come up")
+        desk_url = f"http://127.0.0.1:{hport}/tickets"
     relayer, rtt, relayed = None, None, None
     if args.db_latency_ms > 0:
         from sqlalchemy.engine import make_url
@@ -761,6 +818,9 @@ def main() -> int:
                 signer = (k.json()["key_id"], k.json()["token_key"])
             tenants.append((f"load-{run_id}-{n}",
                             {"Authorization": f"Bearer {r.json()['api_key']}"}, signer))
+            if desk_url:
+                httpx.put(f"{base}/v1/admin/tenants/load-{run_id}-{n}/helpdesk", headers=op,
+                          json={"url": desk_url}, timeout=60).raise_for_status()
 
         seed = Database.fresh().tables
         people = [(u, d["verified_phone_last4"],
@@ -958,6 +1018,31 @@ def main() -> int:
                             "rest": round(machine_ms - server_ms - client_ms - relay_ms, 1)}
 
         engine = make_engine(args.database_url)
+        relayed_out = None
+        if desk_url:
+            # What the turns wrote, delivered: waited for, a minute at most.
+            from sqlalchemy import func as sfunc
+            ob, mine = S.outbox, [t[0] for t in tenants]
+            began = time.monotonic()
+            while time.monotonic() - began < 60:
+                with engine.connect() as conn:
+                    waiting = conn.execute(select(sfunc.count()).select_from(ob).where(
+                        ob.c.tenant_id.in_(mine), ob.c.delivered_at.is_(None),
+                        ob.c.failed_at.is_(None))).scalar_one()
+                if not waiting:
+                    break
+                time.sleep(0.2)
+            with engine.connect() as conn:
+                got = conn.execute(select(ob.c.created_at, ob.c.delivered_at, ob.c.attempts,
+                                          ob.c.failed_at).where(ob.c.tenant_id.in_(mine))).all()
+            delays = [(g.delivered_at - g.created_at).total_seconds() for g in got
+                      if g.delivered_at is not None]
+            relayed_out = {"tickets": len(got), "delivered": len(delays),
+                           "failed": sum(g.failed_at is not None for g in got),
+                           "waiting": waiting, "tried_again": sum(g.attempts > 1 for g in got),
+                           "drained_s": round(time.monotonic() - began, 1),
+                           "delay_ms": {f"p{p}": round(pct(delays, p) * 1000, 1)
+                                        for p in (50, 95, 99)} if delays else None}
         with engine.connect() as conn:
             rows = conn.execute(select(S.tool_calls.c.latency_ms, S.tool_calls.c.is_write,
                                        S.tool_calls.c.attempts)
@@ -1010,6 +1095,7 @@ def main() -> int:
                                     ({"why_not": why_not or why_after} if args.statements
                                      else None)),
             "db_round_trip": {**rtt, "during_run": sampled} if rtt else None,
+            "relay": relayed_out,
             "root": str(root),
         }
         print(json.dumps(out, indent=2))
@@ -1042,6 +1128,9 @@ def main() -> int:
         if provider is not None:
             provider.kill()
             provider.wait()
+        if desk is not None:
+            desk.kill()
+            desk.wait()
         if relayer is not None:
             relayer.kill()
             relayer.wait()

@@ -13,8 +13,9 @@ customers the agent.
                                                her world (v91)
     GET|PUT /v1/retention                      how long what customers said is kept (v89)
     GET  /v1/usage                             the ledger, by model, day or conversation
-    /v1/admin/...                              tenants, keys, replay, the outbox, a profile of
-                                               the process (operator token)
+    /v1/admin/...                              tenants, keys, replay, the outbox and where a
+                                               tenant's tickets are delivered (v93), a profile
+                                               of the process (operator token)
     GET  /healthz /readyz /metrics /docs /openapi.json
 
 Who calls: the tenant's API key (its backend: every customer's conversations),
@@ -59,6 +60,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import __version__
 from . import erasure
 from . import errors as E
+from . import relay as R
 from . import schema as S
 from .auth import Idempotency, KeyCache, create_key, request_hash, revoke_key
 from .config import RETENTION_MAX_DAYS, Settings, usd_to_picousd
@@ -347,6 +349,31 @@ class OutboxAck(BaseModel):
     event_ids: list[int] = Field(max_length=1000)
 
 
+class SetHelpdesk(BaseModel):
+    url: Text = Field(min_length=1, max_length=R.URL_LENGTH,
+                      description="where the tenant's tickets are POSTed: http:// or https://, "
+                      "a host; shown again as its origin alone")
+
+
+class HelpdeskSet(BaseModel):
+    tenant_id: str
+    url: str = Field(description="its origin: what the API shows of it again")
+    key_id: str
+    signing_key: str = Field(description="shown once, and kept nowhere: the helpdesk checks "
+                             "each delivery's Pasar-Signature with it (relay.verify)")
+
+
+class Helpdesk(BaseModel):
+    tenant_id: str
+    url: str = Field(description="its origin")
+    key_id: str
+    created_at: str | None
+    waiting: int = Field(description="its tickets not yet delivered, nor given up on")
+    failed: int = Field(description="its tickets given up on: POST /v1/admin/outbox/retry")
+    failures: int = Field(description="its sends that failed in a row")
+    paused_until: str | None = Field(description="none is sent it before then")
+
+
 ERRORS: dict[int | str, dict[str, Any]] = {
     code: {"model": Problem, "content": {PROBLEM: {}}}
     for code in (400, 401, 404, 409, 413, 422, 429, 503)}
@@ -360,7 +387,7 @@ class _BodyTooLarge(Exception):
 
 class RequestGuard:
     """Pre-authentication and request-body size cap before FastAPI reads or
-    parses the body (v92, docs/SERVICE.md Roadmap #8).
+    parses the body (v92; docs/SERVICE.md, "A body bounded before it is read").
 
     1. On /v1/* routes (except CORS OPTIONS preflight), checks Authorization
        before calling `receive()` so an unauthenticated megabyte payload is
@@ -616,9 +643,16 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             await anyio.to_thread.run_sync(deployment.start)
         sweeper = erasure.Sweeper(engine, settings, runtime.histories.erased, metrics).start() \
             if settings.retention_sweep_seconds > 0 else None
+        # Tickets to helpdesks (v93): every process relays, with the secret
+        # their keys are derived from.
+        relaying = R.Relay(engine, settings, metrics).start() \
+            if settings.relay_seconds > 0 and settings.relay_secret else None
+        app.state.relay = relaying
         lag = asyncio.get_running_loop().create_task(watch_loop(metrics))
         yield
         lag.cancel()
+        if relaying is not None:
+            await anyio.to_thread.run_sync(relaying.stop)
         if sweeper is not None:
             await anyio.to_thread.run_sync(sweeper.stop)
         # A streamed turn whose client has gone runs on as a task: finished
@@ -1369,15 +1403,67 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             raise
 
     @app.get("/v1/admin/outbox", tags=["admin"], dependencies=[Operator], responses=ERRORS)
-    def outbox(limit: Annotated[int, Query(ge=1, le=1000)] = 100) -> list[dict[str, Any]]:
-        """Events not yet delivered -- an escalation is a ticket for a human:
-        a relay reads them here and acknowledges each once delivered."""
-        o = S.outbox
+    def outbox(limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+               failed: bool = False) -> list[dict[str, Any]]:
+        """Tickets not yet delivered -- an escalation is a ticket for a human:
+        a poller reads them here and acknowledges each once delivered. A
+        tenant with a helpdesk has its tickets delivered by the service
+        (v93), and they are not listed. With `failed=true`: the tickets the
+        service gave up on, any tenant's, with how many attempts and why
+        the last failed."""
+        o, h = S.outbox, S.helpdesks
+        if failed:
+            q = select(o).where(o.c.delivered_at.is_(None), o.c.failed_at.is_not(None))
+        else:
+            q = select(o).where(o.c.delivered_at.is_(None), o.c.failed_at.is_(None),
+                                ~select(h.c.tenant_id).where(h.c.tenant_id == o.c.tenant_id)
+                                .exists())
         with engine.connect() as conn:
-            rows = conn.execute(select(o).where(o.c.delivered_at.is_(None))
-                                .order_by(o.c.event_id).limit(limit))
+            rows = conn.execute(q.order_by(o.c.event_id).limit(limit))
             return [{"event_id": r.event_id, "tenant_id": r.tenant_id, "topic": r.topic,
-                     "payload": r.payload, "created_at": iso(r.created_at)} for r in rows]
+                     "payload": r.payload, "created_at": iso(r.created_at),
+                     **({"attempts": r.attempts, "last_error": r.last_error,
+                         "failed_at": iso(r.failed_at)} if failed else {})} for r in rows]
+
+    @app.post("/v1/admin/outbox/retry", tags=["admin"], dependencies=[Operator],
+              responses=ERRORS)
+    def outbox_retry(body: OutboxAck) -> dict[str, int]:
+        """Tickets the service gave up on, sent again (v93): due now, each
+        with all its attempts again. Those not given up on are left."""
+        return {"requeued": R.send_again(engine, body.event_ids)}
+
+    @app.put("/v1/admin/tenants/{tenant_id}/helpdesk", response_model=HelpdeskSet,
+             tags=["admin"], dependencies=[Operator], responses=ERRORS)
+    def put_helpdesk(tenant_id: Annotated[str, Path(pattern=TENANT_ID)],
+                     body: SetHelpdesk) -> Any:
+        """Where the tenant's tickets are delivered from now (v93, relay.py),
+        and the key each delivery is signed with -- shown once; set again, a
+        new key. 409 while the deployment has no PASAR_RELAY_SECRET."""
+        if not settings.relay_secret:
+            raise E.Conflict("tickets are not relayed here: set PASAR_RELAY_SECRET, the "
+                             "same on every process of the deployment")
+        try:
+            key_id, key = R.set_helpdesk(engine, settings.relay_secret, tenant_id, body.url)
+        except ValueError as e:
+            raise E.BadRequest(str(e)) from None
+        return {"tenant_id": tenant_id, "url": R.shown(body.url), "key_id": key_id,
+                "signing_key": key}
+
+    @app.get("/v1/admin/tenants/{tenant_id}/helpdesk", response_model=Helpdesk,
+             tags=["admin"], dependencies=[Operator], responses=ERRORS)
+    def get_helpdesk(tenant_id: Annotated[str, Path(pattern=TENANT_ID)]) -> Any:
+        found = R.helpdesk(engine, tenant_id)
+        if found is None:
+            raise E.NotFound(f"tenant {tenant_id!r} has no helpdesk")
+        return found
+
+    @app.delete("/v1/admin/tenants/{tenant_id}/helpdesk", status_code=204, tags=["admin"],
+                dependencies=[Operator], responses=ERRORS)
+    def delete_helpdesk(tenant_id: Annotated[str, Path(pattern=TENANT_ID)]) -> Response:
+        """Its tickets wait for a poller again (GET /v1/admin/outbox)."""
+        if not R.remove_helpdesk(engine, tenant_id):
+            raise E.NotFound(f"tenant {tenant_id!r} has no helpdesk")
+        return Response(status_code=204)
 
     @app.post("/v1/admin/outbox/ack", tags=["admin"], dependencies=[Operator], responses=ERRORS)
     def outbox_ack(body: OutboxAck) -> dict[str, int]:

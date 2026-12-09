@@ -51,6 +51,16 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
   taken by id alone); `finish` (a sweep first finishes what one left);
   `world_snapshots` (`_snapshot_writers`), from which `replay.py` starts a
   customer; migration 0006 (and the digests of calls erased before it).
+- `pasarbench/service/relay.py` — the outbox relay (v93): a tenant's helpdesk
+  (`set_helpdesk`, its key derived from `PASAR_RELAY_SECRET` and the row,
+  none kept; `check_url`, `shown`), `signature`/`verify`, `backoff`,
+  `retry_after`; `Relay` (each process's thread: `claim` — chosen and locked
+  `SKIP LOCKED`, then leased —, `send`, `_one` — the ticket read again
+  (`_Q_NOW`), sent on the relay's own event loop under `wait_for`, its
+  outcome by rowcount, the helpdesk paused (`helpdesks.failures`,
+  `paused_until`) —, `_put_back`), `relay_once` (the CLI's); migration 0007.
+  `app.RequestGuard` (v92): the caller from the headers and the body's cap
+  before the body is read.
 - `pasarbench/service/limits.py` — the deployment's shared limits (v82) and a
   customer's own (v90): `customer_bucket`, `reserve` (a quarter of a tenant's
   burst its customers' tokens leave its key), `LocalRate`, `SharedRate`
@@ -64,10 +74,12 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
   for streamed turns on a stand-in provider, v87; `--customer-tokens`: each
   worker's turns on its customer's own token, v88; `--keys`: an
   Idempotency-Key on every turn, v89; `--flood THREADS,reads|turns`, `--rate`,
-  `--customer-limits`: one customer flooding beside the key's workers, v90).
+  `--customer-limits`: one customer flooding beside the key's workers, v90;
+  `--helpdesk MS`: the relay on, every tenant's helpdesk a stand-in answering
+  after MS ms, and the tickets' delivery reported, v93).
 - `docs/SERVICE.md` — the service's design, its measurements by version, and
   the roadmap ("Not built yet, in the order they matter").
-- `docs/WHAT_FAILED.md` — numbered entries (latest: #80) of what went wrong and
+- `docs/WHAT_FAILED.md` — numbered entries (latest: #82) of what went wrong and
   how it was found and fixed.
 - `README.md` — status table, one row per area, with each version's line.
 
@@ -75,9 +87,9 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
 
 ```bash
 bash run_tests.sh                       # everything, as CI runs it
-python -m tests.test_service            # service suite: 360 checks on SQLite
+python -m tests.test_service            # service suite: 427 checks on SQLite
 PASAR_TEST_POSTGRES_URL=postgresql+psycopg://USER@HOST:PORT/DB \
-  python -m tests.test_service          # + 290 on PostgreSQL (the DB is wiped)
+  python -m tests.test_service          # + 346 on PostgreSQL (the DB is wiped)
 python scripts/load_test.py --database-url postgresql+psycopg://... \
   --turns 400 --concurrency 1 --statements --json out.json
 ```
@@ -97,7 +109,7 @@ path is long (macOS caps a socket path at 103 bytes) and connect over
 40 statements a turn instead of 15) and `pg_stat_statements.track_utility = on`;
 `CREATE EXTENSION pg_stat_statements` in the database the load test uses. On
 macOS the suite skips the profiler's checks (no per-thread CPU clocks) and
-SQLite shows 360 passed and 3 skipped (v91); the load test reads the server's CPU with
+SQLite shows 427 passed and 3 skipped (v93); the load test reads the server's CPU with
 `ps` and the machine's with `host_statistics`. Numbers measured here are not
 comparable with the earlier 2-vCPU Linux ones: measure the previous version
 again beside the new one (`--root` on a `git archive` of its commit). A
@@ -127,7 +139,10 @@ the same machine, a set of runs may not.
    sleeps: stop a running review (TaskStop) before it does, and resume it.
    A mutant is run on a copy of the code, by a runner that imports the
    copy: v89's scratch `one.py` imports the repository whatever directory
-   it runs in, and every mutant passed until it was found (v90, #79).
+   it runs in, and every mutant passed until it was found (v90, #79). A
+   runner judges a mutant by the failed count alone, never by a word in
+   the output: v93's took "TIMEOUT" for its own timeout, and a check's
+   name says `PASAR_RELAY_TIMEOUT`.
 7. Document it: a `### <name> (vNN)` section in SERVICE.md's Measured part, the
    intro bullet, the test table, the roadmap; a WHAT_FAILED entry if anything
    failed; the README status row.
@@ -189,6 +204,20 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
 - A check of a `Retry-After` or of a wait gets a few seconds' margin: a wait
   shrinks a second for every second that passes, whatever the rate, and an
   exact value fails on a busy machine (#79).
+- A loop that serves every tenant survives any one of them: a send that
+  raises anything is that ticket's failure, and what the batch had not
+  tried is put back (#82: a helpdesk's `Retry-After: ²` stopped every
+  tenant's tickets). Digits a peer sends are `isascii() and isdigit()`;
+  `str.isdigit()` takes `²`.
+- What is sent is read just before it is sent, as it is then: a claim's
+  copy outlived her erasure (#82). An outcome written by a statement
+  gated on its claim counts only if the statement wrote (`rowcount`).
+- On SQLite a statement standing alone runs in `transaction(write=True)`:
+  the service's own BEGIN listener (`store.make_engine`) means an
+  AUTOCOMMIT connection's writes are never committed (v93).
+- A check of an order, a rotation or a cap has more than one batch's worth
+  to order: two tenants of five each fill a batch of ten exactly, and
+  v93's rotation and cap were never binding in any test (#82).
 - Docs are written in the project's plain, measured voice: numbers measured,
   never estimated; what it does not do is stated too.
 
@@ -203,7 +232,7 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   those.
 - Ask before pushing, deleting, or anything that can't be undone.
 
-## Where it stands (v91, delivered 2026-12-07)
+## Where it stands (v93, delivered 2026-12-09)
 
 - v84: one statement a step on PostgreSQL (30.8 statements a turn, from 60.7).
 - v85: fewer reads a turn: slice in one statement, a read tool call as its
@@ -310,20 +339,55 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   mutants, 19 gaps given checks), then a second review of the fixes (the
   take read every erasing row each batch, 97 s of 103; old digests; a
   list scan; the metric); WHAT_FAILED #80.
-- Tests: SQLite 360 passed, 3 skipped; with PostgreSQL 650 passed, 0
+- v92 (built outside these sessions, merged as PR 1 without review,
+  measurement or docs; reviewed, fixed, measured and documented in v93):
+  `app.RequestGuard` checks the caller from the headers before the body is
+  read and caps the body (`PASAR_MAX_BODY_BYTES`, 131,072 — v92's 65,536
+  refused the API's own longest message, 8,000 emoji as `json.dumps`
+  writes them, 96,015 bytes); `PASAR_STREAM_COALESCE_MS` (0: off) reads a
+  stream once an interval after its first text. 19 MiB with no key, a wrong
+  one or past the cap answered in under a millisecond, none read (v91 read
+  it all, 20–25 ms); a turn the same statements, CPU the same or +0.1 ms,
+  v92's median 3–8% under v91's in two sets (ranges overlapping in all
+  but one); 64 streams at 25 ms 115.8 turns/s where 99.1. The same commit
+  added an RL engine (`pasarbench/rl`, `scripts/train_*`), not reviewed
+  here. WHAT_FAILED #81.
+- v93: an outbox relay (`relay.py`, migration 0007). A tenant's helpdesk
+  (`PUT /v1/admin/tenants/{id}/helpdesk`, CLI `helpdesk`), https or
+  loopback, shown as its origin, its key derived from `PASAR_RELAY_SECRET`
+  and shown once; each process's relay (`PASAR_RELAY_SECONDS` 2; 0: CLI
+  `relay` from a scheduler) claims ten (five a tenant, tenants in turn,
+  `SKIP LOCKED`), leases them (11 bounds), sends each signed
+  (`Pasar-Signature`, HMAC over t and the body; receivers drop repeats by
+  the body's `event_id`), read again just before; retried 10 s doubled to
+  an hour, `PASAR_RELAY_ATTEMPTS` 24 then given up on, listed
+  (`?failed=true`) and sent again by `outbox/retry`; a helpdesk that fails
+  waits on its own (`failures`, `paused_until`); her erasure writes a
+  `customer.erased` notice due a minute past any lease of hers. Measured
+  beside v92 on the Mac: a turn unchanged (10.7 / 10.8 statements, CPU 2.3
+  / 3.2 ms at 1 / 16 clients); relay on: +0.2 / +0.1 ms a turn, 163,000
+  tickets each delivered once; one process 1,345–1,396 tickets/s to a
+  helpdesk at once, 38 to one 20 ms away (sends one at a time — the
+  roadmap's item 1), three processes three times as many; a claim 1.4 ms
+  among 1,000 helpdesk tenants, 5.0 among 5,000. Reviews: security (6),
+  correctness (12, 4 documented as bounds), mutation (156 mutants, 60
+  passed: 51 gaps all given checks, 9 equivalent; the fixes' 21 mutants,
+  2 more given checks); WHAT_FAILED #82.
+- Tests: SQLite 427 passed, 3 skipped; with PostgreSQL 773 passed, 0
   failed, 2 skipped (both for the platform); pyflakes 42 (as v89).
 - Decided by the user (v90): `cryptography` not added — tokens stay HS256
-  with derived keys; asymmetric keys are the roadmap's item 8.
+  with derived keys; asymmetric keys are the roadmap's item 7.
 
 ## Next
 
-v92 — **An outbox relay** (roadmap item 1): deliver tickets to a helpdesk
-with retries, rather than an endpoint a relay polls. Before starting,
-read the roadmap in `docs/SERVICE.md` again (it is the source of truth
-for the order), and v91's "What it does not do" (a process before v91
-during an upgrade; her closing one statement over all hers; another
-process's caches) and v90's (many accounts are many customers, turns not
-money — item 6, a body read before its caller is known — item 7). A
-ticket now names its customer (`outbox.user_id`), and her erasure
-rewrites a ticket's quoted reason: a relay must not deliver one after
-it is erased, or must say what it delivered before.
+v94 — **A relay that sends to several helpdesks at once** (roadmap item
+1): a process's relay sends a batch's tickets one after another, 38 a
+second to a helpdesk 20 ms away, and a helpdesk that hangs holds its
+batch's other tenants up for a bound. Each tenant's tickets in turn,
+tenants at once on the relay's event loop. Before starting, read the
+roadmap in `docs/SERVICE.md` again (it is the source of truth for the
+order), and v93's "What it does not do" (delivered at least once and not
+in order; each process's clock; the poller's listing reads the helpdesk
+tenants' tickets; a v92 process during an upgrade; the database failing
+mid-batch). What a relay's outcome writes must stay gated on its claim
+(`_mine`), and a ticket must still be read again just before its send.

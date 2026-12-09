@@ -124,6 +124,13 @@ def main(argv: list[str] | None = None) -> int:
                               "expired Idempotency-Keys")
     sub.add_parser("nodes", help="the processes serving on this database, which are counted, "
                                  "and the breakers open (v82)")
+    hd = sub.add_parser("helpdesk", help="where a tenant's tickets are delivered (v93): shown, "
+                                         "set (a new signing key, shown once) or removed")
+    hd.add_argument("tenant_id")
+    hd.add_argument("--url", help="http:// or https://; set from now")
+    hd.add_argument("--remove", action="store_true", help="its tickets wait for a poller again")
+    sub.add_parser("relay", help="send the tickets due to helpdesks now, once (v93): with "
+                                 "PASAR_RELAY_SECONDS=0, run it from a scheduler")
     pr = sub.add_parser("profile", help="what a profile (GET /v1/admin/profile) adds up to")
     pr.add_argument("files", nargs="+", help="profiles, as the endpoint answers them (JSON)")
     pr.add_argument("--turns", type=int, help="the turns served while it ran: CPU per turn")
@@ -298,6 +305,35 @@ def main(argv: list[str] | None = None) -> int:
                 erased = sweep(engine, settings.retention_days)
             print(f"{erased} conversations erased past their tenant's retention")
             print(f"{Idempotency(engine, settings.idempotency_hours).purge()} expired keys removed")
+        elif args.cmd == "helpdesk":
+            from . import relay as R
+            if args.url and args.remove:
+                print("error: --url or --remove, not both", file=sys.stderr)
+                return 2
+            if args.remove:
+                if not R.remove_helpdesk(engine, args.tenant_id):
+                    print(f"error: tenant {args.tenant_id!r} has no helpdesk", file=sys.stderr)
+                    return 2
+                print(f"{args.tenant_id}: no helpdesk -- its tickets wait for a poller")
+            elif args.url:
+                key_id, key = R.set_helpdesk(engine, settings.relay_secret, args.tenant_id,
+                                             args.url)
+                print(f"{args.tenant_id}: tickets to {R.shown(args.url)}, signed with key "
+                      f"{key_id} -- shown once, give it to the helpdesk:\n{key}")
+            else:
+                found = R.helpdesk(engine, args.tenant_id)
+                if found is None:
+                    print(f"error: tenant {args.tenant_id!r} has no helpdesk", file=sys.stderr)
+                    return 2
+                print(json.dumps(found, indent=2))
+        elif args.cmd == "relay":
+            from .relay import relay_once
+            if not settings.relay_secret:
+                print("error: tickets are not relayed here: set PASAR_RELAY_SECRET",
+                      file=sys.stderr)
+                return 2
+            done = relay_once(engine, settings)
+            print(json.dumps(dict(sorted(done.items()))))
         elif args.cmd == "nodes":
             from .limits import processes
             rows, opened = processes(engine)

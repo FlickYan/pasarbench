@@ -109,6 +109,23 @@ class Metrics:
         self.retention_sweeps = Counter("pasar_retention_sweeps_total",
                                         "Retention sweeps this process ran, by how they "
                                         "ended", ["outcome"], registry=r)
+        # Tickets delivered to helpdesks (v93, relay.py).
+        self.outbox_deliveries = Counter("pasar_outbox_deliveries_total",
+                                         "Tickets this process sent or put back, by what "
+                                         "became of them: delivered, retry, failed (given "
+                                         "up on), put_back (untried), gone (another's by "
+                                         "then: acknowledged, or claimed again)", ["outcome"],
+                                         registry=r)
+        self.outbox_send_seconds = Histogram("pasar_outbox_send_seconds",
+                                             "A ticket's send to its helpdesk, answered or not",
+                                             buckets=LATENCY, registry=r)
+        self.outbox_delay = Histogram("pasar_outbox_delay_seconds",
+                                      "A ticket's written to delivered, retries and all",
+                                      buckets=(0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900, 3600,
+                                               21600, 86400), registry=r)
+        self.relay_rounds = Counter("pasar_relay_rounds_total",
+                                    "Relay rounds this process ran, by how they ended",
+                                    ["outcome"], registry=r)
 
     # --- what the runtime reports -------------------------------------------
     def model_call(self, provider: str, model: str, seconds: float, prompt: int, cached: int,

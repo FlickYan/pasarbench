@@ -95,9 +95,20 @@ registry (models.py), each from its own provider's variables only.
                                   their tenant's period, and erases them (1 or more);
                                   0: never -- the `gc` command does it (and forgets
                                   expired Idempotency-Keys, which a sweep does not)
-    PASAR_MAX_BODY_BYTES          65536 (64 KiB): maximum HTTP request body size enforced
-                                  before FastAPI buffers or parses it (413 past it; 0: no
-                                  cap). Fits a max-length 8,000-char UTF-8/escaped message
+    PASAR_RELAY_SECRET            the deployment's secret helpdesks' signing keys are derived
+                                  from (v93, relay.py): 32 characters at least, the same on
+                                  every process; unset, no helpdesk is set and none relays
+    PASAR_RELAY_SECONDS           2: how often each process looks for tickets due to a
+                                  helpdesk, and sends them (0: never -- the `relay` command
+                                  does)
+    PASAR_RELAY_TIMEOUT           10: seconds a send to a helpdesk takes at most, all of it --
+                                  its name looked up, connecting, writing, its answer
+    PASAR_RELAY_ATTEMPTS          24: how many times a ticket is sent before it is given up
+                                  on -- the waits between them 7.7 to 15.4 hours in all
+    PASAR_MAX_BODY_BYTES          131072 (128 KiB): the most a request's body may be, refused
+                                  413 before it is read (v92; 0: no cap) -- the largest a
+                                  request the API takes can be: 8,000 characters each
+                                  written as JSON's two escapes (12 bytes), 96,015 bytes
     PASAR_STREAM_COALESCE_MS      0: milliseconds to coalesce provider SSE reads after the
                                   first text delta of a step (0: read every chunk at once;
                                   e.g. 25 cuts event-loop wakeups under high concurrency
@@ -115,6 +126,7 @@ from decimal import Decimal
 
 
 TOKEN_SECRET_MIN = 32
+MAX_BODY_BYTES = 131_072                   # PASAR_MAX_BODY_BYTES' default (v92, v93)
 
 
 def _env(name: str, default: str) -> str:
@@ -126,6 +138,12 @@ def check_token_secret(secret: str) -> None:
     """PASAR_TOKEN_SECRET, if set, is long enough to derive keys from (v88)."""
     if secret and len(secret) < TOKEN_SECRET_MIN:
         raise ValueError(f"PASAR_TOKEN_SECRET: {TOKEN_SECRET_MIN} characters at least")
+
+
+def check_relay_secret(secret: str) -> None:
+    """PASAR_RELAY_SECRET, if set, is long enough to derive keys from (v93)."""
+    if secret and len(secret) < TOKEN_SECRET_MIN:
+        raise ValueError(f"PASAR_RELAY_SECRET: {TOKEN_SECRET_MIN} characters at least")
 
 
 RETENTION_MAX_DAYS = 3650                  # ten years (v89)
@@ -192,7 +210,11 @@ class Settings:
     cors_origins: tuple[str, ...] = ()
     retention_days: int | None = None
     retention_sweep_seconds: float = 3600.0
-    max_body_bytes: int = 65_536
+    relay_secret: str = field(default="", repr=False)
+    relay_seconds: float = 2.0
+    relay_timeout: float = 10.0
+    relay_attempts: int = 24
+    max_body_bytes: int = MAX_BODY_BYTES
     stream_coalesce_ms: int = 0
     log_level: str = "INFO"
     extra: dict[str, str] = field(default_factory=dict)
@@ -245,7 +267,11 @@ class Settings:
                                if o.strip()),
             retention_days=retention_days(_env("PASAR_RETENTION_DAYS", "")),
             retention_sweep_seconds=float(_env("PASAR_RETENTION_SWEEP_SECONDS", "3600")),
-            max_body_bytes=int(_env("PASAR_MAX_BODY_BYTES", "65536")),
+            relay_secret=_env("PASAR_RELAY_SECRET", ""),
+            relay_seconds=float(_env("PASAR_RELAY_SECONDS", "2")),
+            relay_timeout=float(_env("PASAR_RELAY_TIMEOUT", "10")),
+            relay_attempts=int(_env("PASAR_RELAY_ATTEMPTS", "24")),
+            max_body_bytes=int(_env("PASAR_MAX_BODY_BYTES", str(MAX_BODY_BYTES))),
             stream_coalesce_ms=int(_env("PASAR_STREAM_COALESCE_MS", "0")),
             log_level=_env("PASAR_LOG_LEVEL", "INFO").upper(),
         )
@@ -296,6 +322,14 @@ class Settings:
                 1 <= self.customer_turns_burst <= self.customer_turns_hour)):
             raise ValueError("PASAR_CUSTOMER_TURNS_HOUR / PASAR_CUSTOMER_TURNS_BURST: turns an "
                              "hour (0: none), and a burst of 1 to as many")
+        check_relay_secret(self.relay_secret)
+        if not (self.relay_seconds == 0 or 0.1 <= self.relay_seconds < math.inf):
+            raise ValueError("PASAR_RELAY_SECONDS: seconds between a process's looks for "
+                             "tickets due, 0.1 or more (0: none)")
+        if not (math.isfinite(self.relay_timeout) and 0.1 <= self.relay_timeout <= 300):
+            raise ValueError("PASAR_RELAY_TIMEOUT: seconds, 0.1 to 300")
+        if not (1 <= self.relay_attempts <= 1000):
+            raise ValueError("PASAR_RELAY_ATTEMPTS: 1 to 1000")
         if not (0 <= self.stream_coalesce_ms <= 1000):
             raise ValueError("PASAR_STREAM_COALESCE_MS: whole milliseconds, 0 to 1000")
         for f in fields(self):
@@ -306,4 +340,4 @@ class Settings:
     def public(self) -> dict[str, object]:
         """What /v1/admin/settings may show: everything but the token."""
         return {f.name: getattr(self, f.name) for f in fields(self)
-                if f.name not in ("admin_token", "token_secret", "extra")}
+                if f.name not in ("admin_token", "token_secret", "relay_secret", "extra")}

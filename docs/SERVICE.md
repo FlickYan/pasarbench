@@ -138,6 +138,19 @@ What holds it together, and how each claim is checked:
   million messages, past a request's bound in v90, is erased with no
   transaction over 2.4 s. A turn costs the statements it did
   ([below](#erasing-a-customers-world-v91)).
+- **A refusal costs what its headers cost.** The caller is checked from a
+  request's headers before its body is read, and a body past 128 KiB is
+  refused by its length: 19 MiB with no key, a wrong one or past the cap,
+  read whole by v91 in 20–25 ms, is answered in under a millisecond, none
+  of it read (v92, [below](#a-body-bounded-before-it-is-read-v92)).
+- **A ticket reaches the helpdesk.** Each process's relay sends a tenant's
+  tickets to its helpdesk, signed, and tries again — 10 s doubled to an
+  hour, a helpdesk that fails waiting on its own — then gives up and lists
+  them; her erasure sends the helpdesk a notice naming hers, and a ticket
+  sent after it is sent erased. 163,000 tickets measured, each delivered
+  once; a turn costs the statements it did; one process sends one ticket at
+  a time, 38 a second to a helpdesk 20 ms away
+  ([below](#an-outbox-relay-v93)).
 
 An independent review of the service before release reported thirteen defects
 — a model's bad arguments could crash a turn, a key could be freed after its
@@ -211,11 +224,22 @@ and the digests of calls erased before v91, which still did; a 200 with
 her text still there, behind a sweep's batch; her world erased once,
 though a process before v91 could write it again; tickets naming no one;
 and 19 mutants its checks let pass, each with a check now. Each is fixed
-and tested before release (#80).
+and tested before release (#80). v92 came without a review, a measurement
+or its documentation; v93's reviews took it with the relay, and found its
+cap refusing the API's own longest message — 8,000 emoji, 96,015 bytes —
+and checks a revoked key's expiry, a cap of none and a body refused as it
+streams could have been broken past (#81). In the relay they reproduced a
+helpdesk's `Retry-After: ²` that stopped every tenant's tickets behind it
+for good, her words sent after her erasure had answered, a helpdesk that
+was down sent 80 tickets a second, a send that outlived its lease and was
+sent again by another relay, an erasure and a put-back that deadlocked,
+and 51 gaps in its checks, the rotation and the cap among them, which no
+test had ever made binding; each is fixed or, where it is a bound,
+documented, and each gap has a check that fails with its mutant (#82).
 
 ```
 pip install -r requirements-service.txt      # the benchmark itself still needs nothing
-python -m tests.test_service                 # 360 checks on SQLite; PASAR_TEST_POSTGRES_URL, 290 more
+python -m tests.test_service                 # 427 checks on SQLite; PASAR_TEST_POSTGRES_URL, 346 more
 python scripts/service_sweep.py --self-test  # the real-model kit on a stand-in provider: no key
 ```
 
@@ -343,6 +367,24 @@ curl -s -X POST localhost:8000/v1/customers/U002/erase "${J[@]}"
 python -m pasarbench.service erase-customer acme U002      # the same, from the shell
 ```
 
+**Tickets to a helpdesk** (v93). A tenant's escalations are delivered to its
+helpdesk by every process's relay, signed with a key derived from the
+deployment's secret, the same on every process:
+
+```bash
+export PASAR_RELAY_SECRET=...       # 32 characters at least; in the environment, never a file
+python -m pasarbench.service helpdesk acme --url https://desk.example/hooks/pasar
+#   acme: tickets to https://desk.example/..., signed with key hd_3f2a... -- shown
+#   once, give it to the helpdesk:
+#   phk_...   (it checks Pasar-Signature: k=hd_3f2a...,t=...,v1=HMAC-SHA256 of t.body)
+python -m pasarbench.service helpdesk acme          # its failures, wait, waiting and failed
+curl -s "localhost:8000/v1/admin/outbox?failed=true" -H "Authorization: Bearer $OP"
+```
+
+A receiver verifies the signature over the body as it came
+(`pasarbench.service.relay.verify`), and drops a repeat by the body's
+`event_id`. A tenant with no helpdesk is polled, as before.
+
 ---
 
 ## How a turn runs
@@ -352,6 +394,8 @@ POST /v1/conversations/{id}/messages
   │  Bearer key ─▶ tenant           (SHA-256 lookup, cached 30 s)        401
   │     or her token ─▶ tenant, her (HS256; its key derived, cached 30 s:  401
   │        v88) — another customer's conversation not found               404
+  │     (both from the headers, before the body is read: v92)
+  │  the body: past PASAR_MAX_BODY_BYTES by its length, or as it comes    413
   │  token buckets: hers (v90), then the tenant's                         429 Retry-After
   │  Idempotency-Key: seen? ─▶ the stored answer, byte for byte           (replayed)
   ▼
@@ -585,9 +629,11 @@ table below); a tampered row found.
   either database — then down to nothing and up again.
 - **Audit, outbox, ledger.** `tool_calls` and `actions` (the benchmark's action
   log, line for line) record every call; `events` every step; `outbox` gets an
-  `escalation.created` ticket in the same transaction as the escalation (a relay
-  reads `GET /v1/admin/outbox` and acknowledges); `usage_ledger` one row per
-  model call.
+  `escalation.created` ticket in the same transaction as the escalation —
+  delivered by each process's relay to its tenant's helpdesk, signed and
+  tried again (v93, `relay.py`), or, for a tenant with none, read by a
+  poller of the operator's (`GET /v1/admin/outbox`) and acknowledged;
+  `usage_ledger` one row per model call.
 - **Retention and erasure** (v89, `erasure.py`): a conversation's text — its
   messages, events, tool calls' arguments and errors, the answers kept for
   retries — is erased when its storefront asks, or once its tenant's period
@@ -696,6 +742,8 @@ runs it:
 | retention and erasure (v89) | a conversation erased by the storefront's key — her token 403, another tenant's 404 — and every one of a customer's, all or none (409 while a turn holds one; 66,000 of them in one transaction, past PostgreSQL's 65,535 parameters a statement); what she said in none of its rows — messages, events, tool calls' and actions' arguments, errors and ids, a tool's name the model made up, the answers kept under its keys — nor in SQLite's file; the ledger, the opening's key and the world's rows kept; a turn whose lease expired, erased under it, writing nothing after, nor its key's answer, nor an answer owed while the database did not answer; an answer kept as the erasure runs waiting for it (PostgreSQL) and keeping nothing; a reader past every event told, on SQLite too; a conversation closed as it is erased closed once; the history cache keeping out what its process erased; replay leaving out a customer with an erased write and running the rest; a period set by the API, the tenant's creation and the CLI, within its bounds; a sweep a batch at a time from where the last ended, past a conversation a turn holds, checking its last turn again, run again on a deadlock, counted as each batch commits; the sweeper's first sweep within a minute, and its failures counted and survived; its plans by index on a tenant among others, custom and generic, the tenant's erased years left behind (20 rows in 4 buffers of 20,000) and a tenant with none past its period read in 2; 0005 run again after it was cut off, tagging the answers kept before it in a statement of its own, its indexes partial and built CONCURRENTLY; the settings and the CLI; on both databases. Of 103 mutants of the new code, 38 passed the first checks: 26 have a check now, one would need an erasure held between two statements, the rest make no difference a check can see; of 34 mutants of the reviews' fixes, 30 failed a check, three make no difference, one has a check now |
 | a customer's own limits (v90) | her bucket's names apart — by kind, tenant and customer, a digest past 128 characters of the pair and the boundary between them, every pair of ids of up to 64 characters within 128 —; the settings' bounds (NaN, infinity, a burst not refilled within an hour, more turns at once than an hour's) and their variables; on both databases and both kinds of limit, her bucket taken before the tenant's — her 3rd request refused for her (`scope: customer`), told her rate's wait, taking nothing of the tenant's — and refilled as far as its time moved back, a time ahead waited out; the tenant's bucket keeping a quarter of its burst for its key — customers' tokens 6 of 8, the key the other 2, a token told the storefront's wait and not its rate, the key's refusal remembered told to a token with its reserve's refill (3,000 s, not 1,000) — and a burst of 0 refusing tokens too; her turns, 2 at once, the 3rd 429 told a minute, its lease given back and the key's turn run in it at once, asked again refused with no statement, streamed refused before its stream; a turn on a closed conversation or whose model was withdrawn not counted — given back with the lease on PostgreSQL, one turn and not two —; another customer's turns her own, the key's held to none; her rate or turns at 0, none; on PostgreSQL her turn in her lease's statement, a token's turn as many statements as the key's, two servers sharing her buckets, the read of her wait failing (429, the lease given back, counted), `rate_limits` renamed away (her turns served, counted in the process), a lease statement past its timeout not run again without her bucket; the heartbeat forgetting her buckets an hour unwritten and no sooner; a process's buckets forgotten once refilled, looked over once each time they double. Of 114 mutants of the new code, 40 passed the first checks: 37 are caught now, three make no difference a check could see; each fix's defect put back fails its check |
 | erasing a customer's world (v91) | her world's words replaced and nothing of another's — her name, email, phone and the digits she verifies with, her addresses and card digits, the reasons of her refunds, returns, escalations, seller messages, credit grants and vouchers, a ticket's quoted reason (one a v90 process wrote, naming no one, found by its payload), each tool call's digest (and, by 0006, those erased before it) —; the tools on her erased world (her profile answers `erased`, no answer verifies her); no conversation opened for her after (409), one opening as she is erased closed with the rest, a write of hers in progress holding up neither; batches of at most `CHUNK` conversations and `ROWS` rows, one a sweep holds waited for, a 503 between closing and batches showing nothing and finished by the next erasure, a conversation's or a sweep; her world erased again after a write of hers; replay starting her from her snapshot and running and comparing a write after it, the snapshot never moved back; each conversation counted once; 0006 cut off and run again; 66,000 conversations as the API erases her, 1,000 a batch, each taken by its primary key as sent and as a cached plan has it |
+| a body bounded before it is read (v92) | the API's longest message — 8,000 emoji as `json.dumps` writes them, 96,015 bytes — taken, and a byte past the cap refused 413; a body of exactly the cap taken, a cap of 0 taking any; a body past it by its Content-Length refused with none read, and chunked refused as it crosses it, and counted; the caller checked from the headers first — no key, a wrong one, the admin API off —, `Bearer` and two spaces the key; a key revoked after the process served it refused once its cache's 30 s are out; the guard's 503 when the database does not answer; read coalescing's first text at once, then at most once an interval. Of the mutation review's mutants of v92's guard, five passed the first checks; each has a check now |
+| an outbox relay (v93) | a ticket delivered to its tenant's helpdesk — POSTed once, to its URL, its event id and attempt, signed (the signature verified over the body as sent; a known answer; five minutes either side and not a second past) — and not listed for a poller; a 5xx tried again at its wait, the helpdesk then waiting too (its failures in a row, 10 s doubled each, and a Retry-After), the rest of its batch put back untried, its next tickets passed over meanwhile and the waits growing; given up on after its attempts, listed, and sent again when the operator asks (one not given up on left as it was); a timeout, a hang, a slow drip, a redirect and a refused connection each named, a 2xx with a slow body delivered; a `Retry-After` of `²`, `①`, Arabic-Indic digits or an overflowing date ignored and the batch's other tenant delivered; three tenants due: ten a claim, five of a tenant, the next claim from the tenant after the last; a claim passing over another's at once (SKIP LOCKED); a lease ended and claimed again: the first's send finds it another's; a lease nearly spent: no send begun; a statement failing mid-batch, a relay stopped, a put-back that deadlocks: the rest put back untried; a ticket acknowledged as it is sent counted gone; her erasure rewriting her tickets in id order and writing a notice naming hers — due a minute after the lease of one being sent, in every chunk, a second erasure's not naming the first's — and a ticket claimed before it sent erased; a helpdesk's URL https or loopback, a port to 65535, never quoted when refused, shown as its origin; sixteen setting one helpdesk at once; its counts and listings; the settings' bounds and the secret not shown; 0007 as `schema.py` has it, predicates and default, run again; the plan of a claim among other tenants; the relay thread stopped with its process; the CLI; on both databases. Of 156 mutants, 60 passed the first checks: 51 have a check now, nine make no difference a check could see; of 21 mutants of the reviews' fixes, two passed and have a check now |
 | a model call's transport | the same request through urllib and httpx side by side — the body byte for byte, the key, the content type, the user agent — the same answer, three calls over one connection kept alive; the same failures (a 503 and a 400 word for word, retried and not; a timeout, a refused connection); a redirect followed nowhere, the key never reaching the host it names |
 | the profiler | against threads whose CPU is known: a long call charged 0.392 s of its 0.400, short bursts between waits 0.165 of 0.166, a thread waiting throughout nothing, and the stacks' sum the process's CPU; the endpoint is the operator's, runs one at a time (409), ends on DELETE; the CLI's summary and folded stacks |
 | schema | migration to head equals `schema.py`, 0003's shared tables included; down and up again; 0002 on a database that has tenants: each gets its sequence after its counter, and down again the counter takes the last value back |
@@ -2580,6 +2628,302 @@ What it does not do:
   batch has not reached. In a rolling upgrade, erase customers once every
   process is v91.
 
+### A body bounded before it is read (v92)
+
+Through v91 a request's body was read and parsed before its caller was
+known, and had no cap: v90's review sent 19 MiB with no key, and the
+service read all of it before it answered. And a streamed turn read its
+provider's stream a piece at a time, each piece a wake of the event loop:
+64 streams of a piece every 5 ms were more than one process read in time
+(v87).
+
+v92 was built outside these sessions and merged as it was; v93's reviews
+took it too, and it is fixed, measured and documented with v93. It puts a
+guard in front of the API (`app.RequestGuard`, plain ASGI):
+
+1. **The caller from the headers.** On `/v1/*` (a CORS preflight aside) the
+   operator's token, a tenant's key or a customer's token is checked
+   before a byte of the body is read: none, or a wrong one, is 401 (404 for
+   the admin API when it is off). A key the process has looked up within
+   30 s is taken from its cache there and then (`KeyCache.peek`); another
+   is looked up on a worker thread, as the handler did. The caller found is
+   the request's: the handler does not look it up again.
+2. **A cap on the body** (`PASAR_MAX_BODY_BYTES`, 131,072 bytes; 0: none):
+   past it by its Content-Length, 413 with none of it read; chunked, 413
+   once what came is past it; counted
+   (`pasar_rejections_total{reason="payload_too_large"}`). v92 set 65,536,
+   which refused the API's own longest message — 8,000 characters, each an
+   emoji as Python's `json.dumps` writes it, 96,015 bytes (#81).
+3. **A stream read in fewer pieces, if asked** (`PASAR_STREAM_COALESCE_MS`,
+   0 to 1,000; 0 by default): once a step's first text has come, the
+   provider's stream is read at most once that many milliseconds; the
+   first text is sent as it comes.
+
+Measured on the Apple M5, PostgreSQL 16, on the mock model: v91 and v92
+(as merged) alternating, every run from an empty database. Two sets, a day
+apart, the machine in use for both — the second busier: three runs each of
+2,000 turns at one and sixteen clients, and on each worker's customer's
+own token (which the guard verifies before the body is read); two with the
+database 1 ms further off (the first set); median, and the range:
+
+| PostgreSQL, one process | v91 | v92 |
+|---|---|---|
+| 1 client: turns a second (2026-12-08) | 195.0 (194.4–205.7) | 187.0 (184.7–193.5) |
+| … again (2026-12-09) | 192.6 (183.2–193.7) | 186.3 (182.5–191.7) |
+| … the server's CPU a turn (ms), each set | 2.40, 2.40 | 2.40, 2.50 |
+| … a turn, p50 / p95 / p99 (ms), each set | 4.7 / 6.5 / 7.5; 4.7 / 6.6 / 10.3 | 4.9 / 6.7 / 10.2; 4.8 / 6.9 / 12.5 |
+| 16 clients: turns a second (2026-12-08) | 399.7 (387.0–403.0) | 369.7 (347.7–398.2) |
+| … again (2026-12-09) | 388.0 (339.7–391.8) | 372.2 (353.0–379.2) |
+| … the server's CPU a turn (ms), each set | 3.20, 3.30 | 3.30, 3.40 |
+| on her token, 1 client: turns a second, each set | 185.6, 178.5 | 182.9, 181.3 |
+| on her token, 16 clients: turns a second, each set | 357.3, 375.1 | 386.7, 340.8 |
+| further off, 1 / 16 clients: turns a second | 40.3, 409.3 | 39.8, 410.6 |
+| a turn's statements, 1 and 16 clients | 10.7, 10.8 | 10.7, 10.8 |
+
+A big body, sent to one server on SQLite: 19 MiB to `POST
+/v1/conversations`, written 64 KiB at a time until an answer came; two
+sets of five of each kind, the medians:
+
+| 19 MiB | v91 | v92 | v93 |
+|---|---|---|---|
+| no key | 422 in 19.6, 22.6 ms; all of it read | 401 in 0.46, 0.34 ms | 401 in 0.46, 0.35 ms |
+| a wrong key | 422 in 20.5, 22.8 ms; all of it read | 401 in 0.46, 0.25 ms | 401 in 0.47, 0.35 ms |
+| its key, a Content-Length | 422 in 20.5, 24.4 ms; all of it read | 413 in 0.48, 0.43 ms | 413 in 0.49, 0.49 ms |
+| its key, chunked | 422 in 24.2, 25.0 ms; all of it read | 413 in 0.65, 0.71 ms | 413 in 0.71, 0.47 ms |
+| sent before the answer | 19 MiB | 0.19–0.31 MiB | 0.25–0.31 MiB |
+| the server's CPU a request | 10–20 ms | under one of `ps`'s 10 ms ticks | under one tick |
+
+v91 answered 422 to all of them, a key or none: the body was read and
+parsed — and found not to be JSON — before its key was looked at. What was
+sent before v92's answer is what the sockets' buffers took; the server
+read none of it with a Content-Length, and at most the cap chunked.
+
+64 streams at once on a stand-in provider sending a piece every 5 ms
+(v87's), 3,840 turns, four runs each (2026-12-08 and -09):
+
+| 64 streams | v91 | v92 | v92, `PASAR_STREAM_COALESCE_MS=25` |
+|---|---|---|---|
+| turns a second | 96.8 (42.6–118.9) | 99.1 (87.9–109.5) | 115.8 (112.2–118.2) |
+| the server's CPU a turn (ms) | 7.35 (5.70–15.00) | 7.00 (6.30–7.80) | 5.70 (5.50–6.00) |
+| the first text, p50 / p95 / p99 (ms) | 351 / 1,155 / 1,560 | 336 / 1,148 / 1,488 | 335 / 501 / 1,188 |
+| a turn, p50 / p95 / p99 (ms) | 520 / 1,322 / 1,736 | 493 / 1,321 / 1,671 | 508 / 698 / 1,365 |
+
+What it says:
+
+- **A refusal costs what its headers cost.** 19 MiB with no key, a wrong
+  one, or past the cap: v91 read all of it, 20–25 ms and 10–20 ms of CPU a
+  request; v92 answered in under a millisecond, reading none of it.
+- **A turn costs about what it did**: the same statements; the server's
+  CPU the same or 0.1 ms more. v92's median was under v91's in both sets,
+  3–4% at one client — the ranges apart in the first set, overlapping in
+  the second — and 4–8% at sixteen, the ranges overlapping in both; on her
+  token the two crossed from one set to the other. The machine was in
+  use; a pair of runs saw the same machine, a set may not have.
+- **Coalescing reads, at 25 ms, cut the server's CPU a streamed turn by a
+  fifth** where the provider sends a piece every 5 ms, and the slowest
+  first texts with it (p95 1,148 → 501 ms): the process kept up. The first
+  text at the median is unchanged; off by default, v92 reads as v91 did,
+  within the runs' ranges.
+
+What it does not do:
+
+- **A key not in the process's cache is looked up** on a worker thread
+  before the body is read, as the handler did after it; a wrong one is
+  remembered 30 s, as a right one is. Many different wrong keys cost a
+  lookup each: a customer's limits count only callers that are known.
+- **A body under the cap is read whole** before the handler runs: 128 KiB a
+  request at most.
+- **Coalescing is off unless set**, and costs a streamed step's text up to
+  its interval after the first.
+
+### An outbox relay (v93)
+
+Through v92 a ticket waited in the outbox until a program of the operator's
+own read it (`GET /v1/admin/outbox`) and acknowledged it
+(`POST /v1/admin/outbox/ack`): the service kept tickets, and delivering
+them — trying a helpdesk that was down again, not sending one twice,
+signing what was sent — was that program's to get right. Since v91 her
+erasure rewrites what a ticket quotes, and a poller that had read it had
+been told nothing.
+
+v93 delivers them (`relay.py`, migration 0007):
+
+1. **A tenant's helpdesk, set by the operator.**
+   `PUT /v1/admin/tenants/{id}/helpdesk {"url"}` (or `helpdesk TENANT
+   --url`) answers a key id and a key, shown once. The key is derived from
+   `PASAR_RELAY_SECRET` and the helpdesk's row (key id, tenant, a salt), as
+   a token key is from its own secret (v88): the database holds none. The
+   URL is https — a ticket quotes what a customer said — or http to this
+   host alone; it is shown again as its origin (`https://desk.example/...`):
+   a webhook's path is often its credential. A tenant with a helpdesk has
+   its tickets delivered, and the poller's listing leaves them out; one
+   without is polled as before; a helpdesk removed gives its tenant's
+   tickets back to the poller.
+2. **Each ticket POSTed, signed.** Its JSON — event id, tenant, topic, when,
+   payload — with `Pasar-Signature: k=<key id>,t=<unix time>,v1=<HMAC-SHA256
+   of "t." and the body>`; `relay.verify()` is what a receiver runs, over
+   the body as received, five minutes either way. The same ticket has the
+   same `event_id` every attempt: a receiver drops a repeat by the body's,
+   which is signed (`Pasar-Event-Id` repeats it, unsigned, for a log).
+3. **Tried again, then given up on.** A 2xx delivers it — its status: a
+   body read after it that is slow does not undo it. Anything else —
+   another status, a redirect (not followed), a connection refused, a
+   timeout — is tried again after 10 s, doubled each time to an hour at
+   most, each wait a random half to all of it, or after a longer
+   `Retry-After` (an hour at most). After `PASAR_RELAY_ATTEMPTS` (24: 7.7
+   to 15.4 hours of waits) it is given up on — kept, listed
+   (`GET /v1/admin/outbox?failed=true`, with its attempts and why: a status
+   or an exception's name, never what the helpdesk said) and sent again
+   only when the operator asks (`POST /v1/admin/outbox/retry`).
+4. **A helpdesk that fails waits.** Its next ticket is not sent until a wait
+   of its own has passed — 10 s doubled for each failure in a row, an hour
+   at most, a longer `Retry-After` — and the rest of its tickets in the
+   batch are put back untried, no attempt counted: a helpdesk that is down
+   is sent one ticket a wait, not every ticket it has due (the review's
+   down helpdesk with a backlog was sent 80 a second). Its failures and
+   its wait are shown (`GET .../helpdesk`).
+5. **Every process relays; each ticket at least once.** Each process's
+   relay looks every `PASAR_RELAY_SECONDS` (2). A claim chooses and locks
+   up to 10 due tickets, 5 of a tenant at most, tenants in turn from the
+   one after the last served, passing over those another claim holds
+   (`SKIP LOCKED`) — one statement — and moves their due time to a lease's
+   end in the next (#80); it commits, and sends them with no transaction
+   open. Each is read again just before it is sent, as it is then and only
+   if it is still this claim's, and what became of it is written after,
+   each a statement of its own (autocommit). A send ends within
+   `PASAR_RELAY_TIMEOUT` (10 s) whatever the helpdesk does — the whole of
+   it, under asyncio's `wait_for`, its name's lookup too — and the lease
+   (110 s) holds every send of a batch: a send is not begun less than two
+   bounds before its lease ends, by the clock that set it. A process that
+   dies leaves its batch to be claimed again when the lease ends:
+   delivered at least once, under the same event id.
+6. **Her erasure tells the helpdesk.** v91 erases what her tickets quote; a
+   ticket sent before her erasure, or whose send had begun as it
+   committed, was delivered with it (one sent after is read as it is then:
+   erased). Her erasure writes one more ticket, `customer.erased`, naming
+   her and every ticket of hers by id — due a minute after the lease of
+   any of hers a relay may be sending then, so it comes after them. What
+   the helpdesk erases is its own to do.
+7. **What the operator sees.** `pasar_outbox_deliveries_total{outcome}` —
+   delivered, retry, failed, put_back, and gone (another's by the time it
+   was sent or written: acknowledged, or claimed again) —,
+   `pasar_outbox_send_seconds`, and `pasar_outbox_delay_seconds` from a
+   ticket's writing to its delivery. With `PASAR_RELAY_SECONDS=0` no
+   process relays on its own, and `python -m pasarbench.service relay`
+   sends what is due, once, from a scheduler. With no `PASAR_RELAY_SECRET`
+   nothing is sent and a helpdesk is not set (409).
+
+Measured on the Apple M5, PostgreSQL 16, 2026-12-09, on the mock model:
+v92 and v93 alternating, and v93 with its relay on — a stand-in helpdesk
+answering every ticket 204 after 20 ms, every tenant's (`load_test.py
+--helpdesk 20`) — every run from an empty database. Three runs each of
+2,000 turns at one and sixteen clients, two with the database 1 ms
+further off; median, and the range:
+
+| PostgreSQL, one process | v92 | v93 | v93, its relay on |
+|---|---|---|---|
+| 1 client: turns a second | 200.7 (197.7–201.4) | 200.0 (199.5–201.4) | 190.5 (185.8–194.3) |
+| … the server's CPU a turn (ms) | 2.30 (2.30–2.30) | 2.30 (2.30–2.30) | 2.50 (2.50–2.60) |
+| … a turn, p50 / p95 / p99 (ms) | 4.6 / 6.3 / 6.9 | 4.6 / 6.3 / 6.8 | 4.8 / 6.7 / 7.7 |
+| 16 clients: turns a second | 403.3 (397.1–408.7) | 392.5 (387.9–405.7) | 387.1 (385.0–387.4) |
+| … the server's CPU a turn (ms) | 3.20 (3.10–3.20) | 3.20 (3.20–3.30) | 3.30 (3.30–3.30) |
+| … a turn, p50 / p95 / p99 (ms) | 35.8 / 48.8 / 59.8 | 36.1 / 50.6 / 67.0 | 38.0 / 49.4 / 59.2 |
+| further off, 1 client: turns a second | 36.0 (35.7–36.2) | 35.8 (35.8–35.9) | — |
+| … the server's CPU a turn (ms) | 6.65 (6.50–6.80) | 6.70 (6.70–6.70) | — |
+| further off, 16 clients: turns a second | 435.6 (433.8–437.4) | 432.2 (432.0–432.5) | — |
+| … the server's CPU a turn (ms) | 2.90 (2.90–2.90) | 2.90 (2.90–2.90) | — |
+| a turn's statements, 1 and 16 clients (further off) | 10.7, 10.8 (11.1, 10.8) | 10.7, 10.8 (11.1, 10.8) | 11.3, 11.0 (its relay's among them) |
+| tickets a run, delivered, sent more than once | — | — | 500, 500, none |
+| … written to delivered, p50 / p95 (s), 1 client | — | — | 1.8 / 2.5 (1.7–2.8 / 2.4–3.6) |
+| … 16 clients | — | — | 5.6 / 9.3 (5.6–5.9 / 9.2–9.6) |
+| … the last delivered after the last turn (s), 1 and 16 clients | — | — | 2.7–3.7, 9.7–10.1 |
+
+A backlog drained: 20 tenants with a helpdesk each, 1,000 tickets each,
+sent by one or three processes running `python -m pasarbench.service
+relay` at once, to the same stand-in; two runs of each:
+
+| 20,000 tickets | helpdesk answers at once | … after 20 ms |
+|---|---|---|
+| one process: tickets a second | 1,345, 1,396 | 37.8, 38.0 |
+| … its CPU a ticket (ms) | 0.43, 0.42 | 2.28, 2.21 |
+| three processes: tickets a second | 3,847, 3,832 | 116.0, 118.7 |
+| … their CPU a ticket (ms) | 0.53, 0.54 | 1.97, 1.58 |
+| statements a ticket | 2.4 | 2.4 |
+| delivered, each in one attempt | all, every run | all, every run |
+
+A ticket is two statements — read again before its send, its outcome
+after — and a batch of ten two more (chosen and locked; its lease) and its
+transaction's BEGIN and COMMIT. A relay's CPU a ticket was five times as
+much with the helpdesk 20 ms away: profiled, 300 tickets made the same
+980,558 Python calls either way, each costing more — the process ran in
+bursts 20 ms apart — not more of them.
+
+A claim with nothing due but one tenant's five, among tenants with a
+helpdesk and 100,000 tickets delivered (PostgreSQL, 50 claims each):
+1.38 ms at the median with 1,000 tenants (1.24–11.5), 4.95 ms with 5,000
+(4.63–13.6) — each tenant with a helpdesk looked at, by its index, in the
+one statement; on SQLite, a statement a tenant, the review measured 18 and
+90 ms.
+
+The reviews' reproductions, on the code as released (SQLite and
+PostgreSQL): a helpdesk answering 503 with `Retry-After: 60` and 2,000
+tickets waiting was sent one request in 5 s, where it was sent 400; a
+tenant whose helpdesk is well, beside one that hangs (a bound of 0.5 s),
+had its 200 tickets delivered in 6 s, where it had 55.
+
+What it says:
+
+- **A turn costs what it did with its relay off**: the same statements,
+  the server's CPU the same, the latencies within each other's ranges.
+  With the relay on, the process also sends a ticket every four turns: 0.2
+  ms of the server's CPU a turn at one client, 0.1 at sixteen, and 5% of
+  the turns a second at one client, 1% at sixteen.
+- **Every ticket was delivered once.** 3,000 in the load runs and 160,000
+  in the drains: none sent twice, none given up on.
+- **One process's relay sends one ticket at a time.** At a helpdesk 20 ms
+  away that is 38 a second, and the load test's turns wrote 48 a second at
+  one client and 97 at sixteen: the tickets waited, 5.6 s at the median at
+  sixteen clients, and the relay finished 10 s after the last turn. Three
+  processes sent three times as many.
+- **A helpdesk that fails costs its own tickets, not another's**: sent
+  one ticket a wait, and its tenant passed over meanwhile.
+
+What it does not do:
+
+- **Send to several helpdesks at once.** A batch's tickets are sent one
+  after another: a process's relay sends as many a second as one helpdesk
+  answers, and a helpdesk that hangs holds its batch's other tenants up
+  for a bound (10 s) each time it is tried. More processes send more.
+- **Deliver once, or in order.** At least once: a relay that dies, or a
+  send whose answer is lost, sends it again under the same `event_id`. A
+  ticket tried again comes after tickets written after it.
+- **Keep clocks together.** A lease and a due time are each process's own
+  clock's; a send is begun only two bounds before its lease ends by the
+  clock that set it, and her notice waits a minute past a lease for clocks
+  that differ by less.
+- **Take back what was sent.** A ticket whose send had begun when her
+  erasure committed was delivered with her words; the notice that follows
+  names it, and what the helpdesk then erases is its own to do. An
+  operator's acknowledgement of a ticket being sent does not stop the
+  send (it is counted gone).
+- **Keep what a helpdesk said**: its status, or the exception's name,
+  alone.
+- **Refuse an internal address.** A helpdesk's URL is the operator's to
+  set, and can name any https host, or one whose name is later pointed
+  inside; the relay does not follow redirects and keeps none of the
+  answer.
+- **List a poller's tickets by an index of its own.** The poller's
+  listing passes over the tickets of tenants with a helpdesk by reading
+  them: 11 ms and 2,126 buffers to list a tenant's 10 beside 100,000
+  waiting for 1,000 helpdesks (the review's measurement).
+- **Upgrade in one step.** A v92 process does not relay, and its erasure
+  writes no notice; during a rolling upgrade, set helpdesks once every
+  process is v93.
+- **Count an attempt exactly when the database fails mid-batch.** The
+  untried tickets are put back as the batch ends, if the database takes
+  the statement; if not, they wait for their lease with an attempt
+  counted that was not made.
+
 ### With a real model
 
 The load test runs the service's own mock agent, so that what it measures is
@@ -2683,6 +3027,12 @@ found [WHAT_FAILED #67](WHAT_FAILED.md).
 | `PASAR_IDEMPOTENCY_HOURS` | 24 | |
 | `PASAR_RETENTION_DAYS` | — | days a conversation's text is kept after its last turn or its closing, for a tenant that sets no period of its own (`PUT /v1/retention`); 1 to 3650; unset, kept until erased (v89). The same on every process |
 | `PASAR_RETENTION_SWEEP_SECONDS` | 3600 | how often each process sweeps for conversations past their tenant's period and erases them; 1 or more, or 0: none (`gc` does) |
+| `PASAR_MAX_BODY_BYTES` | 131072 | a request's body at most, refused 413 by its length before it is read, or as it streams (v92); 0: none |
+| `PASAR_STREAM_COALESCE_MS` | 0 | a streamed call's provider read at most once this many milliseconds after its step's first text (v92); 0 to 1000, 0: every piece as it comes |
+| `PASAR_RELAY_SECRET` | — | what helpdesks' signing keys are derived from, 32 characters at least, the same on every process (v93); unset, no ticket is sent and a helpdesk is not set |
+| `PASAR_RELAY_SECONDS` | 2 | how often each process's relay looks for tickets due; 0: none (`relay` does, from a scheduler) |
+| `PASAR_RELAY_TIMEOUT` | 10 | a send to a helpdesk at most, all of it, its name's lookup too; 0.1 to 300 |
+| `PASAR_RELAY_ATTEMPTS` | 24 | a ticket's sends before it is given up on (7.7 to 15.4 hours of waits); 1 to 1000 |
 | `PASAR_STRICT_MONEY` | 1 | the platform's money guard |
 | `PASAR_KEEP_ALIVE_SECONDS` | 75 | how long `serve` keeps an idle connection: longer than a load balancer's usual 60, so the balancer closes first (v81) |
 | `PASAR_SLICE_CACHE` | 2000 | customers' slices kept per process, by the write each was read at; 0 where another system writes the world tables (Measured, v80) |
@@ -2778,11 +3128,17 @@ without a thread (v81), one limit for the deployment (v82), a database that
 goes silent answered for (v83), one statement a step (v84), fewer reads
 a turn (v85), one statement a write (v86), tokens streamed from the
 provider (v87), a customer's own token (v88), retention and erasure
-(v89), a customer's own limits (v90), and erasing a customer's world
-(v91; all above).
+(v89), a customer's own limits (v90), erasing a customer's world (v91),
+a body bounded before it is read (v92), and an outbox relay (v93; all
+above).
 
-1. **An outbox relay** that delivers tickets to a helpdesk with retries, rather
-   than an endpoint a relay polls.
+1. **A relay that sends to several helpdesks at once.** A process's relay
+   sends a batch's tickets one after another (v93): 38 a second to a
+   helpdesk 20 ms away, fewer than the load test's sixteen clients wrote,
+   and a helpdesk that hangs holds its batch's other tenants up for a
+   bound. Each tenant's tickets sent in turn, tenants at once on the
+   relay's event loop, would send as many a second as the helpdesks
+   together answer, at a connection a helpdesk.
 2. **Prompt caching per conversation on providers that support a key**, and the
    policy's preload/JIT choice per tenant — both measured in the benchmark,
    neither wired here.
@@ -2795,21 +3151,20 @@ provider (v87), a customer's own token (v88), retention and erasure
    with clients spread unevenly, one process's turns wait for slots another
    leaves idle. Slots leased from the database and renewed with the heartbeat
    would let a busy process borrow them, at a statement a lease.
-5. **A stream read in fewer pieces.** A streamed call reads every piece its
-   provider sends as it comes (v87): at 64 streams of a piece every 5 ms, one
-   process answered 69 turns a second where it answered 115 not streaming.
-   Reading a stream once a frame interval after its first text, or streaming
-   only so many calls at once, would read fewer times; each costs a step up
-   to that interval, or some customers their early text.
+5. **A stream read in fewer pieces, by default.** A streamed call reads
+   every piece its provider sends as it comes (v87): at 64 streams of a
+   piece every 5 ms one process could not read them in time. v92 reads a
+   stream at most once an interval after its first text, if set
+   (`PASAR_STREAM_COALESCE_MS`): at 25 ms, 115.8 turns a second where 99.1,
+   the slowest first texts at p95 501 ms where 1,148. Off by default; an
+   interval for every deployment, or reading only so many streams at once,
+   is what is left — each costs some text its interval, or some customers
+   their early text.
 6. **A customer's budget in money.** Her limits count requests and turns
    (v90): 60 turns an hour, each up to a conversation's $0.50, can cost her
    storefront $30 of its day. Her spend, kept as the tenant's day is, would
    bound it — at a read of her ledger, or a counter of hers, a turn.
-7. **A request's body bounded before it is read.** A request's body is read
-   and parsed before its caller is known, and has no cap: 19 MiB were read
-   before a 401 (v90's review). A cap, and authentication before the body,
-   would make a refusal cost what its headers cost.
-8. **Tokens the service could not sign.** A customer's token is HS256 with a
+7. **Tokens the service could not sign.** A customer's token is HS256 with a
    key the service derives (v88): whoever holds `PASAR_TOKEN_SECRET` can sign
    any customer's. Ed25519 or ES256, the storefront keeping the private half,
    would leave the service only the public one — at a dependency

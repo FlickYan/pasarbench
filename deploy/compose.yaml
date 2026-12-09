@@ -64,6 +64,12 @@ services:
       # each process sweeps (empty: hourly; 0: never, `gc` does).
       PASAR_RETENTION_DAYS: ${PASAR_RETENTION_DAYS:-}
       PASAR_RETENTION_SWEEP_SECONDS: ${PASAR_RETENTION_SWEEP_SECONDS:-}
+      # Tickets to helpdesks (v93): the secret their signing keys are derived
+      # from, from the shell, the same on every process; nothing is sent
+      # unless set. How often each process relays (empty: every 2 s; 0: never,
+      # `relay` does).
+      PASAR_RELAY_SECRET: ${PASAR_RELAY_SECRET:-}
+      PASAR_RELAY_SECONDS: ${PASAR_RELAY_SECONDS:-}
       # Real models: each provider's key, from the shell, to that provider only.
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
