@@ -69,7 +69,7 @@ from . import costs
 from . import errors as E
 from . import schema as S
 from . import store as _store
-from .config import Settings
+from .config import POLICY_MODES, Settings
 from .limits import customer_bucket
 from .costs import Price
 from .models import ModelError, ModelSpec, Registry, achat
@@ -130,12 +130,18 @@ _Q_CONVERSATION = select(_cv).where(_cv.c.conversation_id == bindparam("cid"),
 # (FOR NO KEY UPDATE) holds it up no more than the foreign key's check did
 # (WHAT_FAILED #75).
 _cu = S.customers
-_Q_CUSTOMER = select(_cu.c.country, _cu.c.erased_at).where(
-    _cu.c.tenant_id == bindparam("tenant"),
-    _cu.c.user_id == bindparam("user")).with_for_update(read=True, key_share=True)
+# Her row, and her tenant's policy mode (v95) in the same statement: a
+# scalar subquery, which FOR KEY SHARE does not lock (only her row is).
+_Q_CUSTOMER = select(_cu.c.country, _cu.c.erased_at, select(S.tenants.c.policy_mode).where(
+    S.tenants.c.tenant_id == bindparam("tenant")).scalar_subquery().label("policy_mode")
+).where(_cu.c.tenant_id == bindparam("tenant"),
+        _cu.c.user_id == bindparam("user")).with_for_update(read=True, key_share=True)
 ERASED_EVENT = "conversation.erased"    # the event an erased conversation keeps (erasure.py)
 _Q_DAILY = select(S.tenants.c.daily_budget_picousd).where(
     S.tenants.c.tenant_id == bindparam("tenant"))
+_Q_POLICY = select(S.tenants.c.policy_mode).where(S.tenants.c.tenant_id == bindparam("tenant"))
+_Q_SET_POLICY = update(S.tenants).where(S.tenants.c.tenant_id == bindparam("tenant")).values(
+    policy_mode=bindparam("p_mode"))
 # The lease, and with it the tenant's daily budget -- one round trip (v84).
 _Q_LEASE = (update(_cv).where(
     _cv.c.conversation_id == bindparam("cid"), _cv.c.tenant_id == bindparam("tenant"), _HERS,
@@ -375,6 +381,43 @@ def public_conversation(r: Any) -> dict[str, Any]:
     }
 
 
+
+def tenant_policy(engine: Engine, tenant_id: str) -> tuple[bool, str | None]:
+    """(whether the tenant exists, its own policy mode -- None: the
+    deployment's) (v95)."""
+    with engine.connect() as conn:
+        row = conn.execute(_Q_POLICY, {"tenant": tenant_id}).first()
+    return (row is not None, None if row is None else row.policy_mode)
+
+
+def set_tenant_policy(engine: Engine, tenant_id: str, mode: str | None) -> bool:
+    """The tenant's own policy mode (None: the deployment's), for the
+    conversations it opens from now on; False if there is no such tenant
+    (v95)."""
+    if mode is not None and mode not in POLICY_MODES:
+        raise ValueError(f"a policy mode is one of {', '.join(POLICY_MODES)}, or none")
+    with transaction(engine, write=True) as conn:
+        return conn.execute(_Q_SET_POLICY, {"tenant": tenant_id, "p_mode": mode}).rowcount == 1
+
+def _written(u: Usage) -> int:
+    """Of a call's prompt tokens, those its provider wrote to its cache (v95):
+    Anthropic says; another provider, and an estimate, none."""
+    return int(getattr(u, "written_tokens", 0) or 0)
+
+
+def _call_event(step: int, seconds: float, u: Usage, estimated: bool, call_cost: int,
+                msg: Message, streamed: dict[str, Any] | None) -> dict[str, Any]:
+    """A model.call event's payload, on both paths: the tokens written to the
+    provider's cache (v95) said only where some were."""
+    written = _written(u)
+    return {"step": step, "latency_ms": int(seconds * 1000),
+            "prompt_tokens": u.prompt_tokens, "cached_tokens": u.cached_tokens,
+            **({"cache_write_tokens": written} if written else {}),
+            "completion_tokens": u.completion_tokens, "estimated": estimated,
+            "cost_picousd": call_cost, "tool_calls": [tc.name for tc in msg.tool_calls],
+            **({"content": msg.content} if msg.content else {}), **(streamed or {})}
+
+
 class Runtime:
     """What every turn in this process shares: the database, the models, the
     provider gates, the admission limit and the metrics."""
@@ -579,13 +622,14 @@ class Runtime:
                         raise E.Forbidden(f"the market is her own country, {cust.country!r}: "
                                           f"her token names no other")
                     market = market or cust.country
-                    prompt = system_prompt(user_id, market, self.settings.policy_mode)
+                    mode = cust.policy_mode or self.settings.policy_mode
+                    prompt = system_prompt(user_id, market, mode)
                     cid = "cv_" + uuid.uuid4().hex[:24]
                     now = utcnow()
                     conn.execute(sql_insert(S.conversations).values(
                         conversation_id=cid, tenant_id=tenant_id, user_id=user_id,
                         market=market, status="open", model=spec.name,
-                        model_settings=spec.settings(), policy_mode=self.settings.policy_mode,
+                        model_settings=spec.settings(), policy_mode=mode,
                         prompt_digest=digest(prompt), policy_digest=POLICY_DIGEST,
                         tools_digest=TOOLS_DIGEST, tool_checks=CHECKS,
                         strict_money=self.settings.strict_money, world_clock=NOW.isoformat(),
@@ -1188,11 +1232,11 @@ class Turn:
                 tc.name, tc.id = storable(tc.name), storable(tc.id)
                 tc.arguments = storable(tc.arguments)
             call_cost = costs.cost_picousd(u.prompt_tokens, u.cached_tokens,
-                                           u.completion_tokens, price)
+                                           u.completion_tokens, price, _written(u))
             steps += 1
             msg = resp.as_message()
-            lost, ev = await thread(self._step, steps, u, estimated, call_cost, seconds,
-                                    resp.served_model, msg, price, streamed)
+            lost, ev, sent = await thread(self._step, steps, u, estimated, call_cost, seconds,
+                                          resp.served_model, msg, price, streamed)
             if rt.metrics:
                 rt.metrics.model_call(spec.provider, spec.model, seconds, u.prompt_tokens,
                                       u.cached_tokens, u.completion_tokens, call_cost)
@@ -1201,7 +1245,7 @@ class Turn:
             if lost:
                 raise LeaseLost(f"conversation {self.cid}: the turn outlived its lease")
             emit(ev)
-            self.messages.append(msg)
+            self.messages.append(sent)
             self.next_seq += 1
             usage, cost = usage + u, cost + call_cost
             spent, tokens = spent + call_cost, tokens + u.total
@@ -1347,10 +1391,12 @@ class Turn:
 
     def _step(self, step: int, u: Usage, estimated: bool, call_cost: int, seconds: float,
               served_model: str | None, msg: Message, price: Price | None,
-              streamed: dict[str, Any] | None = None) -> tuple[bool, dict | None]:
+              streamed: dict[str, Any] | None = None) -> tuple[bool, dict | None, Message]:
         """A model call recorded: the ledger row (always), the step's counters
         and the lease renewed in one statement, the assistant's message.
-        `streamed` (v87): what its event says of a call streamed to its turn."""
+        `streamed` (v87): what its event says of a call streamed to its turn.
+        Returns whether the lease was lost, the event, and the message as the
+        turn sends it on: as stored (v95)."""
         spec, s = self.spec, self.rt.settings
         if self.rt.batched:
             return self._step_one(step, u, estimated, call_cost, seconds, served_model, msg,
@@ -1362,6 +1408,7 @@ class Turn:
                 "step": step, "provider": spec.provider, "model": spec.model,
                 "price_id": price.price_id if price else None,
                 "prompt_tokens": u.prompt_tokens, "cached_tokens": u.cached_tokens,
+                "cache_write_tokens": _written(u),
                 "completion_tokens": u.completion_tokens, "estimated": estimated,
                 "cost_picousd": call_cost, "latency_ms": int(seconds * 1000),
                 "served_model": served_model, "created_at": utcnow()})
@@ -1373,54 +1420,55 @@ class Turn:
                 "d_cost": call_cost, "now": now,
                 "expires": now + timedelta(seconds=s.lease_seconds)}).rowcount != 1
             if lost:
-                return True, None
+                return True, None, msg
             conn.execute(_Q_MESSAGE, {
                 "conversation_id": self.cid, "seq": self.next_seq, "turn": self.number,
                 "role": "assistant", "content": msg.content or "",
                 "tool_calls": [tc.to_dict() for tc in msg.tool_calls] or None,
                 "created_at": now})
-            return False, _event(conn, self.cid, self.number, "model.call", {
-                "step": step, "latency_ms": int(seconds * 1000),
-                "prompt_tokens": u.prompt_tokens, "cached_tokens": u.cached_tokens,
-                "completion_tokens": u.completion_tokens, "estimated": estimated,
-                "cost_picousd": call_cost, "tool_calls": [tc.name for tc in msg.tool_calls],
-                **({"content": msg.content} if msg.content else {}), **(streamed or {})})
+            # A JSON column keeps the text it is given: the message as the
+            # model sent it is the message as it is read back.
+            return False, _event(conn, self.cid, self.number, "model.call", _call_event(
+                step, seconds, u, estimated, call_cost, msg, streamed)), msg
 
     def _step_one(self, step: int, u: Usage, estimated: bool, call_cost: int, seconds: float,
                   served_model: str | None, msg: Message, price: Price | None,
-                  streamed: dict[str, Any] | None = None) -> tuple[bool, dict | None]:
+                  streamed: dict[str, Any] | None = None
+                  ) -> tuple[bool, dict | None, Message]:
         """_step(), as one statement (PostgreSQL): the ledger row always, the
         rest only while the lease is the turn's."""
         spec = self.spec
-        data = {"step": step, "latency_ms": int(seconds * 1000),
-                "prompt_tokens": u.prompt_tokens, "cached_tokens": u.cached_tokens,
-                "completion_tokens": u.completion_tokens, "estimated": estimated,
-                "cost_picousd": call_cost, "tool_calls": [tc.name for tc in msg.tool_calls],
-                **({"content": msg.content} if msg.content else {}), **(streamed or {})}
+        data = _call_event(step, seconds, u, estimated, call_cost, msg, streamed)
         budget = self.daily_budget is not None
         day = utcnow().date()               # the day the step's spend is read for
         row = self.rt.alone(B.STEP_SPENT if budget else B.STEP, {
             "cid": self.cid, "owner": self.owner, "l_tenant": self.tenant_id,
             "l_turn": self.number, "l_step": step, "l_provider": spec.provider,
             "l_model": spec.model, "l_price": price.price_id if price else None,
-            "d_prompt": u.prompt_tokens, "d_cached": u.cached_tokens,
+            "d_prompt": u.prompt_tokens, "d_cached": u.cached_tokens, "d_written": _written(u),
             "d_completion": u.completion_tokens, "l_estimated": estimated, "d_cost": call_cost,
             "l_latency": int(seconds * 1000), "l_served": served_model, "m_seq": self.next_seq,
             "m_content": msg.content or "",
             "m_tool_calls": [tc.to_dict() for tc in msg.tool_calls] or None,
             "e_payload": data, **({"s_day": day} if budget else {})})
         if row is None:                     # no row: the lease is no longer this turn's
-            return True, None
+            return True, None, msg
         if budget:                          # as the step found it, and this call
             self._spent, self._spent_day = int(row.pasar_spent) + call_cost, day
+        # As _message() reads it back: its tool calls as JSONB holds them,
+        # each one's arguments shorter keys first. The turn sends it so from
+        # its next step on, as every later turn sends what it reads back: the
+        # model's own order, sent within its turn and not after, changed the
+        # conversation's bytes where it stood, and a provider's prompt cache
+        # served nothing after it on the next turn's first call (v95).
+        kept = Message(role="assistant", content=msg.content or "",
+                       tool_calls=[ToolCall(name=t["name"], arguments=t["arguments"],
+                                            id=t["id"])
+                                   for t in (row.tool_calls or [])])
         if self._stored is not None:
-            # As _message() reads it back: its tool calls as JSONB holds them.
-            self._keep(Message(role="assistant", content=msg.content or "",
-                               tool_calls=[ToolCall(name=t["name"], arguments=t["arguments"],
-                                                    id=t["id"])
-                                           for t in (row.tool_calls or [])]))
+            self._keep(kept)
         return False, {"id": int(row.event_id), "type": "model.call", "turn": self.number,
-                       "data": data}
+                       "data": data}, kept
 
     def _finish(self, result: dict[str, Any], stop: str, fallback: bool) -> dict:
         """The lease checked and given back, the fallback reply if there is one,

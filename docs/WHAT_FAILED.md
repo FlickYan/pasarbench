@@ -3902,6 +3902,93 @@ that a turn with a budget runs the statements of one without. And doing
 things at once moves what one thing can do to the others: a statement, a
 lookup, a thread pool that one send at a time never filled.
 
+## 84. A prefix that changed at every turn
+
+**What happened.** The roadmap's first item read "prompt caching per
+conversation on providers that support a key, and the policy's preload/JIT
+choice per tenant — both measured in the benchmark, neither wired here".
+Three parts of that sentence were not so.
+
+- **The keys were already sent.** The service has built its requests with
+  the benchmark's own backends since v81: xAI's `x-grok-conv-id` (v56) and
+  OpenCode Go's `x-opencode-session` (v73) reach those providers on every
+  call of the service's too. DeepSeek, Z.ai and MiMo cache a prompt's
+  prefix with no key. What a key cannot do is serve a prefix that is not
+  the same bytes — and on PostgreSQL it was not.
+- **JIT was never measured.** The benchmark's traces hold 19,401 episodes in
+  preload, 4,599 in preload-named and none in jit: the RUNBOOK's serving
+  bars have one for it (`scripts/serving_bars.py`, `jit-radix`), built
+  for a GPU run that has not been made.
+- **Claude was not cached.** The unit economics in SERVICE.md priced every
+  model with nine in ten prompt tokens cached. The benchmark's own runs of
+  Claude Haiku 5.5 through OpenCode Go had 0.9% of theirs cached (59,392 of
+  6,516,353), where its eleven other models had 56–88%: Anthropic's
+  messages API caches only up to a block marked `cache_control`, and the
+  backend marks none. Its row said $0.00095 a conversation; at the share
+  its runs had, $0.0037 — the "none cached" column.
+
+The bytes: a conversation's messages are kept in PostgreSQL, a tool call's
+arguments as JSONB, which keeps an object's keys shorter first — `cancel_order`'s
+`{"order_id", "reason"}` comes back `{"reason", "order_id"}`. Within its
+turn the service sent the model's order; from the next turn on, the
+history it kept or read back, in JSONB's. The next turn's first request
+differed from the request before it at the first message with a call
+whose arguments JSONB reorders — nine of the agent's twenty tools,
+their arguments in the order their schemas list them — and a prefix
+cache served nothing past it. SQLite's JSON text keeps the order it is
+given: there it held. It was found by comparing, request by
+request, what a conversation sent with what it had sent before; no check
+had ever looked at the bytes a provider is sent from one turn to the next,
+only at what was stored.
+
+Then two reviews tried to break it. The correctness review sent each
+request through the benchmark's own backends to a provider on the wire —
+arguments JSONB writes its own way (1.0, -0.0, 1e20, a twenty-digit
+integer, a NUL, nested objects, keys in other scripts), malformed and
+empty arguments, several calls a step, a turn stopped at its steps, a
+provider's error and the fallback reply, a crash's unanswered call
+answered a turn later — and found every request of a conversation
+beginning with the one before it, on both databases; the same probe on
+v94 found the break in all three APIs. It reproduced three defects:
+
+- **A cache write charged as input.** Marked, Claude's provider writes
+  the new part of each prompt to its cache and bills it at 1.25 times
+  its input; the benchmark's parse counts those tokens in the prompt, so
+  the ledger charged them as input. A conversation of nine requests within
+  five minutes was charged 13.3% under its bill; a turn of one step after
+  the cache had lapsed, 20% under — a turn that, marked, costs 25% more
+  than unmarked. The ledger now keeps what was written
+  (`cache_write_tokens`) and charges it at the price's write rate, where
+  the book has one.
+- **A load-test run labelled with a mode its server did not take.**
+  `--policy-mode` set each tenant's own mode, which a v94 server
+  ignores: a run beside v94 compared preload with jit under one label. It
+  sets the deployment's mode too.
+- **A mode the database took and no opening could.** Written by hand,
+  `'JIT'` failed every opening of its tenant with a 500. The column is
+  checked.
+
+The mutation review wrote 145 mutants of the new code: 102 failed a
+check, 17 make no difference a check could see, 26 passed every check of
+the suite on both databases. Among them: a step of two calls sent on
+with its first call alone, or with the two the other way round — every
+step of the new check made one call —; a deployment whose own mode is
+not preload taken for preload — every test's deployment was —; the CLI's
+`policy` setting back the mode it was asked to show; the models file's
+default read loosely from a URL (a host that ends in Anthropic's name
+marking, a port turning it off); `cache_marks: 1` taken for true. Each
+has a check now (`test_v95_gaps`), seen to fail with its mutant; the
+fixes' 21 mutants were each caught.
+
+**What was learned.** A roadmap line is a claim like any other, and is
+measured before it is built: of its three, one was already done, one
+had never been measured, and the one that had — a cache share — was
+measured for every model but read for none. And a provider's cache is
+served by bytes, not by meaning: a store that keeps the meaning and
+changes the bytes costs a cache nothing a test of the store can see —
+and a test of the bytes sees only the requests it makes: one call a
+step could not show a step of two.
+
 ## What this list is for
 
 Two things.

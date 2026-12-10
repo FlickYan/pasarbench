@@ -29,6 +29,8 @@ from sqlalchemy import (DDL, JSON, BigInteger, Boolean, CheckConstraint, Column,
                         func, text)
 from sqlalchemy.dialects.postgresql import JSONB
 
+from .config import POLICY_MODES
+
 # Stable constraint names, so a migration names what it creates the same way on
 # every database (Alembic's recommendation).
 metadata = MetaData(naming_convention={
@@ -99,6 +101,11 @@ tenants = Table(
     # How long what its customers said is kept, in days from a conversation's
     # last turn (v89, erasure.py); null: the deployment's PASAR_RETENTION_DAYS.
     Column("retention_days", Integer),
+    # How its agent is given the policy (v95): preload, preload-named or jit
+    # (harness/prompts.py); null: the deployment's PASAR_POLICY_MODE. Read
+    # as a conversation opens; one already open keeps the prompt it has.
+    Column("policy_mode", String(16)),
+    CheckConstraint(_in("policy_mode", POLICY_MODES), name="policy_mode"),
 )
 
 api_keys = Table(
@@ -632,6 +639,9 @@ price_book = Table(
     Column("input_microusd_per_mtok", BigInteger, nullable=False),
     Column("cached_microusd_per_mtok", BigInteger, nullable=False),
     Column("output_microusd_per_mtok", BigInteger, nullable=False),
+    # A token written to the provider's cache, where it is charged apart
+    # (v95: Anthropic's messages API, 1.25 times its input); null: as input.
+    Column("cache_write_microusd_per_mtok", BigInteger),
     Column("effective_from", String(10), nullable=False),
     Column("source", Text, nullable=False),
     Index("ix_price_book_model", "provider", "model", "effective_from", unique=True),
@@ -651,6 +661,10 @@ usage_ledger = Table(
     Column("prompt_tokens", BigInteger, nullable=False),
     Column("cached_tokens", BigInteger, nullable=False),
     Column("completion_tokens", BigInteger, nullable=False),
+    # Of prompt_tokens, those the provider wrote to its cache (v95: Anthropic's
+    # cache_creation_input_tokens), charged at the price's write rate. Its
+    # default the database's own: a process of v94's writes none.
+    Column("cache_write_tokens", BigInteger, nullable=False, server_default=text("0")),
     # Counted by the service, not reported by a provider: the mock and the
     # scripted model, or a provider that sent no usage.
     Column("estimated", Boolean, nullable=False),

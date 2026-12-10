@@ -74,6 +74,20 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
   report by model or day read it; a turn's lease (`pasar_spent`) and each
   step (`batched.STEP_SPENT`) say what was spent, kept as `Turn._spent`
   with its `_spent_day`.
+- v95, a conversation's requests stable for its provider's prefix cache:
+  a step's statement returns its message as stored (PostgreSQL's
+  RETURNING, JSONB's key order) and the turn sends that on (`_step` and
+  `_step_one` return `(lost, event, message)`); `models.marked`
+  (`cache_control` on the system prompt and the last block for Anthropic's
+  messages API; `ModelSpec.cache_marks`, by default at api.anthropic.com,
+  checked by `load_models_file`), `with_writes`/`Written` (Anthropic's
+  `cache_creation_input_tokens` kept: `usage_ledger.cache_write_tokens`,
+  charged at `price_book.cache_write_microusd_per_mtok`, none: as input;
+  `runtime._written`, `_call_event`); a tenant's policy mode
+  (`tenants.policy_mode`, checked; `runtime._Q_CUSTOMER`'s subquery,
+  `tenant_policy`/`set_tenant_policy`, `GET|PUT /v1/policy`, CLI `policy`
+  and `create-tenant --policy-mode`); migration 0009 (columns added in
+  place, dropped by `ALTER TABLE ... DROP COLUMN`).
 - `pasarbench/service/limits.py` — the deployment's shared limits (v82) and a
   customer's own (v90): `customer_bucket`, `reserve` (a quarter of a tenant's
   burst its customers' tokens leave its key), `LocalRate`, `SharedRate`
@@ -91,10 +105,13 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
   `--helpdesk MS`: the relay on, every tenant's helpdesk a stand-in answering
   after MS ms, and the tickets' delivery reported, v93; `--daily-budget USD`:
   every tenant a daily budget, v94 — without it no run had ever measured a
-  budgeted turn, which ran 20 statements where 10.7).
+  budgeted turn, which ran 20 statements where 10.7; `--policy-mode`:
+  every tenant's mode and the deployment's, v95; with `--provider`, the
+  stand-in keeps a prefix cache in 256-character blocks and the run
+  reports `provider_cache`, v95).
 - `docs/SERVICE.md` — the service's design, its measurements by version, and
   the roadmap ("Not built yet, in the order they matter").
-- `docs/WHAT_FAILED.md` — numbered entries (latest: #83) of what went wrong and
+- `docs/WHAT_FAILED.md` — numbered entries (latest: #84) of what went wrong and
   how it was found and fixed.
 - `README.md` — status table, one row per area, with each version's line.
 
@@ -102,9 +119,9 @@ also supported), anyio, httpx, pydantic, Prometheus, Alembic, Docker.
 
 ```bash
 bash run_tests.sh                       # everything, as CI runs it
-python -m tests.test_service            # service suite: 464 checks on SQLite
+python -m tests.test_service            # service suite: 540 checks on SQLite
 PASAR_TEST_POSTGRES_URL=postgresql+psycopg://USER@HOST:PORT/DB \
-  python -m tests.test_service          # + 389 on PostgreSQL (the DB is wiped)
+  python -m tests.test_service          # + 465 on PostgreSQL (the DB is wiped)
 python scripts/load_test.py --database-url postgresql+psycopg://... \
   --turns 400 --concurrency 1 --statements --json out.json
 ```
@@ -124,7 +141,7 @@ path is long (macOS caps a socket path at 103 bytes) and connect over
 40 statements a turn instead of 15) and `pg_stat_statements.track_utility = on`;
 `CREATE EXTENSION pg_stat_statements` in the database the load test uses. On
 macOS the suite skips the profiler's checks (no per-thread CPU clocks) and
-SQLite shows 464 passed and 3 skipped (v94); the load test reads the server's CPU with
+SQLite shows 540 passed and 3 skipped (v95); the load test reads the server's CPU with
 `ps` and the machine's with `host_statistics`. Numbers measured here are not
 comparable with the earlier 2-vCPU Linux ones: measure the previous version
 again beside the new one (`--root` on a `git archive` of its commit). A
@@ -247,6 +264,23 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
 - Alembic's SQLite connection commits DDL that no DML has begun a
   transaction for: a migration whose DDL must be atomic with a write
   begins with the write (0008, #83).
+- What a provider is sent is what the database keeps: a message a turn
+  sends on is the one its step's statement stored (JSONB keeps an
+  object's keys shorter first), so that each request of a conversation
+  begins, byte for byte, with the one before — a prefix cache is served by
+  bytes (#84). A check of it compares every request with the one before
+  across steps, turns, processes, streams and a step of several calls.
+- A provider's charge that a parse folds into another (Anthropic's cache
+  writes, in the prompt) is read again from its answer and kept apart
+  (`cache_write_tokens`), charged at its own rate where the book has one
+  (#84).
+- On SQLite a migration drops a column in place (`ALTER TABLE ... DROP
+  COLUMN`, SQLite 3.35+), not by a batch: a batch makes the table again
+  and drops its triggers — 0008's on the ledger (0009).
+- A load-test flag that sets something a tenant's own sets the
+  deployment's too, so that a server before it runs the same; a run's
+  label is what its server did (#84). A roadmap line is measured before it
+  is built: v95's said "measured in the benchmark" of a mode never run.
 - Docs are written in the project's plain, measured voice: numbers measured,
   never estimated; what it does not do is stated too.
 
@@ -261,7 +295,7 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   those.
 - Ask before pushing, deleting, or anything that can't be undone.
 
-## Where it stands (v94, delivered 2026-12-09)
+## Where it stands (v95, delivered 2026-12-10)
 
 - v84: one statement a step on PostgreSQL (30.8 statements a turn, from 60.7).
 - v85: fewer reads a turn: slice in one statement, a read tool call as its
@@ -431,20 +465,46 @@ of `#`, `!`, `$` and backticks (the user's shell is zsh).
   mutation (146 mutants: 101 caught, 10 equivalent, 35 gaps — every
   budget edge among them — all given checks in `test_v94_gaps`; the
   fixes' 7 mutants caught); WHAT_FAILED #83.
-- Tests: SQLite 464 passed, 3 skipped; with PostgreSQL 853 passed, 0
+- v95: a conversation's prefix kept for its provider's cache (roadmap
+  item 1, measured first: three parts of its line were not so). The
+  keys were already sent (`x-grok-conv-id`, `x-opencode-session`, since
+  v81's backends); JIT had never been run in the benchmark (19,401
+  episodes preload, 4,599 preload-named, none jit); Claude through
+  OpenCode Go had 0.9% of its prompt tokens cached where the other
+  eleven models had 56–88% (Anthropic caches only what is marked; the
+  unit economics had priced it at nine in ten: $0.0037 a conversation,
+  not $0.00095). Built: a call sent on as stored — on PostgreSQL JSONB
+  gave nine of the twenty tools' arguments back in another order from
+  the turn after, breaking the prefix (WHAT_FAILED #84); Claude's
+  requests marked (`cache_marks`, default at api.anthropic.com, set in
+  the example for Go: not tried against a provider — no key tested);
+  cache writes kept and charged at the price's write rate (after the
+  review: 13–20% under the bill); a tenant's policy mode (`/v1/policy`,
+  migration 0009, checked). Measured beside v94 on the Mac: the stand-in
+  provider's cache left 5–8% fewer characters a turn unserved (1,718
+  where 1,860 at 4 clients; 1,948 where 2,055 at 16); jit sends a third
+  less a turn (49,714 characters where 75,150), unserved the same; a
+  turn unchanged (10.7 / 10.8 statements, CPU 2.4 / 3.4 ms at 1 / 16
+  clients). Reviews: correctness (3: cache writes, the load test's mode
+  label, a mode unchecked), mutation (145 mutants: 102 caught, 17
+  equivalent, 26 gaps all given checks in `test_v95_gaps`; the fixes' 21
+  mutants caught); WHAT_FAILED #84.
+- Tests: SQLite 540 passed, 3 skipped; with PostgreSQL 1005 passed, 0
   failed, 2 skipped (both for the platform); pyflakes 42 (as v89).
 - Decided by the user (v90): `cryptography` not added — tokens stay HS256
   with derived keys; asymmetric keys are the roadmap's item 7.
 
 ## Next
 
-v95 — **Prompt caching per conversation on providers that support a key**,
-and the policy's preload/JIT choice per tenant (roadmap item 1): both
-measured in the benchmark, neither wired here. Before starting, read the
-roadmap in `docs/SERVICE.md` again (it is the source of truth for the
-order), and v94's "What it does not do" (usage by conversation still sums
-the ledger; five at once to one helpdesk; the relay's statements one at a
-time; one call more past a budget than v93; spend_days never shrinks;
-0008 holds the ledger's writers while it sums). A load run that measures
-a turn sets what a paying tenant would set — a budget among them
-(`--daily-budget`).
+v96 — **Prices by the hour** (roadmap item 1): DeepSeek's peak and
+off-peak rates, where the price book holds one rate a model and a date
+(the peak), so a conversation run off-peak is charged above its bill.
+Before starting, read the roadmap in `docs/SERVICE.md` again (it is the
+source of truth for the order), and v95's "What it does not do" (a new
+customer's first request served the tools alone — the prompt names her
+before the policy; jit never scored; OpenCode Go's handling of the marks
+and its write rate unmeasured; Anthropic's five-minute cache not kept
+warm; no OpenAI `prompt_cache_key`). Item 2 (the prompt moved, jit
+scored) is a benchmark run with a key: the user's to make. A load run
+that measures a turn sets what a paying tenant would set — a budget
+among them (`--daily-budget`).

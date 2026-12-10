@@ -2,6 +2,7 @@
     python -m pasarbench.service migrate                 schema to the latest revision, prices
     python -m pasarbench.service create-tenant acme --name "Acme Mart" [--world demo]
                                  [--daily-budget-usd 25] [--retention-days 90]
+                                 [--policy-mode preload|preload-named|jit]
                                  a tenant, its world, its first key
     python -m pasarbench.service create-key acme         another key (shown once)
     python -m pasarbench.service revoke-key key_...
@@ -16,6 +17,9 @@
     python -m pasarbench.service replay acme             re-run every tool call; exit 1 on a mismatch
     python -m pasarbench.service usage acme [--group-by model|day|conversation]
     python -m pasarbench.service retention acme [DAYS|default]
+    python -m pasarbench.service policy acme [preload|preload-named|jit|default]
+                                 how its agent is given the policy (v95): shown, or
+                                 set for the conversations it opens from then on
                                  how long what its customers say is kept (v89): shown,
                                  or set (default: PASAR_RETENTION_DAYS)
     python -m pasarbench.service erase-customer acme U002  every conversation of hers, and her
@@ -66,7 +70,7 @@ def shared_on_sqlite(limits: str, url: str, workers: int) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from .config import RETENTION_MAX_DAYS, Settings, usd_to_picousd
+    from .config import POLICY_MODES, RETENTION_MAX_DAYS, Settings, usd_to_picousd
 
     ap = argparse.ArgumentParser(prog="python -m pasarbench.service",
                                  description="The PasarBench agent service.")
@@ -79,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--world", default="demo", help="demo | task:<task_id> | synthetic:<n>")
     t.add_argument("--daily-budget-usd")
     t.add_argument("--retention-days", type=int, help="default: PASAR_RETENTION_DAYS")
+    t.add_argument("--policy-mode", choices=POLICY_MODES, help="default: PASAR_POLICY_MODE")
     k = sub.add_parser("create-key")
     k.add_argument("tenant_id")
     r = sub.add_parser("revoke-key")
@@ -113,6 +118,11 @@ def main(argv: list[str] | None = None) -> int:
                                           "(v89): shown, or set")
     rp.add_argument("tenant_id")
     rp.add_argument("days", nargs="?", help="1 to 3650, or default (PASAR_RETENTION_DAYS)")
+    pm = sub.add_parser("policy", help="how a tenant's agent is given the policy (v95): "
+                                       "shown, or set")
+    pm.add_argument("tenant_id")
+    pm.add_argument("mode", nargs="?", choices=(*POLICY_MODES, "default"),
+                    help="default: PASAR_POLICY_MODE")
     ec = sub.add_parser("erase-customer", help="every conversation of a customer's, and her "
                                                 "world, erased")
     ec.add_argument("tenant_id")
@@ -221,6 +231,9 @@ def main(argv: list[str] | None = None) -> int:
             digest = seed_tenant(engine, args.tenant_id, args.name, args.world, budget)
             if args.retention_days is not None:
                 set_retention(engine, args.tenant_id, args.retention_days)
+            if args.policy_mode is not None:
+                from .runtime import set_tenant_policy
+                set_tenant_policy(engine, args.tenant_id, args.policy_mode)
             key_id, secret = create_key(engine, args.tenant_id)
             print(f"tenant {args.tenant_id}: world {args.world} ({digest})")
             print(f"API key {key_id} -- shown once, keep it:\n{secret}")
@@ -281,6 +294,22 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             print(f"{args.tenant_id}: " + (f"{days} days" if days else "the deployment's")
                   + " -- from the next sweep")
+        elif args.cmd == "policy":
+            from .runtime import set_tenant_policy, tenant_policy
+            if args.mode is None:
+                found, mode = tenant_policy(engine, args.tenant_id)
+                if not found:
+                    print(f"error: no tenant {args.tenant_id!r}", file=sys.stderr)
+                    return 2
+                print(f"{args.tenant_id}: {mode}" if mode is not None else
+                      f"{args.tenant_id}: the deployment's -- {settings.policy_mode}")
+                return 0
+            mode = None if args.mode == "default" else args.mode
+            if not set_tenant_policy(engine, args.tenant_id, mode):
+                print(f"error: no tenant {args.tenant_id!r}", file=sys.stderr)
+                return 2
+            print(f"{args.tenant_id}: " + (mode or f"the deployment's ({settings.policy_mode})")
+                  + " -- for the conversations it opens from now on")
         elif args.cmd == "erase-customer":
             from .erasure import erase_customer
             from .store import deadline

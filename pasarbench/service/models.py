@@ -66,12 +66,16 @@ class ModelSpec:
     temperature: float | None = 0.0
     max_tokens: int = 2048
     price_model: str = ""           # the price-book row, if not `model`
+    # Its requests mark what the provider is to cache (v95): Anthropic's
+    # messages API caches a prompt only up to a block marked cache_control.
+    cache_marks: bool = False
 
     def settings(self) -> dict[str, Any]:
         """What a conversation records about the model it ran on."""
         return {"provider": self.provider, "model": self.model, "api": self.api,
                 "base_url": self.base_url or None, "extra_body": dict(self.extra_body),
-                "temperature": self.temperature, "max_tokens": self.max_tokens}
+                "temperature": self.temperature, "max_tokens": self.max_tokens,
+                **({"cache_marks": True} if self.cache_marks else {})}
 
     @property
     def priced_as(self) -> tuple[str, str]:
@@ -543,6 +547,64 @@ class _MessagesStream:
 
 STREAMED = {"chat": _ChatStream, "messages": _MessagesStream}
 
+EPHEMERAL = {"type": "ephemeral"}
+
+
+@dataclass
+class Written(Usage):
+    """A call's usage with the tokens its provider wrote to its cache (v95),
+    which Anthropic charges apart: of the prompt's, not cached."""
+    written_tokens: int = 0
+
+
+def with_writes(api: str, answer: Any, resp: ModelResponse) -> ModelResponse:
+    """What Anthropic's messages API says it wrote to its cache
+    (`cache_creation_input_tokens`), kept with the usage the backend's parse()
+    read -- which counts those tokens in the prompt, as it does those read
+    from the cache, and not as cached. Any other API: as parse() read it."""
+    if api != "messages" or not isinstance(answer, dict):
+        return resp
+    w = (answer.get("usage") or {}).get("cache_creation_input_tokens")
+    u = resp.usage
+    if isinstance(w, int) and not isinstance(w, bool) and w > 0:
+        resp.usage = Written(u.prompt_tokens, u.completion_tokens, u.cached_tokens,
+                             min(w, max(u.prompt_tokens - u.cached_tokens, 0)))
+    return resp
+
+
+def marked(payload: dict[str, Any]) -> dict[str, Any]:
+    """A messages-API request marked for the provider's cache (v95).
+    Anthropic's messages API caches a prompt only up to a block marked
+    `cache_control`, and reads it back for a later request whose prompt
+    begins the same way up to a mark: a request that marks nothing is never
+    served from the cache -- the benchmark's Claude Haiku 5.5, sent as
+    every model is, had 0.9% of its prompt tokens served from one where its
+    eleven other models had 56-88%. Marked here: the system prompt, as one
+    text block -- the tools render before it, and the two are the same in
+    every request of a conversation --, and the conversation's last block,
+    which the next request reads back and marks its own past (two marks of
+    the four a request may carry; the next is two or three blocks on, well
+    within the twenty the provider looks back). A customer's text goes as
+    one text block, as the API reads a string anyway, in every request:
+    a message is the same bytes whether or not it is the one marked. What
+    is marked is the request's, not the benchmark's: its backend builds
+    the request as it always has, and this marks the service's copy."""
+    out = dict(payload)
+    if isinstance(out.get("system"), str) and out["system"]:
+        out["system"] = [{"type": "text", "text": out["system"], "cache_control": EPHEMERAL}]
+    messages = []
+    for m in out.get("messages") or []:
+        content = m.get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        messages.append({**m, "content": list(content) if isinstance(content, list)
+                         else content})
+    if messages and isinstance(messages[-1]["content"], list) and messages[-1]["content"]:
+        last = messages[-1]["content"]
+        last[-1] = {**last[-1], "cache_control": EPHEMERAL}
+    out["messages"] = messages
+    return out
+
 
 class Registry:
     """The models this deployment offers (PASAR_MODELS) and how to call each."""
@@ -606,7 +668,7 @@ class Registry:
             inner = B.AnthropicBackend(base_url=spec.base_url, **common)
         else:
             inner = B.ResponsesBackend(base_url=spec.base_url, **common)
-        return _Unhalted(inner, B, self.transport, spec.api)
+        return _Unhalted(inner, B, self.transport, spec.api, marks=spec.cache_marks)
 
 
 class _Unhalted:
@@ -617,8 +679,9 @@ class _Unhalted:
     coroutine."""
 
     def __init__(self, inner: Any, backends: Any, transport: Transport | None = None,
-                 api: str = ""):
+                 api: str = "", marks: bool = False):
         self.inner, self._b = inner, backends
+        self.marks = marks                    # marked for the provider's cache (v95)
         self.transport = transport or Transport()
         self.name = inner.name
         self.model = inner.model
@@ -638,6 +701,8 @@ class _Unhalted:
         parse() reads what a streamed answer was, as it reads a whole one."""
         self._b._HALTED.pop(self._b._host(self.inner.base_url), None)
         url, payload, headers = self.inner.request(messages, tools)
+        if self.marks:
+            payload = marked(payload)
         if on_delta is None or not self.streams:
             return self.whole(url, await self.transport.post(url, payload, headers))
         answer, held, saw_text = STREAMED[self.api](url), [""], [False]
@@ -674,14 +739,20 @@ class _Unhalted:
             raise ConnectionResetError("Connection reset: the stream ended before its answer did")
         if held[0]:
             on_delta(held[0])
-        return self.inner.parse(answer.whole())
+        folded = answer.whole()
+        return with_writes(self.api, folded, self.inner.parse(folded))
 
     def whole(self, url: str, answer: Any) -> ModelResponse:
         """A whole answer, as parse() reads it -- but an error a provider sent
         with a 200 is its error (v87), as it is inside a stream."""
         if isinstance(answer, dict) and answer.get("error"):
             raise _in_stream(url, answer["error"])
-        return self.inner.parse(answer)
+        return with_writes(self.api, answer, self.inner.parse(answer))
+
+
+def _host_of(url: str) -> str:
+    import urllib.parse
+    return (urllib.parse.urlparse(str(url)).hostname or "").lower()
 
 
 def load_models_file(path: str) -> list[ModelSpec]:
@@ -694,12 +765,20 @@ def load_models_file(path: str) -> list[ModelSpec]:
             if not str(d["base_url"]).startswith(("https://", "http://localhost",
                                                   "http://127.0.0.1")):
                 raise ValueError("base_url must be https (or a local server)")
+            # Anthropic's own API marks by default; another endpoint that
+            # speaks it (a gateway's) when its entry says so (v95).
+            marks = d.get("cache_marks", d["api"] == "messages" and _host_of(
+                d["base_url"]) == "api.anthropic.com")
+            if not isinstance(marks, bool):
+                raise ValueError("cache_marks is true or false")
+            if marks and d["api"] != "messages":
+                raise ValueError("cache_marks: the messages API's (Anthropic's) alone")
             out.append(ModelSpec(name=d["name"], provider=d["provider"], model=d["model"],
                                  api=d["api"], base_url=d["base_url"].rstrip("/"),
                                  extra_body=dict(d.get("extra_body") or {}),
                                  temperature=d.get("temperature", 0.0),
                                  max_tokens=int(d.get("max_tokens", 2048)),
-                                 price_model=d.get("price_model", "")))
+                                 price_model=d.get("price_model", ""), cache_marks=marks))
         except (KeyError, TypeError, ValueError) as e:
             raise ModelError(f"{path}: model {i}: {e}") from e
     return out

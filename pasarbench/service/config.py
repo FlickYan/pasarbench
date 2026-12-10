@@ -11,7 +11,8 @@ registry (models.py), each from its own provider's variables only.
     PASAR_MODELS                  the models tenants may ask for, comma-separated;
                                   "scripted:*" allows every reference solution
     PASAR_MODELS_FILE             a JSON file of more model presets (models.py)
-    PASAR_POLICY_MODE             preload
+    PASAR_POLICY_MODE             preload (or preload-named, jit); a tenant's own
+                                  (PUT /v1/policy, v95) in its place
     PASAR_STRICT_MONEY            1: the platform refuses a refund past what was paid
     PASAR_MAX_STEPS_PER_TURN      16 model calls a turn
     PASAR_MAX_TOOL_CALLS_PER_TURN 24
@@ -166,6 +167,12 @@ def usd_to_picousd(usd: str) -> int:
     return int(Decimal(usd) * 10 ** 12)
 
 
+
+# How the agent is given the policy (harness/prompts.py): the whole policy in
+# its prompt, the same with the tools it describes named, or none of it and
+# looked up (search_policy). The deployment's, and since v95 a tenant's own.
+POLICY_MODES = ("preload", "preload-named", "jit")
+
 @dataclass
 class Settings:
     database_url: str = "sqlite:///data/pasar.db"
@@ -279,7 +286,7 @@ class Settings:
         return s
 
     def validate(self) -> None:
-        if self.policy_mode not in ("preload", "jit", "preload-named"):
+        if self.policy_mode not in POLICY_MODES:
             raise ValueError(f"PASAR_POLICY_MODE {self.policy_mode!r}: preload, jit or "
                              f"preload-named")
         if self.max_concurrent_turns < 1 or self.threads < 1:

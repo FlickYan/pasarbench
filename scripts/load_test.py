@@ -61,7 +61,16 @@ mock does: its first chunk after 300 ms, each next one -- about a token --
 when it does not. --stream asks for each turn as Server-Sent Events and
 reports when its first text arrived (first_text_ms): a model.delta, or, from
 a server that does not stream its model's tokens, the model.call that
-carries the reply. (v87)
+carries the reply. (v87) The stand-in keeps a prompt cache as DeepSeek's
+is, a prefix seen before in whole blocks (256 characters), and the run
+reports what it served (provider_cache): of every request, of a
+conversation's first, of the rest, and the characters a turn sent it that
+it had not seen. (v95)
+
+    python scripts/load_test.py ... --policy-mode jit
+
+gives each tenant its own policy mode, which its conversations open in.
+(v95)
 
     python scripts/load_test.py ... --customer-tokens
 
@@ -575,14 +584,54 @@ def standin(port: int, first_ms: float, chunk_ms: float) -> None:
                     for part in (args[:len(args) // 2], args[len(args) // 2:])]
         return out or [{"role": "assistant", "content": ""}]
 
+    # Its prompt cache (v95), as DeepSeek's is: a prefix of a prompt seen
+    # before, in whole blocks of BLOCK characters (DeepSeek's are 64 tokens;
+    # here 256 characters, the mock's four a token). The prompt is what the
+    # request carries in the order a chat template renders it -- the tools,
+    # then each message as it was sent, a tool call's arguments as their
+    # string -- so a byte changed anywhere ends what is served from the
+    # cache there. A block is known by a digest of it and every block before
+    # it: a request is served the longest run of known blocks from its start.
+    import hashlib
+    BLOCK = 256
+    seen: set[bytes] = set()
+    stats = {"requests": 0, "chars": 0, "cached_chars": 0,
+             "first_requests": 0, "first_chars": 0, "first_cached_chars": 0}
+
+    def cached(body: dict) -> tuple[int, int]:
+        prompt = "\n".join([json.dumps(body.get("tools") or [], ensure_ascii=False)]
+                           + [json.dumps(m, ensure_ascii=False)
+                              for m in body.get("messages") or []]).encode()
+        chain, hit, known = b"", 0, True
+        for i in range(0, len(prompt) - BLOCK + 1, BLOCK):
+            chain = hashlib.blake2b(chain + prompt[i:i + BLOCK], digest_size=16).digest()
+            if known and chain in seen:
+                hit = i + BLOCK
+            else:
+                known = False
+                seen.add(chain)
+        first = not any(m.get("role") == "assistant" for m in body.get("messages") or [])
+        stats["requests"] += 1
+        stats["chars"] += len(prompt)
+        stats["cached_chars"] += hit
+        if first:
+            stats["first_requests"] += 1
+            stats["first_chars"] += len(prompt)
+            stats["first_cached_chars"] += hit
+        return len(prompt), hit
+
     async def health(_request: Any) -> Any:
         return JSONResponse({"ok": True})
+
+    async def provider_stats(_request: Any) -> Any:
+        return JSONResponse(stats)
 
     async def chat(request: Any) -> Any:
         body = await request.json()
         resp = agent.respond(messages(body.get("messages") or []), body.get("tools") or [])
         pieces = deltas(resp.content or "", resp.tool_calls)
-        usage = {"prompt_tokens": resp.usage.prompt_tokens,
+        chars, hit = cached(body)
+        usage = {"prompt_tokens": chars // 4, "prompt_cache_hit_tokens": hit // 4,
                  "completion_tokens": resp.usage.completion_tokens}
         finish = "tool_calls" if resp.tool_calls else "stop"
         if not body.get("stream"):
@@ -618,6 +667,7 @@ def standin(port: int, first_ms: float, chunk_ms: float) -> None:
 
     app = Starlette()
     app.add_route("/health", health, methods=["GET"])
+    app.add_route("/stats", provider_stats, methods=["GET"])
     app.add_route("/v1/chat/completions", chat, methods=["POST"])
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
@@ -677,6 +727,9 @@ def main() -> int:
     ap.add_argument("--standin", nargs=3, help=argparse.SUPPRESS)    # port first chunk
     ap.add_argument("--daily-budget", metavar="USD",
                     help="each tenant a daily budget of USD, which no run reaches (v94)")
+    ap.add_argument("--policy-mode", choices=("preload", "preload-named", "jit"),
+                    help="each tenant's own policy mode, and the deployment's (v95; a "
+                         "server before it opens in the deployment's)")
     ap.add_argument("--helpdesk", type=float, metavar="MS",
                     help="a stand-in helpdesk answering each ticket after MS ms: every "
                          "tenant's set to it, the server's relay delivering (v93); reports "
@@ -733,6 +786,10 @@ def main() -> int:
         env["PASAR_TOKEN_SECRET"] = secrets.token_urlsafe(36)      # the run's own
     if args.helpdesk is not None and not env.get("PASAR_RELAY_SECRET"):
         env["PASAR_RELAY_SECRET"] = secrets.token_urlsafe(36)      # the run's own
+    if args.policy_mode:
+        # The deployment's too: a server before v95 takes no mode a tenant's
+        # own and opens in the deployment's -- a run beside it in the same.
+        env["PASAR_POLICY_MODE"] = args.policy_mode
     py = sys.executable
     root = Path(args.root).resolve() if args.root else ROOT
     env["PYTHONPATH"] = os.pathsep.join([str(root), *filter(None, [env.get("PYTHONPATH")])])
@@ -822,7 +879,9 @@ def main() -> int:
                            json={"tenant_id": f"load-{run_id}-{n}", "name": "load test",
                                  "world": f"synthetic:{args.customers}",
                                  **({"daily_budget_usd": args.daily_budget}
-                                    if args.daily_budget else {})})
+                                    if args.daily_budget else {}),
+                                 **({"policy_mode": args.policy_mode}
+                                    if args.policy_mode else {})})
             r.raise_for_status()
             signer = None
             if args.customer_tokens or (flood_n and n == 0):
@@ -989,6 +1048,8 @@ def main() -> int:
         before, why_not = statements(args.database_url) if args.statements else (None, None)
         sampler = sample_round_trips(args.database_url, relayed) if relayer else None
         relay0 = process_cpu(relayer.pid) if relayer else None
+        # The stand-in's prompt cache as the turns start (v95).
+        cache0 = httpx.get(f"http://127.0.0.1:{sport}/stats").json() if provider else None
         t0 = time.perf_counter()
         floods = [threading.Thread(target=flood) for _ in range(flood_n)]
         for t in floods:
@@ -999,6 +1060,17 @@ def main() -> int:
         for t in threads:
             t.join()
         wall = time.perf_counter() - t0
+        cache_out = None
+        if provider is not None:
+            cache1 = httpx.get(f"http://127.0.0.1:{sport}/stats").json()
+            d = {k: cache1[k] - cache0[k] for k in cache1}
+            later = {k: d[k] - d["first_" + k] for k in ("requests", "chars", "cached_chars")}
+            share = (lambda a, b: round(a / b, 4) if b else None)
+            cache_out = {**d, "share": share(d["cached_chars"], d["chars"]),
+                         "first_share": share(d["first_cached_chars"], d["first_chars"]),
+                         "later_share": share(later["cached_chars"], later["chars"]),
+                         "uncached_chars": d["chars"] - d["cached_chars"],
+                         "later_uncached_chars": later["chars"] - later["cached_chars"]}
         flooding.set()
         for t in floods:
             t.join()
@@ -1087,6 +1159,7 @@ def main() -> int:
             "turn_ms_mean": round(statistics.mean(latencies) * 1000, 1) if latencies else None,
             "stream": args.stream, "provider": args.provider,
             "customer_tokens": args.customer_tokens, "keys": args.keys,
+            "policy_mode": args.policy_mode,
             "rate": args.rate, "customer_limits": args.customer_limits,
             "flood": ({"threads": flood_n, "kind": flood_kind,
                        "statuses": {str(k): v for k, v in flooded.items()},
@@ -1110,6 +1183,8 @@ def main() -> int:
                                      else None)),
             "db_round_trip": {**rtt, "during_run": sampled} if rtt else None,
             "relay": relayed_out,
+            "provider_cache": ({**cache_out, "uncached_chars_per_turn": round(
+                cache_out["uncached_chars"] / ok, 1) if ok else None} if cache_out else None),
             "root": str(root),
         }
         print(json.dumps(out, indent=2))

@@ -47,13 +47,23 @@ class Price:
     input: int          # microdollars per million tokens = picodollars per token
     cached: int
     output: int
+    # What a token written to the provider's cache costs, where it is charged
+    # apart (v95: Anthropic's, 1.25 times its input); None: as input.
+    written: int | None = None
 
 
-def cost_picousd(prompt: int, cached: int, completion: int, price: Price | None) -> int:
+def cost_picousd(prompt: int, cached: int, completion: int, price: Price | None,
+                 written: int = 0) -> int:
+    """A call's cost. `prompt` is every prompt token -- those read from the
+    provider's cache (`cached`) and those written to it (`written`, v95)
+    among them -- each at its own rate."""
     if price is None:
         return 0
     cached = min(max(cached, 0), max(prompt, 0))
-    return (prompt - cached) * price.input + cached * price.cached + completion * price.output
+    written = min(max(written, 0), prompt - cached)
+    rate = price.input if price.written is None else price.written
+    return ((prompt - cached - written) * price.input + written * rate
+            + cached * price.cached + completion * price.output)
 
 
 def usd(picousd: int) -> str:
@@ -114,7 +124,8 @@ def price_for(conn: Connection, provider: str, model: str, on: str | None = None
     if r is None:
         return None
     return Price(r.price_id, r.provider, r.model, r.input_microusd_per_mtok,
-                 r.cached_microusd_per_mtok, r.output_microusd_per_mtok)
+                 r.cached_microusd_per_mtok, r.output_microusd_per_mtok,
+                 r.cache_write_microusd_per_mtok)
 
 
 _sd = S.spend_days

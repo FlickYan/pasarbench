@@ -12,6 +12,7 @@ customers the agent.
     POST /v1/customers/{user_id}/erase         every conversation of hers, erased (v89), and
                                                her world (v91)
     GET|PUT /v1/retention                      how long what customers said is kept (v89)
+    GET|PUT /v1/policy                         how its agent is given the policy (v95)
     GET  /v1/usage                             the ledger, by model, day or conversation
     /v1/admin/...                              tenants, keys, replay, the outbox and where a
                                                tenant's tickets are delivered (v93), a profile
@@ -45,7 +46,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import InvalidOperation
-from typing import Annotated, Any, AsyncIterator
+from typing import Annotated, Any, AsyncIterator, Literal
 
 import anyio
 import anyio.to_thread
@@ -63,14 +64,15 @@ from . import errors as E
 from . import relay as R
 from . import schema as S
 from .auth import Idempotency, KeyCache, create_key, request_hash, revoke_key
-from .config import RETENTION_MAX_DAYS, Settings, usd_to_picousd
+from .config import POLICY_MODES, RETENTION_MAX_DAYS, Settings, usd_to_picousd
 from .costs import seed_prices, usage_report
 from .limits import Deployment, LocalRate, customer_bucket, reserve
 from .observability import Metrics, configure_logging, watch_loop
 from .profiling import MAX_SECONDS, Busy, Sampler, running
 from .replay import replay_tenant
 from .resilience import TenantLimits
-from .runtime import LeaseLost, Runtime, Turn, iso, utcnow
+from .runtime import (LeaseLost, Runtime, Turn, iso, set_tenant_policy, tenant_policy,
+                      utcnow)
 from .tokens import Caller, Tokens, create_token_key, revoke_token_key
 from .store import (SQLITE_BUSY_SECONDS, DatabaseSilent, deadline, is_sqlite, make_engine,
                     seed_tenant, slices, transaction, unavailable)
@@ -290,6 +292,10 @@ class UsageRow(BaseModel):
     cost_usd: str
 
 
+# How the agent is given the policy (config.POLICY_MODES; v95).
+PolicyMode = Literal[POLICY_MODES]
+
+
 class NewTenant(BaseModel):
     tenant_id: str = Field(pattern=TENANT_ID)
     name: Text = Field(min_length=1, max_length=200)
@@ -301,6 +307,9 @@ class NewTenant(BaseModel):
                                         "is kept, in days from a conversation's last turn "
                                         "or closing (v89); default: the deployment's "
                                         "PASAR_RETENTION_DAYS")
+    policy_mode: PolicyMode | None = Field(None, description="how its agent is given the "
+                                           "policy (v95); default: the deployment's "
+                                           "PASAR_POLICY_MODE")
 
 
 class TenantCreated(BaseModel):
@@ -343,6 +352,20 @@ class Retention(BaseModel):
 
 class SetRetention(BaseModel):
     days: Days | None = Field(description="1 to 3650; null: the deployment's period")
+
+
+class Policy(BaseModel):
+    policy_mode: str | None = Field(description="the tenant's own; null: the deployment's")
+    deployment_mode: str = Field(description="PASAR_POLICY_MODE")
+    effective_mode: str = Field(description="what a conversation opened now is given")
+
+
+class SetPolicy(BaseModel):
+    policy_mode: PolicyMode | None = Field(
+        description="preload: the whole policy in the agent's prompt; preload-named: the "
+                    "same, with the tools it describes named; jit: none of it, looked up "
+                    "with search_policy (no run of the benchmark has measured it); null: "
+                    "the deployment's")
 
 
 class OutboxAck(BaseModel):
@@ -971,10 +994,14 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                                                 silence.since is not None) else ready
             with deadline(READY_SECONDS), probe.connect() as conn:
                 conn.execute(text("SELECT 1"))
-                # The newest table a turn's statements name (0008, v94): a
-                # process started before `migrate` is not ready, where it
-                # answered ready and failed every turn (v94's review).
-                return inspect(conn).has_table("spend_days")
+                # The newest table a turn's statements name (0008, v94), and
+                # the newest columns an opening and a model call write (0009,
+                # v95): a process started before `migrate` is not ready, where
+                # it answered ready and failed every turn (v94's review).
+                look = inspect(conn)
+                return look.has_table("spend_days") and "policy_mode" in {
+                    c["name"] for c in look.get_columns("tenants")} and "cache_write_tokens" in {
+                    c["name"] for c in look.get_columns("usage_ledger")}
         try:
             with anyio.fail_after(READY_SECONDS):
                 migrated = await anyio.to_thread.run_sync(check, abandon_on_cancel=True)
@@ -1324,6 +1351,25 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         erasure.set_retention(engine, tenant_id, body.days)
         return retention_view(body.days)
 
+    def policy_view(mode: str | None) -> dict[str, Any]:
+        return {"policy_mode": mode, "deployment_mode": settings.policy_mode,
+                "effective_mode": mode or settings.policy_mode}
+
+    @app.get("/v1/policy", response_model=Policy, tags=["conversations"],
+             responses=TOKEN_ERRORS)
+    def get_policy(tenant_id: Tenant) -> Any:
+        """How the tenant's agent is given the policy (v95)."""
+        return policy_view(tenant_policy(engine, tenant_id)[1])
+
+    @app.put("/v1/policy", response_model=Policy, tags=["conversations"],
+             responses=TOKEN_ERRORS)
+    def put_policy(body: SetPolicy, tenant_id: Tenant) -> Any:
+        """The tenant's own policy mode (null: the deployment's), for the
+        conversations it opens from now on: one already open keeps the
+        prompt it was opened with."""
+        set_tenant_policy(engine, tenant_id, body.policy_mode)
+        return policy_view(body.policy_mode)
+
     # --- the operator -------------------------------------------------------
     Operator = Depends(operator)
 
@@ -1347,6 +1393,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             raise E.BadRequest(str(e)) from None
         if body.retention_days is not None:
             erasure.set_retention(engine, body.tenant_id, body.retention_days)
+        if body.policy_mode is not None:
+            set_tenant_policy(engine, body.tenant_id, body.policy_mode)
         key_id, secret = create_key(engine, body.tenant_id)
         return {"tenant_id": body.tenant_id, "world": body.world, "world_digest": digest,
                 "key_id": key_id, "api_key": secret}

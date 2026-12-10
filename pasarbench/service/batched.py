@@ -105,6 +105,7 @@ def _step(spent: bool = False) -> Any:
         provider=_p("l_provider", String), model=_p("l_model", String),
         price_id=_p("l_price", String), prompt_tokens=_p("d_prompt", lg.c.prompt_tokens.type),
         cached_tokens=_p("d_cached", lg.c.cached_tokens.type),
+        cache_write_tokens=_p("d_written", lg.c.cache_write_tokens.type),
         completion_tokens=_p("d_completion", lg.c.completion_tokens.type),
         estimated=_p("l_estimated", Boolean), cost_picousd=_p("d_cost", lg.c.cost_picousd.type),
         latency_ms=_p("l_latency", Integer), served_model=_p("l_served", String),

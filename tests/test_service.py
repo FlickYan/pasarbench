@@ -2009,7 +2009,7 @@ def test_one_statement_steps():
             return got
 
     ledger = {"l_tenant": "acme", "l_turn": 1, "l_provider": "mock", "l_model": "mock",
-              "l_price": None, "d_prompt": 1, "d_cached": 0, "d_completion": 1,
+              "l_price": None, "d_prompt": 1, "d_cached": 0, "d_written": 0, "d_completion": 1,
               "l_estimated": False, "d_cost": 0, "l_latency": 1, "l_served": None,
               "m_seq": 1, "m_content": "x", "m_tool_calls": None, "e_payload": {}}
     before = written()
@@ -3660,6 +3660,7 @@ ROUTES = {
     ("GET", "/v1/usage"),
     ("POST", "/v1/conversations/{cid}/erase"), ("POST", "/v1/customers/{user_id}/erase"),
     ("GET", "/v1/retention"), ("PUT", "/v1/retention"),
+    ("GET", "/v1/policy"), ("PUT", "/v1/policy"),                      # v95
     ("POST", "/v1/admin/tenants"), ("POST", "/v1/admin/tenants/{tenant_id}/keys"),
     ("POST", "/v1/admin/keys/{key_id}/revoke"), ("GET", "/v1/admin/tenants/{tenant_id}/replay"),
     ("POST", "/v1/admin/tenants/{tenant_id}/token-keys"),
@@ -4225,7 +4226,9 @@ def test_customer_tokens(kind: str = "sqlite"):
                        # v89: the storefront's, refused her token
                        ("post", "/v1/conversations/{cid}/erase"),
                        ("post", "/v1/customers/{user_id}/erase"),
-                       ("get", "/v1/retention"), ("put", "/v1/retention")}
+                       ("get", "/v1/retention"), ("put", "/v1/retention"),
+                       # v95: the storefront's, refused her token
+                       ("get", "/v1/policy"), ("put", "/v1/policy")}
         wrong403 = sorted((m, p) for p, ops in doc.items() for m, op in ops.items()
                           if ("403" in op.get("responses", {})) != ((m, p) in hers_routes))
         check("the API's document says 403 where a customer's token may hear it, and nowhere "
@@ -12978,6 +12981,843 @@ def test_postgres_api():
 
 # ---------------------------------------------------------------------------
 
+def test_cached_prefix(kind: str = "sqlite"):
+    """v95: what a conversation sends its provider begins, request after
+    request, with what it sent before -- from one step to the next, from one
+    turn to the next, from the history a process kept and from the history
+    another reads back -- in each API's wire format, so that a provider's
+    prompt cache can serve all of it. On PostgreSQL a tool call's arguments
+    are kept by JSONB, shorter keys first: v94 sent them in the model's
+    order within the turn and in JSONB's after, and the next turn's first
+    request differed from there on. And Anthropic's messages API, which
+    caches only up to a marked block: the system prompt and the last block
+    marked, every message's bytes the same whether or not it is the one
+    marked."""
+    print(f"cached prefix ({kind})")
+    import copy
+
+    from sqlalchemy import select
+
+    from pasarbench.harness import backends as B
+    from pasarbench.service import schema as S
+    from pasarbench.service.store import transaction
+    _paid, _pay, proc, users = demo_orders()
+    user, order = proc["user_id"], proc["order_id"]
+    digits = users[user]["phone"][-4:]
+    models = os.path.join(TMP, f"prefix-{kind}.json")
+    with open(models, "w") as f:
+        f.write(json.dumps([
+            {"name": f"w-{api}", "provider": "wire", "model": "wire-1", "api": api,
+             "base_url": "http://127.0.0.1:9/v1", **({"cache_marks": True}
+                                                     if api == "messages" else {})}
+            for api in ("chat", "messages", "responses")]))
+    engine, url = database(kind, "prefix")
+    with transaction(engine, write=True) as conn:
+        # Picodollars a token: a cache write dearer than input, as Anthropic's is.
+        conn.execute(S.price_book.insert().values(
+            price_id="wire:wire-1:2026-01-01", provider="wire", model="wire-1",
+            input_microusd_per_mtok=1000, cached_microusd_per_mtok=100,
+            output_microusd_per_mtok=5000, cache_write_microusd_per_mtok=1250,
+            effective_from="2026-01-01", source="tests: a provider on the wire"))
+    names = ("mock", "w-chat", "w-messages", "w-responses")
+
+    class Wire:
+        """A provider: each request recorded as it was sent, answered with
+        the next of `script` in the request's API's shape."""
+
+        def __init__(self):
+            self.sent, self.script, self.n = [], [], 0
+
+        def answer(self, url, payload):
+            self.sent.append((url, json.loads(json.dumps(payload)), copy.deepcopy(payload)))
+            self.n += 1
+            what = self.script.pop(0)
+            cid = f"call_{self.n:03d}"
+            if url.endswith("/chat/completions"):
+                msg = ({"role": "assistant", "content": what[1]} if what[0] == "reply" else
+                       {"role": "assistant", "content": None, "tool_calls": [
+                           {"id": cid, "type": "function", "function": {
+                               "name": what[1], "arguments": json.dumps(what[2])}}]})
+                return {"choices": [{"index": 0, "message": msg, "finish_reason":
+                                     "stop" if what[0] == "reply" else "tool_calls"}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 5}}
+            if url.endswith("/messages"):
+                block = ({"type": "text", "text": what[1]} if what[0] == "reply" else
+                         {"type": "tool_use", "id": cid, "name": what[1], "input": what[2]})
+                return {"content": [block], "stop_reason": "end_turn" if what[0] == "reply"
+                        else "tool_use", "usage": {"input_tokens": 10, "output_tokens": 5,
+                                                   "cache_read_input_tokens": 80,
+                                                   "cache_creation_input_tokens": 10}}
+            item = ({"type": "message", "content": [{"type": "output_text", "text": what[1]}]}
+                    if what[0] == "reply" else
+                    {"type": "function_call", "call_id": cid, "name": what[1],
+                     "arguments": json.dumps(what[2])})
+            return {"output": [item], "status": "completed",
+                    "usage": {"input_tokens": 100, "output_tokens": 5}}
+
+        async def post(self, url, payload, headers, timeout=120.0):
+            return self.answer(url, payload)
+
+        async def stream(self, url, payload, headers, on_event, timeout=120.0,
+                         coalesce_after=None):
+            whole = self.answer(url, payload)
+            if not url.endswith("/messages"):
+                return whole                     # whole: read as post() is
+            # Anthropic's, streamed: what it read and wrote said as it starts.
+            u = whole["usage"]
+
+            def send(name, obj):
+                on_event(name, json.dumps(obj))
+            send("message_start", {"type": "message_start", "message": {
+                "id": "msg", "type": "message", "role": "assistant", "model": "wire-1",
+                "content": [], "stop_reason": None, "usage": {**u, "output_tokens": 1}}})
+            for k, b in enumerate(whole["content"]):
+                if b["type"] == "text":
+                    send("content_block_start", {"type": "content_block_start", "index": k,
+                                                 "content_block": {"type": "text", "text": ""}})
+                    send("content_block_delta", {"type": "content_block_delta", "index": k,
+                                                 "delta": {"type": "text_delta",
+                                                           "text": b["text"]}})
+                else:
+                    send("content_block_start", {"type": "content_block_start", "index": k,
+                                                 "content_block": {"type": "tool_use",
+                                                                   "id": b["id"],
+                                                                   "name": b["name"],
+                                                                   "input": {}}})
+                    send("content_block_delta", {"type": "content_block_delta", "index": k,
+                                                 "delta": {"type": "input_json_delta",
+                                                           "partial_json": json.dumps(
+                                                               b["input"])}})
+                send("content_block_stop", {"type": "content_block_stop", "index": k})
+            send("message_delta", {"type": "message_delta",
+                                   "delta": {"stop_reason": whole["stop_reason"]},
+                                   "usage": {"output_tokens": u["output_tokens"]}})
+            send("message_stop", {"type": "message_stop"})
+            return None
+
+        async def aclose(self):
+            pass
+
+    wire = Wire()
+    app = make_app(engine, url, models=names, models_file=models)
+    other = make_app(engine, url, models=names, models_file=models)   # another process
+    for a in (app, other):
+        a.state.runtime.registry.transport = wire
+    turns = [
+        (f"my order {order}, digits {digits}", [
+            ("call", "verify_identity", {"user_id": user, "phone_last4": digits}),
+            ("call", "get_order", {"order_id": order}), ("reply", "Found it.")]),
+        ("please cancel it", [
+            ("call", "cancel_order", {"order_id": order, "reason": "changed my mind"}),
+            ("reply", "Cancelled.")]),
+        ("I want a person", [
+            ("call", "escalate_to_human", {"order_id": order, "category": "other",
+                                           "reason": "she asked for a person"}),
+            ("call", "list_user_orders", {"user_id": user, "status": "processing"}),
+            ("reply", "Passed on.")]),
+        ("thanks", [("reply", "You're welcome.")]),
+    ]
+
+    def text(x):
+        return json.dumps(x, ensure_ascii=False)
+
+    def unmarked(x):
+        if isinstance(x, dict):
+            return {k: unmarked(v) for k, v in x.items() if k != "cache_control"}
+        if isinstance(x, list):
+            return [unmarked(v) for v in x]
+        return x
+
+    def parts(api, body):
+        """(what every request of a conversation shares, its messages)."""
+        body = unmarked(body)
+        if api == "chat":
+            return text(body.get("tools")), body["messages"]
+        if api == "messages":
+            return text([body.get("tools"), body.get("system")]), body["messages"]
+        return text([body.get("tools"), body.get("instructions")]), body["input"]
+
+    sent: dict = {}
+    with client(app) as c, client(other) as c2:
+        h = tenant(c, "acme")
+        for name in names[1:]:
+            api = name[2:]
+            cid = c.post("/v1/conversations", headers=h,
+                         json={"user_id": user, "model": name}).json()["conversation_id"]
+            start = len(wire.sent)
+            for n, (said, script) in enumerate(turns):
+                wire.script = list(script)
+                if n == 2:
+                    # The history this process kept, forgotten: read back.
+                    app.state.runtime.histories.forget(cid)
+                    with c.stream("POST", f"/v1/conversations/{cid}/messages?stream=true",
+                                  headers=h, json={"content": said}) as r:
+                        for _ in r.iter_bytes():
+                            pass
+                    ok = r.status_code == 200
+                else:
+                    who = c2 if n == 3 else c           # the last turn: another process
+                    r = who.post(f"/v1/conversations/{cid}/messages", headers=h,
+                                 json={"content": said})
+                    ok = r.status_code == 200 and r.json()["stop_reason"] == "replied"
+                check(f"{api}: turn {n + 1} ran its script", ok and not wire.script,
+                      (r.status_code, wire.script))
+            sent[api] = (cid, wire.sent[start:])
+
+        for api, (cid, reqs) in sent.items():
+            check(f"{api}: nine requests, one a step", len(reqs) == 9, len(reqs))
+            broke = []
+            for i in range(1, len(reqs)):
+                (same_a, msgs_a), (same_b, msgs_b) = parts(api, reqs[i - 1][1]), parts(
+                    api, reqs[i][1])
+                if same_a != same_b:
+                    broke.append((i, "tools/system"))
+                elif len(msgs_b) <= len(msgs_a) or [text(m) for m in msgs_b[:len(msgs_a)]] \
+                        != [text(m) for m in msgs_a]:
+                    at = next((j for j, (x, y) in enumerate(zip(msgs_a, msgs_b))
+                               if text(x) != text(y)), len(msgs_a))
+                    broke.append((i, at, text(msgs_a[at])[:160] if at < len(msgs_a) else None,
+                                  text(msgs_b[at])[:160] if at < len(msgs_b) else None))
+            check(f"{api}: every request begins with the one before it, byte for byte -- "
+                  f"steps, turns, the history kept, the history read back, another process",
+                  not broke, broke[:2])
+            # The order a call's arguments are sent in, from the step after it:
+            # JSONB's on PostgreSQL (shorter keys first), the model's on SQLite.
+            body = reqs[4][1]                   # turn 2's second request: after cancel_order
+            blob = text(body)
+            want = ('"reason": "changed my mind", "order_id": ' if kind == "postgres"
+                    else f'"order_id": "{order}", "reason": "changed my mind"')
+            check(f"{api}: a call's arguments sent back as the database keeps them "
+                  f"({'JSONB' if kind == 'postgres' else 'JSON'}'s order)",
+                  want.replace('"', '\\"') in blob or want in blob, blob[blob.find("cancel"):][:200])
+            if api == "chat":
+                ids = {B.conversation_id(r[1]["messages"]) for r in reqs}
+                check("chat: the routing id xAI is sent (x-grok-conv-id, from the first two "
+                      "messages) the same in every request of the conversation",
+                      len(ids) == 1, ids)
+            marks = [sum(text(r[2]).count('"cache_control"') for _ in [0]) for r in reqs]
+            with engine.connect() as conn:
+                rows = conn.execute(select(
+                    S.usage_ledger.c.prompt_tokens, S.usage_ledger.c.cached_tokens,
+                    S.usage_ledger.c.cache_write_tokens, S.usage_ledger.c.cost_picousd).where(
+                    S.usage_ledger.c.conversation_id == cid)).all()
+                said = [p.get("cache_write_tokens") for p in conn.execute(
+                    select(S.events.c.payload).where(S.events.c.conversation_id == cid,
+                                                     S.events.c.type == "model.call")
+                ).scalars()]
+            if api != "messages":
+                check(f"{api}: nothing marked for a cache", not any(marks), marks)
+                check(f"{api}: its ledger -- 100 prompt tokens at the input rate, none written "
+                      f"to a cache, none said written", len(rows) == 9 and all(
+                          tuple(x) == (100, 0, 0, 100 * 1000 + 5 * 5000) for x in rows)
+                      and said == [None] * 9, (rows[:2], said[:2]))
+                continue
+            check("messages: two marks a request -- the system prompt and the last block",
+                  marks == [2] * len(reqs), marks)
+            last_marked = all(
+                r[2]["system"][-1].get("cache_control") == {"type": "ephemeral"}
+                and r[2]["messages"][-1]["content"][-1].get("cache_control")
+                == {"type": "ephemeral"} for r in reqs)
+            check("…on the system prompt's block and the last message's last block",
+                  last_marked, [text(r[2]["messages"][-1])[:120] for r in reqs[:2]])
+            check("…every message's content as blocks, so that the one marked is the same "
+                  "bytes, unmarked, as it is in every later request",
+                  all(isinstance(m["content"], list) for r in reqs for m in r[2]["messages"]))
+            check("…the streamed turn's requests marked as the others",
+                  all(r[2].get("stream") is True for r in reqs[5:8]) and marks[5:8] == [2] * 3,
+                  [r[2].get("stream") for r in reqs])
+            # 10 input, 80 read, 10 written: each at its rate (the review's:
+            # the writes were charged as input, 1.25 times less than billed).
+            cost = 10 * 1000 + 10 * 1250 + 80 * 100 + 5 * 5000
+            check("…its ledger, streamed or not: the prompt the provider's three parts (10 + 80 "
+                  "read + 10 written), 80 of it cached, 10 written and charged at the write "
+                  "rate", len(rows) == 9 and all(tuple(x) == (100, 80, 10, cost) for x in rows),
+                  rows)
+            check("…and each model.call event says what was written", said == [10] * 9, said)
+            with engine.connect() as conn:
+                settings = conn.execute(select(S.conversations.c.model_settings).where(
+                    S.conversations.c.conversation_id == cid)).scalar()
+            check("…and the conversation records that its model marks the cache",
+                  settings.get("cache_marks") is True, settings)
+
+    # The models file: Anthropic's own API marks unless told not to; a
+    # gateway that speaks it when told to; no other API.
+    from pasarbench.service.models import ModelError, ModelSpec, load_models_file, marked
+    path = os.path.join(TMP, f"marks-{kind}.json")
+
+    def loaded(entries):
+        with open(path, "w") as f:
+            f.write(json.dumps(entries))
+        try:
+            return [m.cache_marks for m in load_models_file(path)]
+        except ModelError as e:
+            return str(e)
+    base = {"provider": "p", "model": "m"}
+    got = loaded([{**base, "name": "a", "api": "messages",
+                   "base_url": "https://api.anthropic.com/v1"},
+                  {**base, "name": "b", "api": "messages",
+                   "base_url": "https://api.anthropic.com/v1", "cache_marks": False},
+                  {**base, "name": "c", "api": "messages",
+                   "base_url": "https://opencode.ai/inference/go/v1"},
+                  {**base, "name": "d", "api": "messages",
+                   "base_url": "https://opencode.ai/inference/go/v1", "cache_marks": True},
+                  {**base, "name": "e", "api": "chat", "base_url": "https://api.x.ai/v1"}])
+    check("models file: Anthropic's API marks by default, not when told not to; a gateway "
+          "speaking it when told to; another API never", got == [True, False, False, True,
+                                                                False], got)
+    wrong = (loaded([{**base, "name": "f", "api": "chat", "base_url": "https://x.example",
+                      "cache_marks": True}]),
+             loaded([{**base, "name": "g", "api": "messages", "base_url": "https://x.example",
+                      "cache_marks": "yes"}]))
+    check("…cache_marks on another API, or not a boolean, refused",
+          all(isinstance(w, str) and "cache_marks" in w for w in wrong), wrong)
+    plain = {"model": "m", "system": "S", "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "x",
+                                           "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t",
+                                      "content": "ok"}]}]}
+    before = json.dumps(plain)
+    out = marked(plain)
+    check("marked() leaves the request it is given as it was (the backend's copy)",
+          json.dumps(plain) == before and out is not plain)
+    check("…marks the tool result a request ends with",
+          out["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+          and "cache_control" not in out["messages"][-2]["content"][-1], out["messages"])
+    check("…and a request with no system prompt is marked on its last block alone",
+          text(marked({"messages": [{"role": "user", "content": "hi"}]})).count(
+              "cache_control") == 1)
+    check("ModelSpec records cache_marks only when it marks (settings of every other model "
+          "as they were)", "cache_marks" not in ModelSpec("n", "p", "m", "chat").settings()
+          and ModelSpec("n", "p", "m", "messages", cache_marks=True).settings()[
+              "cache_marks"] is True)
+
+    # A cache write's tokens: read from Anthropic's answer alone, at most the
+    # prompt's not cached; charged at the price's write rate, or as input.
+    from pasarbench.harness.types import ModelResponse, Usage
+    from pasarbench.service.costs import Price, cost_picousd
+    from pasarbench.service.models import with_writes
+
+    def wrote(api, usage, prompt=100, cached=80):
+        r = ModelResponse(content="", usage=Usage(prompt, 5, cached))
+        return getattr(with_writes(api, {"usage": usage}, r).usage, "written_tokens", 0)
+    got = [wrote("messages", {"cache_creation_input_tokens": 10}),
+           wrote("messages", {"cache_creation_input_tokens": 30}),
+           wrote("messages", {"cache_creation_input_tokens": 0}),
+           wrote("messages", {"cache_creation_input_tokens": True}),
+           wrote("messages", {"cache_creation_input_tokens": "10"}),
+           wrote("messages", {}),
+           wrote("chat", {"cache_creation_input_tokens": 10}),
+           wrote("responses", {"cache_creation_input_tokens": 10})]
+    check("written tokens: Anthropic's count, at most the prompt not read from the cache "
+          "(20 of 100, 80 read); none when it says none, or not a number; none from "
+          "another API", got == [10, 20, 0, 0, 0, 0, 0, 0], got)
+    plain = Price("p", "p", "m", 1000, 100, 5000)
+    dear = Price("p", "p", "m", 1000, 100, 5000, 1250)
+    costs_ = [cost_picousd(100, 80, 5, plain), cost_picousd(100, 80, 5, plain, 10),
+              cost_picousd(100, 80, 5, dear, 10), cost_picousd(100, 80, 5, dear),
+              cost_picousd(100, 80, 5, dear, 25), cost_picousd(100, 80, 5, dear, -3),
+              cost_picousd(100, 0, 5, dear, 100), cost_picousd(100, 80, 5, None, 10)]
+    want = [20 * 1000 + 80 * 100 + 5 * 5000] * 2 + [
+        10 * 1000 + 10 * 1250 + 80 * 100 + 5 * 5000, 20 * 1000 + 80 * 100 + 5 * 5000,
+        20 * 1250 + 80 * 100 + 5 * 5000, 20 * 1000 + 80 * 100 + 5 * 5000,
+        100 * 1250 + 5 * 5000, 0]
+    check("cost_picousd: a write at the input rate where the price has none (as v94); at "
+          "its own where it has; no more written than the prompt not read, none below "
+          "zero; no price, nothing", costs_ == want, list(zip(costs_, want)))
+    engine.dispose()
+
+
+def test_policy_per_tenant(kind: str = "sqlite"):
+    """v95: a tenant's own policy mode -- preload, preload-named or jit; none:
+    the deployment's -- given to the conversations it opens from then on,
+    read in the statement an opening runs anyway."""
+    print(f"a policy mode per tenant ({kind})")
+    import contextlib
+    import io
+
+    from sqlalchemy import select
+
+    from pasarbench.harness.prompts import system_prompt
+    from pasarbench.service import schema as S
+    from pasarbench.service.__main__ import main as cli
+    from pasarbench.service.runtime import digest, set_tenant_policy
+    from pasarbench.service.store import transaction
+    from pasarbench.service.tokens import create_token_key, customer_token
+    engine, url = database(kind, "policy")
+    secret = "a-test-token-secret-" + "x" * 24
+    app = make_app(engine, url, token_secret=secret)
+    with client(app) as c:
+        h = tenant(c, "acme")
+        hb = tenant(c, "bodega")
+
+        def opened(headers=h, user="U001"):
+            cid = c.post("/v1/conversations", headers=headers, json={"user_id": user}).json()[
+                "conversation_id"]
+            with engine.connect() as conn:
+                row = conn.execute(select(S.conversations.c.policy_mode,
+                                          S.conversations.c.prompt_digest,
+                                          S.conversations.c.market).where(
+                    S.conversations.c.conversation_id == cid)).first()
+                prompt = conn.execute(select(S.messages.c.content).where(
+                    S.messages.c.conversation_id == cid, S.messages.c.seq == 0)).scalar()
+            return cid, row.policy_mode, prompt, row.prompt_digest, row.market
+
+        shown = c.get("/v1/policy", headers=h).json()
+        check("a tenant's policy mode: none of its own, the deployment's in effect",
+              shown == {"policy_mode": None, "deployment_mode": "preload",
+                        "effective_mode": "preload"}, shown)
+        a = opened()
+        check("…and its conversations given the whole policy",
+              a[1] == "preload" and a[2] == system_prompt("U001", a[4], "preload"), a[1])
+        put = c.put("/v1/policy", headers=h, json={"policy_mode": "jit"})
+        check("PUT jit: the tenant's own", put.status_code == 200 and put.json() == {
+            "policy_mode": "jit", "deployment_mode": "preload", "effective_mode": "jit"},
+            put.text)
+        b = opened()
+        check("…a conversation opened after it: the policy looked up, not in its prompt -- "
+              "its mode, its prompt and the prompt's digest recorded",
+              b[1] == "jit" and b[2] == system_prompt("U001", b[4], "jit")
+              and "search_policy" in b[2] and b[3] == digest(b[2]), (b[1], b[2][-120:]))
+        with engine.connect() as conn:
+            kept = conn.execute(select(S.messages.c.content).where(
+                S.messages.c.conversation_id == a[0], S.messages.c.seq == 0)).scalar()
+        r = c.post(f"/v1/conversations/{a[0]}/messages", headers=h,
+                   json={"content": "where is O1001?"})
+        check("…one opened before keeps the prompt it was opened with, and its turns run",
+              kept == a[2] and r.status_code == 200, r.status_code)
+        other = opened(hb)
+        check("…another tenant's are its own (the deployment's)", other[1] == "preload")
+        named = c.put("/v1/policy", headers=h, json={"policy_mode": "preload-named"})
+        n = opened()
+        check("preload-named: the policy with the tools it describes named",
+              named.status_code == 200 and n[1] == "preload-named"
+              and n[2] == system_prompt("U001", n[4], "preload-named"), n[1])
+        back = c.put("/v1/policy", headers=h, json={"policy_mode": None})
+        d = opened()
+        check("null: the deployment's again", back.json()["policy_mode"] is None
+              and back.json()["effective_mode"] == "preload" and d[1] == "preload", back.text)
+        bad = [c.put("/v1/policy", headers=h, json=body).status_code
+               for body in ({"policy_mode": "full"}, {"policy_mode": 1}, {})]
+        check("a mode not one of the three, or none given, refused (422)",
+              bad == [422, 422, 422], bad)
+        try:
+            with transaction(engine, write=True) as conn:
+                conn.execute(S.tenants.update().where(S.tenants.c.tenant_id == "acme").values(
+                    policy_mode="JIT"))
+            by_hand = None
+        except Exception as e:
+            by_hand = type(e).__name__
+        check("…and by the database, as schema.py makes it (the review's: 'JIT' written by "
+              "hand failed every opening of its tenant 500)", by_hand == "IntegrityError",
+              by_hand)
+        kid, key = create_token_key(engine, secret, "acme")
+        th = {"Authorization": f"Bearer {customer_token(key, kid, 'U001', 300)}"}
+        refused = (c.get("/v1/policy", headers=th).status_code,
+                   c.put("/v1/policy", headers=th, json={"policy_mode": "jit"}).status_code)
+        check("a customer's token neither reads nor sets it (403)", refused == (403, 403),
+              refused)
+        made = c.post("/v1/admin/tenants", headers=OP, json={
+            "tenant_id": "corner", "name": "Corner", "policy_mode": "jit"})
+        hc = {"Authorization": f"Bearer {made.json()['api_key']}"}
+        check("a tenant made with its own mode (POST /v1/admin/tenants)",
+              made.status_code == 201 and opened(hc)[1] == "jit"
+              and c.get("/v1/policy", headers=hc).json()["policy_mode"] == "jit", made.text)
+        check("…a mode not one of the three refused there too", c.post(
+            "/v1/admin/tenants", headers=OP, json={"tenant_id": "nook", "name": "Nook",
+                                                   "policy_mode": "full"}).status_code == 422)
+        try:
+            set_tenant_policy(engine, "acme", "full")
+            raised = False
+        except ValueError:
+            raised = True
+        check("set_tenant_policy refuses a mode not one of the three, and says whether the "
+              "tenant was there", raised and set_tenant_policy(engine, "nobody", "jit") is False)
+
+        def run_cli(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = cli(["--database-url", url, *argv])
+                except SystemExit as e:
+                    code = e.code
+            return code, out.getvalue() + err.getvalue()
+        runs = [run_cli("policy", "acme"), run_cli("policy", "acme", "jit"),
+                run_cli("policy", "acme"), run_cli("policy", "acme", "default"),
+                run_cli("policy", "nobody", "jit"), run_cli("policy", "acme", "full")]
+        check("the CLI: shown, set, set back to the deployment's; no tenant, or a mode not "
+              "one of the three, exit 2",
+              [r[0] for r in runs] == [0, 0, 0, 0, 2, 2]
+              and "deployment's" in runs[0][1] and "jit" in runs[2][1]
+              and c.get("/v1/policy", headers=h).json()["policy_mode"] is None,
+              [(r[0], r[1][:60]) for r in runs])
+    engine.dispose()
+
+    # Migration 0009: down to 0008 and up again, on a database migrated as
+    # a deployment's is.
+    from alembic import command
+    from sqlalchemy import inspect as inspected
+
+    from pasarbench.service.__main__ import alembic_config
+    from pasarbench.service.costs import seed_prices
+    from pasarbench.service.store import make_engine, transaction
+    if kind == "postgres":
+        wipe_postgres()
+        url = PG
+    else:
+        url = sqlite_url("policy-migrated")
+    cfg = alembic_config(url)
+    command.upgrade(cfg, "head")
+    engine = make_engine(url)
+    with transaction(engine, write=True) as conn:
+        seed_prices(conn)
+    from sqlalchemy import text as sql_text
+
+    def refused(sql):
+        try:
+            with transaction(engine, write=True) as conn:
+                conn.execute(sql_text(sql))
+            return False
+        except Exception as e:                  # the database's check
+            return type(e).__name__ == "IntegrityError"
+
+    def columns():
+        with engine.connect() as conn:
+            look = inspected(conn)
+            return {(t, x["name"]) for t in ("tenants", "price_book", "usage_ledger")
+                    for x in look.get_columns(t)}
+
+    def spent():
+        with engine.connect() as conn:
+            return (conn.execute(sql_text("SELECT count(*) FROM usage_ledger")).scalar(),
+                    int(conn.execute(sql_text("SELECT coalesce(sum(cost_picousd), 0) FROM "
+                                              "spend_days")).scalar()))
+    added = {("tenants", "policy_mode"), ("price_book", "cache_write_microusd_per_mtok"),
+             ("usage_ledger", "cache_write_tokens")}
+    with client(make_app(engine, url)) as c:
+        h = tenant(c, "acme")
+        c.put("/v1/policy", headers=h, json={"policy_mode": "jit"})
+        ready = c.get("/readyz").status_code
+        cid0 = c.post("/v1/conversations", headers=h, json={"user_id": "U001"}).json()[
+            "conversation_id"]
+        c.post(f"/v1/conversations/{cid0}/messages", headers=h,
+               json={"content": "where is my order O1001?"})
+    check(f"[{kind}] 0009's check: a mode not one of the three refused by the database too "
+          f"(the review's: written by hand, it failed every opening of its tenant 500)",
+          refused("UPDATE tenants SET policy_mode = 'JIT' WHERE tenant_id = 'acme'")
+          and not refused("UPDATE tenants SET policy_mode = NULL WHERE tenant_id = 'acme'"))
+    before = spent()
+    command.downgrade(cfg, "0008")
+    gone = not (columns() & added)
+    with transaction(engine, write=True) as conn:     # a v94 process's ledger row
+        conn.execute(sql_text(
+            "INSERT INTO usage_ledger (tenant_id, conversation_id, turn, step, provider, "
+            "model, price_id, prompt_tokens, cached_tokens, completion_tokens, estimated, "
+            "cost_picousd, latency_ms, created_at) VALUES ('acme', :cid, 9, 1, 'local', "
+            "'mock', NULL, 100, 0, 5, :f, 777, 1, :now)"),
+            {"cid": cid0, "f": False, "now": __import__("datetime").datetime.now(
+                __import__("datetime").timezone.utc)})
+    after = spent()
+    with client(make_app(engine, url)) as c:
+        behind = c.get("/readyz")
+    check(f"[{kind}] 0009 down: its three columns gone, the ledger's rows kept, and its "
+          f"trigger (0008) still summing a row written after -- not made again with its "
+          f"table; a process of v95's at 0008 not ready, saying to migrate",
+          ready == 200 and gone and before[0] > 0 and after == (before[0] + 1, before[1] + 777)
+          and behind.status_code == 503 and "migrate" in behind.json().get("detail", ""),
+          (ready, gone, before, after, behind.status_code))
+    command.upgrade(cfg, "head")
+    with engine.connect() as conn:
+        old = conn.execute(sql_text("SELECT DISTINCT cache_write_tokens FROM usage_ledger")
+                           ).scalars().all()
+    with client(make_app(engine, url)) as c:
+        cid = c.post("/v1/conversations", headers=h, json={"user_id": "U001"}).json()[
+            "conversation_id"]
+        again = (c.get("/readyz").status_code, c.get("/v1/policy", headers=h).json(),
+                 c.get(f"/v1/conversations/{cid}", headers=h).json().get("policy_mode"))
+    check(f"[{kind}] …and up: ready, the tenant's own mode null -- the deployment's -- as "
+          f"every tenant's is after 0009; the ledger's rows none written; the check again",
+          again == (200, {"policy_mode": None, "deployment_mode": "preload",
+                          "effective_mode": "preload"}, "preload") and old == [0]
+          and refused("UPDATE tenants SET policy_mode = 'full' WHERE tenant_id = 'acme'"),
+          (again, old))
+    # Half migrated -- the ledger's column alone missing: not ready; down
+    # and up again make what is missing and leave what is there.
+    with transaction(engine, write=True) as conn:
+        conn.execute(sql_text("ALTER TABLE usage_ledger DROP COLUMN cache_write_tokens"))
+    with client(make_app(engine, url)) as c:
+        half = c.get("/readyz").status_code
+    command.downgrade(cfg, "0008")
+    command.upgrade(cfg, "head")
+    with client(make_app(engine, url)) as c:
+        whole = c.get("/readyz").status_code
+    check(f"[{kind}] a database with the ledger's column alone missing not ready (503); 0009 "
+          f"down and up again over it: ready, every column there", half == 503
+          and whole == 200 and added <= columns(), (half, whole))
+    engine.dispose()
+
+
+def test_v95_gaps(kind: str = "sqlite"):
+    """v95's mutation review: what its own checks let through (every step of
+    test_cached_prefix makes one call; every deployment there is preload).
+    A deployment whose mode is not preload; a tenant set to preload itself;
+    another tenant's PUT; the CLI's `policy` shown for no tenant, shown
+    without clearing what it shows, `create-tenant` with and without
+    --policy-mode; a messages-API model not told to mark (none of its
+    requests marked); a step of two calls on PostgreSQL -- its message sent
+    on with both calls, in order, and the last of their results marked, not
+    the first; every text marked() marks the backend's own; the models
+    file's default read from the URL's host, exactly; cache_marks a boolean,
+    on the messages API alone; and PASAR_POLICY_MODE's three modes."""
+    print(f"v95's gaps ({kind})")
+    import contextlib
+    import io
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+
+    from pasarbench.harness.prompts import system_prompt
+    from pasarbench.service import schema as S
+    from pasarbench.service.__main__ import main as cli
+    from pasarbench.service.config import Settings
+    from pasarbench.service.models import ModelError, load_models_file, marked
+    from pasarbench.service.runtime import tenant_policy
+    from pasarbench.service.store import transaction
+
+    engine, url = database(kind, "v95gaps")
+    with transaction(engine, write=True) as conn:
+        conn.execute(S.price_book.insert().values(
+            price_id="wire:wire-1:2026-01-01", provider="wire", model="wire-1",
+            input_microusd_per_mtok=0, cached_microusd_per_mtok=0, output_microusd_per_mtok=0,
+            effective_from="2026-01-01", source="tests: a provider on the wire, free"))
+    models = os.path.join(TMP, f"v95gaps-{kind}.json")
+    with open(models, "w") as f:
+        f.write(json.dumps([
+            {"name": "w-marked", "provider": "wire", "model": "wire-1", "api": "messages",
+             "base_url": "http://127.0.0.1:9/v1", "cache_marks": True},
+            {"name": "w-plain", "provider": "wire", "model": "wire-1", "api": "messages",
+             "base_url": "http://127.0.0.1:9/v1"}]))
+
+    class Wire:
+        """Anthropic's messages API on the wire: each request kept as sent,
+        answered with the next of `script`."""
+
+        def __init__(self):
+            self.sent, self.script = [], []
+
+        async def post(self, url, payload, headers, timeout=120.0):
+            self.sent.append(json.loads(json.dumps(payload)))
+            blocks = self.script.pop(0)
+            return {"content": blocks, "stop_reason": "tool_use" if any(
+                b["type"] == "tool_use" for b in blocks) else "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+        async def stream(self, url, payload, headers, on_event, timeout=120.0,
+                         coalesce_after=None):
+            return await self.post(url, payload, headers)
+
+        async def aclose(self):
+            pass
+
+    def opened(c, h, user="U001"):
+        cid = c.post("/v1/conversations", headers=h, json={"user_id": user}).json()[
+            "conversation_id"]
+        with engine.connect() as conn:
+            row = conn.execute(select(S.conversations.c.policy_mode, S.conversations.c.market)
+                               .where(S.conversations.c.conversation_id == cid)).first()
+            prompt = conn.execute(select(S.messages.c.content).where(
+                S.messages.c.conversation_id == cid, S.messages.c.seq == 0)).scalar()
+        return row.policy_mode, prompt == system_prompt(user, row.market, row.policy_mode)
+
+    def run_cli(*argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                code = cli(["--database-url", url, *argv])
+            except SystemExit as e:
+                code = e.code
+            except Exception as e:  # noqa: BLE001 -- a CLI that raises is its own answer
+                code = f"raised {type(e).__name__}"
+        return code, out.getvalue()
+
+    wire = Wire()
+    app = make_app(engine, url, policy_mode="jit", models=("mock", "w-marked", "w-plain"),
+                   models_file=models)
+    app.state.runtime.registry.transport = wire
+    with TestClient(app, raise_server_exceptions=False) as c:
+        h = tenant(c, "acme")
+        shown, first = c.get("/v1/policy", headers=h).json(), opened(c, h)
+        check("a deployment in jit: a tenant with no mode of its own is shown it, and its "
+              "conversations open in it -- the deployment's, not preload",
+              shown == {"policy_mode": None, "deployment_mode": "jit", "effective_mode": "jit"}
+              and first == ("jit", True), (shown, first))
+        put = c.put("/v1/policy", headers=h, json={"policy_mode": "preload"})
+        check("…a tenant set to preload itself, in a deployment of jit: 200, and its "
+              "conversations open with the whole policy",
+              put.status_code == 200 and put.json()["effective_mode"] == "preload"
+              and tenant_policy(engine, "acme") == (True, "preload")
+              and opened(c, h) == ("preload", True), (put.status_code, put.text[:200]))
+        hb = tenant(c, "bodega")
+        theirs = c.put("/v1/policy", headers=hb, json={"policy_mode": "preload-named"})
+        check("…another tenant's PUT answers its own mode, and leaves the first's",
+              theirs.status_code == 200 and theirs.json()["policy_mode"] == "preload-named"
+              and c.get("/v1/policy", headers=h).json()["policy_mode"] == "preload"
+              and c.get("/v1/policy", headers=hb).json()["policy_mode"] == "preload-named",
+              theirs.text[:200])
+
+        # The CLI.
+        runs = {"no tenant": run_cli("policy", "nobody"),
+                "set": run_cli("policy", "acme", "preload-named"),
+                "shown": run_cli("policy", "acme")}
+        check("CLI policy: no such tenant, shown -- exit 2, as when set",
+              runs["no tenant"][0] == 2 and tenant_policy(engine, "nobody") == (False, None),
+              (runs["no tenant"], tenant_policy(engine, "nobody")))
+        check("…a tenant's mode shown is left as it was (not set back to the deployment's)",
+              runs["set"][0] == 0 and runs["shown"][0] == 0
+              and "preload-named" in runs["shown"][1]
+              and tenant_policy(engine, "acme") == (True, "preload-named")
+              and c.get("/v1/policy", headers=h).json()["policy_mode"] == "preload-named",
+              (runs, tenant_policy(engine, "acme")))
+        explicit = run_cli("policy", "acme", "preload")
+        check("…set to preload: the tenant's own preload, not the deployment's (null)",
+              explicit[0] == 0 and tenant_policy(engine, "acme") == (True, "preload"),
+              (explicit, tenant_policy(engine, "acme")))
+        made = run_cli("create-tenant", "corner", "--name", "Corner", "--policy-mode",
+                       "preload-named")
+        unset = run_cli("create-tenant", "stall", "--name", "Stall")
+        check("CLI create-tenant --policy-mode: the tenant made with its own mode; without "
+              "it, with none of its own (the deployment's)",
+              made[0] in (0, None) and tenant_policy(engine, "corner") == (True, "preload-named")
+              and unset[0] in (0, None) and tenant_policy(engine, "stall") == (True, None),
+              (made[0], tenant_policy(engine, "corner"), unset[0],
+               tenant_policy(engine, "stall")))
+        wrong = run_cli("create-tenant", "nook", "--name", "Nook", "--policy-mode", "full")
+        check("…a mode not one of the three: exit 2, and no tenant made",
+              wrong[0] == 2 and tenant_policy(engine, "nook") == (False, None),
+              (wrong[0], tenant_policy(engine, "nook")))
+
+        # The messages API: a model not told to mark sends no mark; a step of
+        # two calls ends the next request with two results, the last marked,
+        # and its message is sent with both calls, in the model's order, in
+        # that request and in the next turn's.
+        two = [{"type": "tool_use", "id": "t1", "name": "get_order",
+                "input": {"order_id": "O1001"}},
+               {"type": "tool_use", "id": "t2", "name": "list_user_orders",
+                "input": {"user_id": "U001"}}]
+        sent = {}
+        for name in ("w-plain", "w-marked"):
+            cid = c.post("/v1/conversations", headers=h,
+                         json={"user_id": "U001", "model": name}).json()["conversation_id"]
+            wire.sent, wire.script = [], [two, [{"type": "text", "text": "Here they are."}],
+                                          [{"type": "text", "text": "You're welcome."}]]
+            codes = [c.post(f"/v1/conversations/{cid}/messages", headers=h,
+                            json={"content": said}).status_code
+                     for said in ("my orders?", "thanks")]
+            sent[name] = (codes, list(wire.sent), list(wire.script))
+        plain = sent["w-plain"]
+        check("a messages-API model whose entry does not say cache_marks: its requests "
+              "unmarked, as the backend builds them",
+              plain[0] == [200, 200] and len(plain[1]) == 3 and not plain[2]
+              and all("cache_control" not in json.dumps(b) for b in plain[1])
+              and all(isinstance(b.get("system"), str) for b in plain[1]),
+              (plain[0], [json.dumps(b)[:120] for b in plain[1]]))
+        codes, reqs, left = sent["w-marked"]
+        ok = codes == [200, 200] and len(reqs) == 3 and not left
+        last = reqs[1]["messages"][-1]["content"] if ok else []
+        check("…one that does, after a step of two calls: the request ends with their two "
+              "results, the last one marked and the first not",
+              ok and [b.get("tool_use_id") for b in last] == ["t1", "t2"]
+              and [b.get("cache_control") for b in last] == [None, {"type": "ephemeral"}]
+              and json.dumps(reqs[1]).count("cache_control") == 2, (codes, last))
+
+        def bare(x):
+            if isinstance(x, dict):
+                return {k: bare(v) for k, v in x.items() if k != "cache_control"}
+            return [bare(v) for v in x] if isinstance(x, list) else x
+        calls = ([b["id"] for b in reqs[1]["messages"][-2]["content"]] if ok else None)
+        before = json.dumps(bare(reqs[1]["messages"]), ensure_ascii=False) if ok else ""
+        after = json.dumps(bare(reqs[2]["messages"][:len(reqs[1]["messages"])]),
+                           ensure_ascii=False) if ok else None
+        check("…the step's message sent on with both its calls, in the model's order -- in "
+              "its own turn and, byte for byte, in the next",
+              calls == ["t1", "t2"] and before == after, (codes, calls))
+
+        def blocks(body):
+            """A request with every text as a block, and no mark."""
+            out = bare(body)
+            if isinstance(out.get("system"), str):
+                out["system"] = [{"type": "text", "text": out["system"]}]
+            out["messages"] = [{**m, "content": [{"type": "text", "text": m["content"]}]
+                                if isinstance(m["content"], str) else m["content"]}
+                               for m in out["messages"]]
+            return json.dumps(out, ensure_ascii=False, sort_keys=True)
+        same = ok and len(plain[1]) == 3 and all(
+            blocks(a) == blocks(b) for a, b in zip(reqs, plain[1]))
+        check("…and every text it marks is the text the backend wrote -- the system prompt "
+              "and each message the same as the unmarked model's requests, but for blocks "
+              "and marks", same and reqs[0]["system"][0]["text"] == plain[1][0]["system"],
+              [(blocks(a)[:160], blocks(b)[:160]) for a, b in zip(reqs, plain[1])
+               if blocks(a) != blocks(b)][:1])
+
+    engine.dispose()
+
+    unmarked_two = marked({"system": "S", "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "a", "name": "x", "input": {}},
+            {"type": "tool_use", "id": "b", "name": "y", "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "a", "content": "1"},
+            {"type": "tool_result", "tool_use_id": "b", "content": "2"}]}]})
+    check("marked(): of a request's last two results the last is marked, the first not",
+          [b.get("cache_control") for b in unmarked_two["messages"][-1]["content"]]
+          == [None, {"type": "ephemeral"}], unmarked_two["messages"][-1])
+
+    # The models file: the default read from the URL's host, exactly; a
+    # boolean; the messages API's alone.
+    path = os.path.join(TMP, f"v95marks-{kind}.json")
+
+    def loaded(entries):
+        with open(path, "w") as f:
+            f.write(json.dumps(entries))
+        try:
+            return [m.cache_marks for m in load_models_file(path)]
+        except ModelError as e:
+            return str(e)
+    base = {"provider": "p", "model": "m"}
+    got = loaded([
+        {**base, "name": "port", "api": "messages", "base_url": "https://api.anthropic.com:443/v1"},
+        {**base, "name": "chat", "api": "chat", "base_url": "https://api.anthropic.com/v1"},
+        {**base, "name": "longer", "api": "messages",
+         "base_url": "https://api.anthropic.com.gateway.example/v1"},
+        {**base, "name": "path", "api": "messages",
+         "base_url": "https://gateway.example/api.anthropic.com/v1"},
+        {**base, "name": "suffix", "api": "messages",
+         "base_url": "https://gateway.example-anthropic.com/v1"}])
+    check("models file: Anthropic's host marks by default whatever its port; another "
+          "host -- one that begins, ends or has a path with its name -- does not; and "
+          "Anthropic's chat endpoint is loaded, unmarked, not refused",
+          got == [True, False, False, False, False], got)
+    wrong = (loaded([{**base, "name": "one", "api": "messages",
+                      "base_url": "https://gateway.example/v1", "cache_marks": 1}]),
+             loaded([{**base, "name": "resp", "api": "responses",
+                      "base_url": "https://gateway.example/v1", "cache_marks": True}]))
+    check("…cache_marks 1 (not true), or on the Responses API, refused",
+          all(isinstance(w, str) and "cache_marks" in w for w in wrong), wrong)
+
+    # PASAR_POLICY_MODE: each of the three, and no other.
+    def valid(mode):
+        try:
+            Settings(policy_mode=mode).validate()
+            return True
+        except ValueError:
+            return False
+    modes = {m: valid(m) for m in ("preload", "preload-named", "jit", "full", "")}
+    check("PASAR_POLICY_MODE: preload, preload-named and jit taken; another, or none, refused",
+          modes == {"preload": True, "preload-named": True, "jit": True, "full": False,
+                    "": False}, modes)
+
+
 def main() -> int:
     if MISSING:
         skip("the agent service", f"{MISSING} is not installed: pip install -r "
@@ -13039,6 +13879,9 @@ def main() -> int:
         run(test_relay_at_once, "sqlite")
         run(test_spend_days, "sqlite")
         run(test_v94_gaps, "sqlite")
+        run(test_cached_prefix, "sqlite")
+        run(test_policy_per_tenant, "sqlite")
+        run(test_v95_gaps, "sqlite")
         run(test_relay_rules)
         run(test_guard_gaps)
         run(test_relay_schema, "sqlite")
@@ -13078,6 +13921,9 @@ def main() -> int:
             run(test_relay_at_once, "postgres")
             run(test_spend_days, "postgres")
             run(test_v94_gaps, "postgres")
+            run(test_cached_prefix, "postgres")
+            run(test_policy_per_tenant, "postgres")
+            run(test_v95_gaps, "postgres")
             run(test_relay_plans)
             run(test_relay_schema, "postgres")
             run(test_parity, "postgres")

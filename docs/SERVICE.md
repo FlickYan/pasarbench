@@ -160,6 +160,16 @@ What holds it together, and how each claim is checked:
   usage report 1.1 ms where 51. The relay sends a claim's tickets at once:
   678–692 a second to twenty helpdesks 20 ms away, where it sent 34–38 (v94,
   [below](#what-grew-with-the-data-v94)).
+- **A conversation's prefix kept for its provider's cache.** Every request
+  of a conversation begins, byte for byte, with the request before it — on
+  PostgreSQL a tool call's arguments came back from JSONB in another order
+  from the turn after it, and a provider's prefix cache served nothing past
+  them. Claude's requests are marked for Anthropic's cache, which serves
+  nothing unmarked (the benchmark's runs of Claude had 0.9% of their prompt
+  tokens cached, its other models 56–88%), and what a provider writes to
+  its cache is charged at its own rate. A tenant chooses its own policy
+  mode — preload, preload-named or jit, which the benchmark has never run
+  (v95, [below](#a-conversations-prefix-kept-for-its-providers-cache-v95)).
 
 An independent review of the service before release reported thirteen defects
 — a model's bad arguments could crash a turn, a key could be freed after its
@@ -252,11 +262,15 @@ starved a healthy helpdesk of threads, a migration that counted rows twice
 on SQLite, a turn stopped at midnight on yesterday's spend, a helpdesk
 that was down sent four at once, a process answering ready on a database
 it failed every turn on, and 35 gaps in the checks, a daily budget's every
-edge among them (#83).
+edge among them (#83). In v95's they reproduced a cache write charged as
+input — 13–20% under what Anthropic bills —, a load-test mode a server
+before it did not take, a mode the database took and no opening could,
+and 26 gaps in the checks, a step of two calls and a deployment not in
+preload among them (#84).
 
 ```
 pip install -r requirements-service.txt      # the benchmark itself still needs nothing
-python -m tests.test_service                 # 464 checks on SQLite; PASAR_TEST_POSTGRES_URL, 389 more
+python -m tests.test_service                 # 540 checks on SQLite; PASAR_TEST_POSTGRES_URL, 465 more
 python scripts/service_sweep.py --self-test  # the real-model kit on a stand-in provider: no key
 ```
 
@@ -382,6 +396,17 @@ curl -s -X POST localhost:8000/v1/customers/U002/erase "${J[@]}"
 #  {"user_id": "U002", "erased": ["cv_2c8a...", ...], "world": true}
 #                                    a turn running in one: 409, none; opened for her after: 409
 python -m pasarbench.service erase-customer acme U002      # the same, from the shell
+```
+
+**The policy, a tenant's own way** (v95). In the agent's prompt
+(`preload`, the default), with the tools it names (`preload-named`), or
+looked up as the agent needs it (`jit` — never run in the benchmark);
+conversations opened after a change open in it:
+
+```bash
+curl -s -X PUT localhost:8000/v1/policy "${J[@]}" -d '{"policy_mode": "jit"}'
+#  {"policy_mode": "jit", "deployment_mode": "preload", "effective_mode": "jit"}
+python -m pasarbench.service policy acme default             # the deployment's again
 ```
 
 **Tickets to a helpdesk** (v93). A tenant's escalations are delivered to its
@@ -765,6 +790,9 @@ runs it:
 | the ledger summed by day (v94) | each call's ledger row summed into `spend_days` as it is written, its sums by tenant, UTC day and model the ledger's own; rows written by plain SQL (a process of v93's) summed too — one of a day before (23:59:59 UTC that day's), one of another model —; what a tenant spent today the sum of its ledger's of today; the usage report by model and by day the ledger's sums, `since` and `until` by whole days; a daily budget read from it on both paths — the turn that passes it stopping there, the next 429 —; on PostgreSQL a turn with a budget in the statements of one without; 0008 down and up again on a ledger already written, the rows written meanwhile summed, its trigger `schema.py`'s word for word; eight writers of 25 rows a transaction at once, none deadlocked, none lost; a row written in a session fourteen hours ahead of UTC summed on its UTC day; the day's spend read by `spend_days`' key among 2,000 tenants of 30 days, custom plan and generic; a turn that passes a budget at 23:59:50 UTC stopped, one whose next step comes at 00:00:05 running it; 0008 on SQLite summing the ledger before it makes the trigger, inside the sum's transaction; a process on a database at 0007 not ready (`/readyz` 503); on both databases |
 | a relay that sends at once (v94) | three tenants' fifteen tickets to helpdesks that answer after 0.4 s sent at once, in under 1.2 s; a helpdesk that has failed sent its first ticket alone and the other four at once after it, its failures cleared — and, the first failing, the other four put back untried, due when it is next tried; two of five failing at once: three delivered, two tried again, the helpdesk paused once, for the longest Retry-After; a helpdesk that hangs past the bound holding no other tenant up (theirs delivered within 0.5 s); eleven tenants due: a claim of 50, five each, the next from the eleventh; a statement failing in one tenant's stage — what it was to write left to its lease, the rest of that tenant's put back untried, the other tenant's sends going on to their end, then raised; a lease of four bounds that runs out between a tenant's stages: the second not begun; a failed helpdesk's first ticket acknowledged after the claim: the next sent alone, and, failing, the rest put back; one tenant's statement held 1.5 s past the 1 s bound: another tenant's send, answered meanwhile, delivered and its helpdesk not paused; a read that waited until less than two bounds were left: nothing sent, put back; nine helpdesks whose names' lookups hang beside one that answers, a claim's worth at once: that one's tickets delivered |
 | v94's mutants | a check for each of the 35 mutants of v94's new code the suite let pass (of 146): the lease four bounds, as a claim sends and as another claims; a ticket failing while another relay holds it, or while the operator acknowledges it, counted gone and the other's lease kept; the longest Retry-After; the delivery time and the delay metric when the helpdesk answered; a send within its bound; no unpause for a helpdesk that has not failed; one event loop for a relay's life, a connection kept between claims; two sessions on their own shards, neither waiting; schema.py summing a ledger already written — cached tokens, UTC days through a session in Kiritimati — once; 0008 over a spend_days already there, analyzed; today's spend UTC's whatever the process's zone, and a row dated ahead counted as v93 counted it; a daily budget at its edges — spent equal to it, a call reaching it exactly, a second call 1.5 away, yesterday's and another tenant's spend not counted —; a tenant with no budget reading no spend; STEP_SPENT's parameter names checked; on both databases |
+| a conversation's prefix for its provider's cache (v95) | on chat completions, Anthropic's messages and OpenAI's Responses, through a provider on the wire: four turns of nine requests — two steps a turn, calls whose arguments JSONB reorders (`cancel_order`, `escalate_to_human`, `list_user_orders`), a streamed turn, the history this process kept forgotten and read back, the last turn in another process — each request beginning, byte for byte, with the one before it, its tools and system prompt the same; a call's arguments sent back as the database keeps them (JSONB's order on PostgreSQL, the model's on SQLite); xAI's routing id the same in every request; on the messages API the system prompt and the last block marked, two marks a request, every message's content as blocks, the streamed requests marked as the others, the ledger's prompt the provider's three parts with the read cached, and the conversation recording that its model marks; nothing marked on the other two; the models file marking Anthropic's own API by default, a gateway when told to, no other API, and refusing `cache_marks` that is not a boolean or not for the messages API; `marked()` leaving the backend's request as it was; on both databases |
+| a policy mode per tenant (v95) | a tenant's own mode, none: the deployment's, shown with the one in effect; set to jit, preload-named and back to null, each conversation opened after it given that mode's prompt, its digest recorded, one opened before keeping its own and running; another tenant's unchanged; a mode not one of the three, or none, 422 — on the tenant's PUT and on the operator's creation, which takes one; a customer's token 403 reading or setting it; the CLI showing, setting and setting back, exit 2 for no tenant or a mode not one of the three; 0009 down — a process at 0008 not ready, saying to migrate — and up, every tenant's mode null; on both databases |
+| v95's mutants | a check for each of the 26 mutants of v95's new code the suite let pass (of 145): a deployment in jit — a tenant with no mode of its own shown it and opened in it —, a tenant set to preload in it, another tenant's PUT answered its own; the CLI's `policy` for no tenant, a mode shown and not set back, `create-tenant` with and without `--policy-mode`, and with a mode not one of the three (no tenant made); a messages-API model not told to mark sending no mark; a step of two calls sent on with both, in order, the last result marked; every text marked the backend's own; the models file's default read from the URL's host exactly (a port, a longer host, a path, a suffix, Anthropic's chat API); `cache_marks` a boolean, on the messages API alone; `PASAR_POLICY_MODE`'s three modes and no other; on both databases |
 | a model call's transport | the same request through urllib and httpx side by side — the body byte for byte, the key, the content type, the user agent — the same answer, three calls over one connection kept alive; the same failures (a 503 and a 400 word for word, retried and not; a timeout, a refused connection); a redirect followed nowhere, the key never reaching the host it names |
 | the profiler | against threads whose CPU is known: a long call charged 0.392 s of its 0.400, short bursts between waits 0.165 of 0.166, a thread waiting throughout nothing, and the stacks' sum the process's CPU; the endpoint is the operator's, runs one at a time (409), ends on DELETE; the CLI's summary and folded stacks |
 | schema | migration to head equals `schema.py`, 0003's shared tables included; down and up again; 0002 on a database that has tenants: each gets its sequence after its counter, and down again the counter takes the last value back |
@@ -790,7 +818,9 @@ server, a deployed one included, on a tenant made for it.
 - **A ledger row per model call** — tokens (and whether the service estimated
   them: the mock, or a provider that sent no usage, which is estimated and
   charged, never free), cost, latency, the model the provider says it served.
-  Charged even when the turn then fails.
+  Charged even when the turn then fails. Of its prompt tokens, those its
+  provider wrote to its cache (Anthropic says how many) are kept apart and
+  charged at the price's write rate, where the book has one (v95).
 - **Budgets:** per conversation (`PASAR_CONVERSATION_BUDGET_USD`, $0.50) and
   per tenant per UTC day (`daily_budget_usd`); checked before each call, so a
   budget is overshot by at most the calls already in flight, and what overshoots
@@ -819,7 +849,13 @@ service's own cost function:
 
 Measured through the service since (RUNBOOK 1z, [below](#with-a-real-model)),
 on 1s's 117 parts with the cache's own share: $0.0015 a conversation for
-deepseek-flash and $0.0052 for deepseek-v4-pro.
+deepseek-flash and $0.0052 for deepseek-v4-pro. Claude's row is not what
+its runs had: they had 0.9% of their prompt tokens cached, not nine in
+ten — Anthropic's API caches only what a request marks, and the
+benchmark marks nothing — which is $0.0037 a conversation, its "none
+cached". The service marks its requests since v95
+([below](#a-conversations-prefix-kept-for-its-providers-cache-v95)); what
+that is served through OpenCode Go has not been measured.
 
 The model is the whole of the variable cost. The service's own is three orders
 of magnitude below it: one process here does ~20 turns a second on two vCPUs it
@@ -3117,6 +3153,186 @@ What it does not do:
 - **Replay faster.** 3.7 s for 16,806 calls, a call at a time through the
   tools on a scratch SQLite, as before.
 
+### A conversation's prefix kept for its provider's cache (v95)
+
+The roadmap's first item asked for prompt caching per conversation on the
+providers that take a key, and for the policy's preload/JIT choice per
+tenant, "both measured in the benchmark". v95 measured first. What the
+benchmark's runs of each model had served from their provider's cache
+(every step's usage in `traces/V-*/full`, summed):
+
+| model (the trace's name) | prompt tokens served from the provider's cache |
+|---|---|
+| gpt-6-luna | 87.7% |
+| mimo | 85.6% |
+| dsk-flash | 83.4% |
+| mimo-v2.6-pro | 82.4% |
+| dsk | 82.2% |
+| hy3 | 80.0% |
+| longcat-2.0 | 79.3% |
+| glm | 77.8% |
+| minimax-m3 (OpenCode Go, Anthropic's messages API) | 76.2% |
+| grok | 62.1% |
+| kimi-k2.6 | 56.1% |
+| claude-haiku-5-5 (OpenCode Go, Anthropic's messages API) | **0.9%** (59,392 of 6,516,353) |
+
+MiniMax through the same endpoint and API caches with nothing marked;
+Claude, as Anthropic's API does, only up to a block marked
+`cache_control`, and the benchmark's backend marks none.
+
+The keys were already sent: the service builds its requests with the
+benchmark's own backends (v81), which send xAI's `x-grok-conv-id` (v56)
+and OpenCode Go's `x-opencode-session` (v73), one id a conversation.
+OpenAI's `prompt_cache_key` would be the next, for a model at OpenAI
+itself — none is offered (the price book has none). And JIT was never
+run: the traces hold 19,401 episodes in preload, 4,599 in preload-named and
+none in jit. What was left:
+
+- **The bytes changed at every turn on PostgreSQL.** A tool call's
+  arguments are kept as JSONB, which keeps an object's keys shorter first.
+  Within its turn the service sent a call as the model made it; from the
+  next turn on, as the database kept it — `{"reason", "order_id"}` where
+  the model wrote `{"order_id", "reason"}` — and the next turn's first
+  request differed from the one before it from that message on: nine of
+  the agent's twenty tools. SQLite's JSON text keeps the order given
+  (WHAT_FAILED #84).
+- **Claude cached nothing** unmarked; the cost table above priced it as
+  if nine in ten were cached.
+- **A tenant could not choose its policy mode**; the deployment chose for
+  every tenant (`PASAR_POLICY_MODE`).
+
+What v95 changed:
+
+1. **A call sent as it is kept.** A step's statement returns the message
+   as the database stored it (PostgreSQL: its RETURNING; SQLite: the text
+   it was given), and the turn sends that from its next step on — the
+   bytes every later turn reads back or keeps. A request of a conversation
+   begins, byte for byte, with the request before it: from step to step,
+   from turn to turn, from the history a process kept, from one another
+   process read back, streamed or not, in each API's format (checked on
+   both databases, three APIs, nine requests each).
+2. **Claude's requests marked** (`models.marked`, `cache_marks`). The
+   system prompt goes as one text block marked `cache_control`
+   (`ephemeral`), and so does the conversation's last block; a customer's
+   text goes as a text block in every request, so that the block marked in
+   one request is the same bytes, unmarked, in the next. Two marks of the
+   four a request may carry. On by default for the messages API at
+   `api.anthropic.com`; set per model in `PASAR_MODELS_FILE`
+   (`deploy/models.example.json` sets it for Claude through OpenCode Go). A
+   conversation's `model_settings` records that its model marks. The
+   benchmark's backends are unchanged: what the benchmark sends, and so
+   what it measured, is as it was.
+3. **A policy mode per tenant** (`tenants.policy_mode`, migration 0009;
+   `GET|PUT /v1/policy`, `policy_mode` on `POST /v1/admin/tenants`, the
+   CLI's `policy` and `create-tenant --policy-mode`). Null is the
+   deployment's. An opening reads it in the statement it runs anyway (its
+   customer's row, `FOR KEY SHARE`; the tenant's mode a subquery, not
+   locked), and the conversation records its mode and its prompt as it
+   opens: one opened before a change keeps its own. A customer's token
+   neither reads nor sets it (403). The database checks it is one of the
+   three. `/readyz` asks for the column.
+4. **A cache write charged as it is billed** (after the review). Anthropic
+   charges a token written to its cache apart — 1.25 times its input —
+   and says how many it wrote (`cache_creation_input_tokens`); the
+   benchmark's parse counts them in the prompt, not as cached. The
+   service keeps them with the call's usage (`models.with_writes`,
+   streamed or whole), writes them to its ledger row
+   (`usage_ledger.cache_write_tokens`, 0 where none were or a provider
+   does not say) and its `model.call` event, and charges them at the
+   price's write rate (`price_book.cache_write_microusd_per_mtok`; none:
+   as input, which is every row the book has). The review's numbers: a
+   marked conversation of nine requests within five minutes was charged
+   13.3% under its bill, and a turn of one step after the cache had
+   lapsed 20% under — one that, marked, costs 25% more than unmarked.
+
+**Measured** on the Mac beside v94 (a `git archive` of c999ef4),
+PostgreSQL 16. The load test's stand-in provider keeps a prompt cache as
+DeepSeek's does — a prefix seen before, in whole blocks (256 characters
+of the request's tools and messages) — and reports what it served:
+
+| the mock agent, stand-in 20,1 | characters a turn sent | not served from its cache, a turn | served |
+|---|---|---|---|
+| 4 clients, 1,200 turns, v94 | 75,197 (75,133–75,264) | 1,860 (1,857–1,866) | 97.5% |
+| 4 clients, 1,200 turns, v95 | 75,112 (75,009–75,148) | 1,718 (1,675–1,758) | 97.7% |
+| 16 clients, 1,600 turns, v94 | 75,145 (75,145–75,145) | 2,055 (2,048–2,061) | 97.3% |
+| 16 clients, 1,600 turns, v95 | 75,100 (75,093–75,107) | 1,948 (1,944–1,952) | 97.4% |
+
+(Medians and ranges of 3 and 2 runs, alternating; turns a second the same,
+35.5 and 35.7 at 4 clients, 140.8 and 141.1 at 16.) 5–8% fewer characters
+not served a turn. What v94 lost is the messages after a reordered call,
+once, at the turn after it: what is left is what each request adds — the
+customer's message, the model's reply and calls, the tools' answers — and
+the part of a block each request ends with. On a real provider it is as
+much more as its conversations run longer after such a call; the
+benchmark's runs were not re-run to say how much.
+
+Each tenant in a policy mode of its own (`--policy-mode`, 4 clients, 1,200
+turns, 2 runs each):
+
+| mode | characters a turn sent | not served, a turn | served |
+|---|---|---|---|
+| preload | 75,150 (75,037–75,263) | 1,718 (1,700–1,735) | 97.7% |
+| preload-named | 75,892 (75,877–75,906) | 1,787 (1,777–1,798) | 97.7% |
+| jit | 49,714 (49,684–49,743) | 1,726 (1,695–1,756) | 96.5% |
+
+JIT sends a third less; what the cache does not serve is the same, since
+the policy was served from it either way. (The mock agent looks nothing
+up: a real model in jit sends `search_policy` calls and their answers
+too.)
+
+The load test (the mock agent, 2,000 turns, 3 runs each at 1 and 16
+clients, 2 each with the database 1 ms further off; `b`: every tenant a
+daily budget it does not reach), v95 as the reviews left it:
+
+| | turns/s | server CPU ms a turn | p50/p95/p99 ms | statements a turn |
+|---|---|---|---|---|
+| 1 client, v94 | 195.2 (194.3–195.9) | 2.4 (2.4–2.4) | 4.7/6.4/7.1 | 10.7 |
+| 1 client, v95 | 192.4 (181.7–196.2) | 2.5 (2.4–2.7) | 4.7/6.5/8.5 | 10.7 |
+| 1 client, v94 b | 193.1 (192.0–193.7) | 2.4 (2.4–2.5) | 4.7/6.5/7.4 | 10.7 |
+| 1 client, v95 b | 190.6 (182.6–192.1) | 2.5 (2.5–2.6) | 4.8/6.5/8.3 | 10.7 |
+| 16 clients, v94 | 381.5 (345.8–408.0) | 3.4 (3.2–3.5) | 38.4/50.1/58.8 | 10.8 |
+| 16 clients, v95 | 378.8 (364.9–382.7) | 3.4 (3.3–3.5) | 39.0/50.6/58.3 | 10.8 |
+| 16 clients, v94 b | 373.0 (360.0–377.8) | 3.4 (3.4–3.5) | 39.4/51.1/61.1 | 10.8 |
+| 16 clients, v95 b | 377.6 (367.0–381.2) | 3.4 (3.4–3.5) | 38.9/50.7/59.8 | 10.8 |
+| 1 client, 1 ms off, v94 | 35.5 (35.3–35.7) | 6.7 (6.7–6.7) | 24.0/36.9/45.0 | 11.0–11.1 |
+| 1 client, 1 ms off, v95 | 35.2 (35.0–35.4) | 6.9 (6.8–7.0) | 24.2/37.8/44.6 | 11.1 |
+| 16 clients, 1 ms off, v94 | 410.1 (396.5–423.7) | 3.05 (3.0–3.1) | 35.0/45.8/60.2 | 10.8 |
+| 16 clients, 1 ms off, v95 | 400.1 (378.8–421.4) | 3.1 (3.0–3.2) | 35.3/52.3/66.7 | 10.8 |
+
+A turn runs the statements it ran: an opening reads its tenant's mode in
+the statement it ran anyway, and a step's statement returned its message
+already. At one client v95's CPU was 0.1 ms above v94's in this set, and
+the same in a second set of the same runs (2.4 ms a turn for all four,
+v95 191.9 turns a second where v94 192.7); the rest within each other's
+ranges, on a machine in use. Every run replayed identically.
+
+What it does not do:
+
+- **Cache a new customer's first request past the tools.** The system
+  prompt names the customer (character 203) before the policy (8,800
+  characters more): her first request shares with another customer's only
+  the tool schemas and those 203 characters. On the stand-in, another
+  customer's first request was served 7,168 of 16,497 characters in
+  preload (9,329 not), 7,168 of 8,284 in jit (1,116 not); with the
+  customer named after the policy, all but 113 and 92. That is a change to
+  the prompt the benchmark measured, and is left to a run of it.
+- **Say what JIT does to an agent.** A tenant may choose it; the benchmark
+  has never run it, so its pass rate is not known. On the stand-in its
+  requests are 34% shorter (49,700 characters a turn where 75,000).
+- **Know that OpenCode Go passes the marks on.** No request was sent to
+  Anthropic or to OpenCode Go (the deployment's keys are not tried here):
+  whether the gateway forwards `cache_control`, and what it charges for a
+  cache write — its table lists no write rate, so its row has none, and a
+  write is charged as input — is for the next run with a key.
+- **Keep a cache warm.** Anthropic keeps a marked prefix five minutes: a
+  conversation idle longer writes it again, at the write rate — a turn of
+  one step after that costs 25% more marked than it would unmarked (the
+  review's). Its hour-long cache, at twice the input rate a write, is not
+  asked for.
+- **Send OpenAI's `prompt_cache_key`**, or price Anthropic's own API: no
+  model of either is in the price book. An operator who adds Anthropic's
+  prices gives the row its write rate.
+
 ### With a real model
 
 The load test runs the service's own mock agent, so that what it measures is
@@ -3204,7 +3420,8 @@ found [WHAT_FAILED #67](WHAT_FAILED.md).
 | `PASAR_TOKEN_MAX_SECONDS` | 3600 | how far ahead a customer's token may end (`exp`) |
 | `PASAR_CORS_ORIGINS` | — | the storefront origins whose pages may call the API from a browser, comma-separated (`https://shop.example`); no `*`, no cookies |
 | `PASAR_DEFAULT_MODEL` | `mock` | |
-| `PASAR_MODELS_FILE` | — | more models (`deploy/models.example.json`) |
+| `PASAR_MODELS_FILE` | — | more models (`deploy/models.example.json`); `cache_marks` marks a messages-API model's requests for its provider's cache, by default at `api.anthropic.com` (v95) |
+| `PASAR_POLICY_MODE` | `preload` | how the agent is given the policy — `preload`, `preload-named` or `jit` — for a tenant with no mode of its own (`PUT /v1/policy`, v95) |
 | `PASAR_MAX_CONCURRENT_TURNS` / `PASAR_THREADS` | 256 / 64 | turns at once, per process — a turn waiting on its model holds no thread (v81) — and the worker threads that run its transactions and every other handler |
 | `PASAR_PROVIDER_CONCURRENCY` | 16 | model calls in flight per provider, for the deployment: each process takes its share (v82) |
 | `PASAR_RATE` / `PASAR_BURST` | 10 / 40 | requests a second per tenant, and at once, for the deployment; its customers' tokens leave a quarter of the burst to its key (v90) |
@@ -3324,17 +3541,23 @@ goes silent answered for (v83), one statement a step (v84), fewer reads
 a turn (v85), one statement a write (v86), tokens streamed from the
 provider (v87), a customer's own token (v88), retention and erasure
 (v89), a customer's own limits (v90), erasing a customer's world (v91),
-a body bounded before it is read (v92), an outbox relay (v93), and a
+a body bounded before it is read (v92), an outbox relay (v93), a
 relay that sends to several helpdesks at once with the ledger summed by
-day (v94; all above).
+day (v94), and a conversation's prefix kept for its provider's cache, with
+a policy mode per tenant (v95; all above).
 
-1. **Prompt caching per conversation on providers that support a key**, and the
-   policy's preload/JIT choice per tenant — both measured in the benchmark,
-   neither wired here.
-2. **Prices by the hour.** DeepSeek's page has a peak and an off-peak rate
+1. **Prices by the hour.** DeepSeek's page has a peak and an off-peak rate
    (RUNBOOK 1y ran at the second); the price book holds one rate a model and a
    date, the peak, so a conversation run off-peak is charged above its bill.
    1z's figures are at the peak rate, whatever hour they ran in.
+2. **A first request every customer shares, and jit scored.** The prompt
+   names its customer (character 203) before the policy: a new customer's
+   first request is served from a prefix cache the tools alone — on the
+   load test's stand-in 9,329 of its 16,497 characters not served, where
+   with the customer named after the policy, 113 (v95). And a tenant may
+   choose jit, which the benchmark has never run. Both are a run of the
+   benchmark first, with a model's key: the prompt moved, and jit beside
+   preload.
 3. **A share that follows the load.** A process's share of a provider's
    limit is fixed by how many processes there are, not by their turns (v82):
    with clients spread unevenly, one process's turns wait for slots another
